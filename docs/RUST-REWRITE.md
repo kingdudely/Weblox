@@ -189,24 +189,23 @@ docs (`GuestMemory` variants), the `wasmi_wasi` / `wasmtime-wasi` docs
 The next gate is `__wasm_call_ctors`.  `weblox --self-test --ctors` reaches the
 constructors and then spins in `w2c_WebClient_f966`, a guest-state wait loop
 (confirmed with gdb: `f966` calls `f987` calls back into `f966`, comparing a
-guest dword to `2`).  `src/thread.c`, `src/fibers.c` and the mailbox are still
-unported stubs, so the lock/worker the loop waits for never arrives.  Porting
-those modules is the next phase; calling the constructors before that is not a
+guest dword to `2`).  The JSPI fibre runtime is ported now (see
+[the port](#the-port-landed-2026-12-07)), but `_pthread_create_js` is still a
+generated stub that returns 0, and `thread.c`/`mailbox.c` are not ported, so
+the worker the loop waits for is never created.  Measured 2026-12-07: the ctor
+run prints `SMOKE_OK` and no `[fib]` line, then `timeout 45` kills it (exit
+124).  Calling the constructors before the worker path exists is still not a
 useful gate.
 
-The port order is fixed by dependencies, measured in C lines: `atomics.c`
-(464) -> `deferred.c` (546) -> `mailbox.c` (159) -> `fibers.c` (752) ->
-`thread.c` (300).  `atomics.c` already has a Rust file, but only the
-non-blocking contract (mismatch or timeout, `notify` returns 0); the parking
-path it shares with `fibers.c` is what the fibre port unlocks.  `fibers.c`
-cannot move first: it owns the runtime trap buffer/unwind capture that
-`atomics.c` parks and resumes, and `thread.c` needs the fibre registry to run a
-worker's start routine.  `fibers.c` also needs two things the current bindgen
-surface does not expose: `wasm_rt_jmp_buf` by value (for capture/restore) and a
-stack-switch backend to replace minicoro.  `corosensei` supplies the second
-(see [Stack switching](#stack-switching-which-crate-replaces-minicoro)), so the
-remaining bindgen gap is the trap buffer.  That is still a multi-change
-project, not a single port.
+The earlier port order — `atomics.c` (464) -> `deferred.c` (546) ->
+`mailbox.c` (159) -> `fibers.c` (752) -> `thread.c` (300) — changed: the fibre
+runtime landed first because its Rust form does not call the other three
+modules.  Its C form called `weblox_atomic_init()`, `weblox_deferred_init()`
+and `weblox_mailbox_init()` from `init_thread`; the Rust port leaves a comment
+there and those calls appear when the modules land.  What remains is
+`atomics.c`'s parking path (it still has only the non-blocking contract:
+mismatch or timeout, `notify` returns 0), then `deferred.c`, `mailbox.c` and
+`thread.c` (which owns `_pthread_create_js`).
 
 ## Stack switching: which crate replaces minicoro
 
@@ -271,9 +270,45 @@ Two rules for adopting it:
    `on_host_stack`/`on_root` guards stay hand-written.  Those are the ~700
    lines of `fibers.c` that are not `mco_*`.
 
-Nothing has been ported under this decision yet: the first measurement is
-`weblox --self-test --ctors`, which currently spins in the constructor's
-worker wait (see above) until the fibre chain runs.
+### The port (landed 2026-12-07)
+
+`rust/crates/weblox-engine/src/fibers.rs` (1,214 lines) replaces all of
+`src/fibers.c`.  The continuation registry, trap capture/restore, guest
+shadow-stack copy-out, park/resume and the five JSPI imports are Rust;
+`corosensei` supplies the switch.  A `Coroutine<(), (), (), DefaultStack>` is
+resumed with `co.resume(())`, a fibre yields with `Yielder::suspend(())` and
+the host reads the chosen destination from the per-thread `next` slot, exactly
+as the `mco_yield` loop did.  Reaping calls `force_reset()` and then drops the
+coroutine: `unwind` is off, so a suspended fibre is abandoned, not unwound
+through the C frames it is sitting on.
+
+One piece could not move to Rust.  `g_wasm_rt_jmp_buf` is
+`WASM_RT_THREAD_LOCAL`; bindgen can only emit an ordinary `extern static`, and
+stable Rust rejects `#[thread_local]` (`E0658`, rust-lang/rust#29594).  A Rust
+read of the symbol links to a `GOTPCREL` load of the TLS *offset*, not this
+thread's address (disassembled: `mov 0x0(%rip),%rax`, relocation
+`R_X86_64_GOTPCREL g_wasm_rt_jmp_buf-0x4`).  `rust/crates/weblox-engine/rt-shim.c`
+(53 lines, compiled by `cc`) is the seam: it copies the buffer in and out as
+opaque bytes and exports `weblox_rt_try(body, arg)`, the
+`wasm_rt_impl_try()` expansion in a C frame that stays alive across the wasm
+call.  A Rust helper cannot own the `setjmp`: it would return before the wasm
+call, and the trap longjmp would land in a dead frame.  Rust stores the buffer
+as `[u8; 512]` plus the runtime-reported size (208 on Linux x64), so no
+`jmp_buf` layout crosses the language boundary.
+
+Measured 2026-12-07, Linux x64, debug build:
+
+- `cargo build -p weblox` compiles corosensei 0.3.4, `cc` 1.13.0 and the shim
+  with no warnings.
+- `./target/debug/weblox --self-test` still prints `SMOKE_OK mem=4294967296`
+  and exits 0.
+- A temporary probe (removed after the run) ran a root body that called
+  `weblox_fiber_park()`: `[fib] init ... trap_buf=208`, park key
+  `4026531841`, `resume_parked(handle, 7)` made `park()` return 7, the root
+  finished and `root_free` reaped it.  That exercises creation, the
+  corosensei switch, trap-buffer save/restore, park, resume and teardown.
+- `--self-test --ctors` still spins in the worker wait and is killed at the
+  45 s timeout (exit 124); the fibre port is not what blocks the constructors.
 
 The remaining modules
 (`imports`, `vfs`/`fs`/`opfs`, `http`, `fetch`, `websocket`, `webtransport`,

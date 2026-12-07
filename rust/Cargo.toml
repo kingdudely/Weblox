@@ -21,3 +21,7 @@ libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "30.0.2"
+# Machine-stack switch for the JSPI fibre runtime.  `unwind` is a default
+# feature and must stay off: a trapped fibre is force_reset(), never unwound
+# through C frames (docs/RUST-REWRITE.md).
+corosensei = { version = "0.3.4", default-features = false, features = ["default-stack"] }

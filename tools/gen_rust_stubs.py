@@ -9,11 +9,15 @@ own name once (`[stub] ...`) and returns the documented zero value.
 Usage: python3 tools/gen_rust_stubs.py [WC.h] [out.rs]
 
 Defaults: build/engine/WC.h -> rust/crates/weblox/src/imports.rs
+
+The output is rustfmt'd in place so a regeneration only shows real changes;
+without that step every multi-argument signature reflows.
 """
 
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +26,12 @@ IMPLEMENTED = {
     "w2c_env_0x5Flocaltime_js",
     "w2c_env_0x5Fmktime_js",
     "w2c_env_0x5Ftzset_js",
+    # JSPI fibre runtime, defined in weblox-engine/src/fibers.rs.
+    "w2c_env_0x5F_asyncjs_0x5Fcreate_suspended_fiber_js",
+    "w2c_env_0x5F_asyncjs_0x5Ffiber_transfer_js",
+    "w2c_env_fiber_destroy_js",
+    "w2c_env_emscripten_unwind_to_js_event_loop",
+    "w2c_env_emscripten_exit_with_live_runtime",
 }
 
 RETURN_TYPES = {
@@ -95,6 +105,12 @@ def emit(funcs, out: Path) -> None:
         lines.append("")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines))
+    # Best effort: a missing rustfmt leaves the raw output, not a failure.
+    subprocess.run(
+        ["rustfmt", "--edition", "2024", str(out)],
+        check=False,
+        capture_output=True,
+    )
     print(f"wrote {len(funcs)} stubs to {out}")
 
 

@@ -15,6 +15,7 @@ pub mod sys {
 }
 
 pub mod atomics;
+pub mod fibers;
 pub mod wasi;
 
 pub use sys::{w2c_WebClient, wasm_rt_shared_memory_t};

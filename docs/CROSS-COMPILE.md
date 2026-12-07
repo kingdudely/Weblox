@@ -75,6 +75,13 @@ The action sets:
 - the matching `*_RUSTFLAGS` (`-undefined dynamic_lookup`)
 - `OSXCROSS_TARGET`
 
+It does not export a C compiler.  The Rust workspace has one C file
+(`weblox-engine/rt-shim.c`, the thread-local trap buffer), so `rust.yml` finds
+`${triple}*-clang` under `$OSXCROSS_TARGET/bin` and exports
+`CC_aarch64_apple_darwin` / `CC_x86_64_apple_darwin` for `cc`.  cargo-xwin sets
+`CC_x86_64_pc_windows_msvc` itself.  Neither cross leg has run in Actions yet,
+so those two builds are unverified.
+
 First run of the action is about 9 minutes (it compiles the toolchain); the
 action caches `osxcross/target` and the cargo registry.  Later runs reuse it.
 

@@ -10,6 +10,44 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### The JSPI fibre runtime is Rust; the trap buffer is a C TLS seam (2026-12-07)
+
+`src/fibers.c` (752 lines) is now `rust/crates/weblox-engine/src/fibers.rs`
+(1,214 lines) plus `corosensei` 0.3.4 for the machine-stack switch
+(`default-features = false`, `features = ["default-stack"]`).  The continuation
+registry, runtime capture/restore, guest shadow-stack copy-out, park/resume and
+the five JSPI imports are Rust.  A suspended fibre is reaped with
+`force_reset()`; `force_unwind` is never used because `unwind` is off and the
+fibre is sitting on C frames.
+
+One C file remains, 53 lines, `rust/crates/weblox-engine/rt-shim.c`.  The traps
+buffer `g_wasm_rt_jmp_buf` is `WASM_RT_THREAD_LOCAL`.  bindgen emits an ordinary
+`extern static` for it, and stable Rust rejects `#[thread_local]` (E0658), so
+taking its address from Rust yields the TLS *offset*: the object disassembles
+to `mov 0x0(%rip),%rax` with `R_X86_64_GOTPCREL g_wasm_rt_jmp_buf-0x4`.  The
+shim copies the buffer in and out as opaque bytes and exports
+`weblox_rt_try(body, arg)`, the `wasm_rt_impl_try()` expansion in a C frame
+that stays alive across the wasm call (a Rust helper would return first, and
+the trap longjmp would land in a dead frame).  Rust holds the buffer as
+`[u8; 512]` plus the size reported by `weblox_rt_trap_buffer_size()`.
+
+Measured 2026-12-07, Linux x64, debug build: `cargo build -p weblox` compiles
+corosensei 0.3.4, `cc` 1.13.0 and the shim with no warnings; `--self-test`
+still prints `SMOKE_OK mem=4294967296` and exits 0.  A temporary root probe
+printed `trap_buf=208`, parked with key `4026531841`, returned 7 from
+`weblox_fiber_park()` after `resume_parked(handle, 7)`, finished and was
+reaped; the probe was removed after the run.  `--self-test --ctors` still spins
+in `w2c_WebClient_f966` and is killed at 45 s (exit 124): `_pthread_create_js`
+is still a returning-zero stub, so the worker never exists.  The C host's
+`weblox_atomic_init`/`deferred_init`/`mailbox_init` calls from `init_thread`
+are still absent, matching those unported modules.
+
+Cross-build note: `cc` is the first C compile in the Rust workspace.  cargo-xwin
+sets `CC_x86_64_pc_windows_msvc` itself, but the osxcross action exports only
+the linker, so `rust.yml` now sets `CC_aarch64_apple_darwin` and
+`CC_x86_64_apple_darwin` from the toolchain directory the action found.  That
+workflow has not run in Actions; the macOS/Windows shim build is unverified.
+
 ### `corosensei` replaces minicoro's stack switch; the wasm bookkeeping stays (2026-12-07)
 
 `fibers.c` (752 lines) delegates only the machine-stack switch to C: minicoro

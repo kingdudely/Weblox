@@ -48,35 +48,6 @@ pub unsafe extern "C" fn w2c_env_0x5F_assert_fail(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5F_asyncjs_0x5Fcreate_suspended_fiber_js(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-    _a3: u32,
-    _a4: u32,
-    _a5: u32,
-    _a6: u32,
-) -> u32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5F_asyncjs_0x5Fcreate_suspended_fiber_js");
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5F_asyncjs_0x5Ffiber_transfer_js(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-    _a3: u32,
-) -> u32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5F_asyncjs_0x5Ffiber_transfer_js");
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_0x5F_asyncjs_0x5FrbxFutexWaitMainJspi(
     _env: *mut core::ffi::c_void,
     _a2: u32,
@@ -836,16 +807,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_exit_pointerlock(_env: *mut core::ff
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_exit_with_live_runtime(
-    _env: *mut core::ffi::c_void,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_emscripten_exit_with_live_runtime");
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_emscripten_fetch_free(
     _env: *mut core::ffi::c_void,
     _a2: u32,
@@ -1360,16 +1321,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_start_fetch(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_unwind_to_js_event_loop(
-    _env: *mut core::ffi::c_void,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_emscripten_unwind_to_js_event_loop");
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_emscripten_webgl_create_context(
     _env: *mut core::ffi::c_void,
     _a2: u32,
@@ -1660,14 +1611,6 @@ pub unsafe extern "C" fn w2c_env_exit(_env: *mut core::ffi::c_void, _a2: u32) ->
     static FIRED: AtomicBool = AtomicBool::new(false);
     if !FIRED.swap(true, Ordering::Relaxed) {
         tracing::warn!("[stub] w2c_env_exit");
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_fiber_destroy_js(_env: *mut core::ffi::c_void, _a2: u32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_fiber_destroy_js");
     }
 }
 

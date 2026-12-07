@@ -62,4 +62,15 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", wc_h.display());
     println!("cargo:rerun-if-env-changed=WEBLOX_ENGINE_DIR");
+
+    // The trap buffer is thread-local and only C can address it on stable
+    // Rust; see rt-shim.c.  `cc` follows the target and honours CC_<target>,
+    // which is how cargo-xwin and the osxcross step provide a cross compiler.
+    let shim = manifest.join("rt-shim.c");
+    cc::Build::new()
+        .file(&shim)
+        .include(&wabt)
+        .warnings(true)
+        .compile("weblox_rt_shim");
+    println!("cargo:rerun-if-changed={}", shim.display());
 }

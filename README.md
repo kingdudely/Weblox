@@ -192,6 +192,14 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- The JSPI fibre runtime is Rust now: `weblox-engine/src/fibers.rs` (1,214
+  lines) replaces `src/fibers.c`, with `corosensei` doing the stack switch.
+  The only C is a 53-line `rt-shim.c`: `g_wasm_rt_jmp_buf` is thread-local and
+  stable Rust cannot address a C thread-local, so the trap buffer crosses the
+  language boundary as opaque bytes.  `--self-test` still passes; a temporary
+  park/resume probe returned its resume code (7) and reaped the root.  See
+  [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md#the-port-landed-2026-12-07)
+  (2026-12-07).
 - The fibre stack switch does not need hand-written asm: `corosensei` 0.3.4
   (MIT/Apache, `cfg-if` + `scopeguard`) covers x86_64 Linux/macOS/Windows and
   aarch64 Linux/macOS, and maps one-to-one onto minicoro's four calls.  Its
@@ -204,8 +212,8 @@ here if it needs to be visible from the README).
   `weblox-engine`, `weblox-gpu`); CI on `ubuntu-24.04` cross-compiles Linux
   x64/arm64, Windows x64 MSVC and both macOS arches via osxcross, no
   macOS/Windows runner. The real wasm2c engine now instantiates from pure
-  Rust (`SMOKE_OK mem=4294967296`); constructors still need the thread/fiber
-  port (2026-12-07).
+  Rust (`SMOKE_OK mem=4294967296`); the fibre runtime is ported and the
+  constructors still need the worker/thread port (2026-12-07).
 - WASI previews 2 and 3 are component ABIs, so the wasm2c engine's six preview1
   imports cannot call a 2/3 host function from this build; implementing them
   would add dead code, not compatibility.  Preview 3 async has no wasm2c

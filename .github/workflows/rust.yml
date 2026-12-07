@@ -91,6 +91,17 @@ jobs:
         with:
           osx-version: '13.3'
 
+      # The action exports the linker, not a C compiler.  The workspace has
+      # one C file (weblox-engine/rt-shim.c, the thread-local trap buffer), so
+      # point cc at the toolchain the action found.
+      - name: Point cc at the osxcross compiler
+        run: |
+          set -euo pipefail
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            compiler=$(find "$OSXCROSS_TARGET/bin" -name "${triple}*-clang" | head -n1)
+            echo "CC_${triple//-/_}=${compiler}" >> "$GITHUB_ENV"
+          done
+
       - name: Build and self-test (native)
         env:
           WEBLOX_ENGINE_DIR: build/engine-linux-x64

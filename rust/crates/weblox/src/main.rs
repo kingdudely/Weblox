@@ -89,6 +89,10 @@ fn self_test(ctors: bool, turn: bool) -> anyhow::Result<()> {
     unsafe { engine::instantiate(&mut inst as *mut _) };
     println!("SMOKE_OK mem={}", engine::memory_size());
 
+    // The C host called `weblox_fibers_init()` here, before the first wasm
+    // call: the JSPI imports file continuation keys in this thread's registry.
+    unsafe { engine::fibers::init() };
+
     if ctors || turn {
         unsafe { engine::sys::w2c_WebClient_0x5F_wasm_call_ctors(&mut inst) };
         unsafe { engine::sys::w2c_WebClient_0x5Fembind_initialize_bindings(&mut inst) };
