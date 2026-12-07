@@ -150,6 +150,11 @@ audit: a new engine pin that adds a name makes bindgen and
 log.  Port the function when the engine asks for it; 39 unused functions are
 not compatibility.
 
+`tools/check_wasi_imports.py` enforces the same boundary in CI: it reads
+`WC.h` from each pinned archive and fails unless the WASI set is exactly these
+six functions and each one has a Rust definition in
+`weblox-engine/src/wasi.rs`.
+
 ### `fusedwasi`
 
 [`fusedwasi`](https://pypi.org/project/fusedwasi/) (PyPI 0.1.0b3, 2026-11-05,
@@ -188,6 +193,18 @@ guest dword to `2`).  `src/thread.c`, `src/fibers.c` and the mailbox are still
 unported stubs, so the lock/worker the loop waits for never arrives.  Porting
 those modules is the next phase; calling the constructors before that is not a
 useful gate.
+
+The port order is fixed by dependencies, measured in C lines: `atomics.c`
+(464) -> `deferred.c` (546) -> `mailbox.c` (159) -> `fibers.c` (752) ->
+`thread.c` (300).  `fibers.c` cannot move first: it owns the runtime trap
+buffer/unwind capture that `atomics.c` parks and resumes, and `thread.c` needs
+the fibre registry to run a worker's start routine.  `fibers.c` also needs two
+things the current bindgen surface does not expose: `wasm_rt_jmp_buf` by value
+(for capture/restore) and a Rust stack-switch backend to replace minicoro.
+That is a multi-change project, not a single port.  The remaining modules
+(`imports`, `vfs`/`fs`/`opfs`, `http`, `fetch`, `websocket`, `webtransport`,
+`window`, `gl`, `webgpu`, `web_audio`, `text_input`, `embind`, `prepare`) are
+about 15k C lines.
 
 A generated stub only logs `unimplemented import` and returns zero.  If the
 engine gets past the constructors with a stub that matters, the stub's name is

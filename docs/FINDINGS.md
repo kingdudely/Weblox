@@ -10,6 +10,24 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### The WASI surface is CI-guarded; rcodesign ad-hoc signs the macOS binary (2026-12-07)
+
+`tools/check_wasi_imports.py` reads `WC.h` from a pinned engine archive and
+fails unless the WASI import set is exactly the six preview1 functions and each
+has a Rust definition.  Tested against the local 0.749 archive (pass) and a
+copy with an extra `fd_write` declaration (exit 1).  `rust.yml` runs it for all
+three fetched archives after the hash check.
+
+The macOS arm64 binary is now ad-hoc signed with pinned `rcodesign` 0.29.0
+(x86_64 Linux musl tarball, SHA-256
+`dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002`, computed
+locally).  `rcodesign sign` on a Mach-O and `print-signature-info` reported
+`CodeSignatureFlags(ADHOC | RUNTIME)`.  `rcodesign verify` prints its own
+"known to be buggy" warning and failed on the re-signed file, so the CI step
+greps `print-signature-info` for `ADHOC` instead.  This is the arm64 execution
+requirement only; Gatekeeper still needs Developer ID + notarization.  The
+workflow step has not run in Actions yet.
+
 ### Previews 2/3 cannot be implemented behind wasm2c; zigbuild still needs the SDK (2026-12-07)
 
 A host implements the import names its guest declares.  The 0.749 engine is a

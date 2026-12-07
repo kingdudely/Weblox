@@ -67,6 +67,13 @@ jobs:
             tar --zstd -xf "/tmp/${platform}.tar.zst" -C "build/engine-${platform}"
           done
 
+      - name: Check the engine's WASI import surface
+        run: |
+          set -euo pipefail
+          for dir in build/engine-linux-x64 build/engine-windows-x64 build/engine-macos-arm64; do
+            python3 tools/check_wasi_imports.py "$dir"
+          done
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -120,6 +127,30 @@ jobs:
           cargo build --workspace --release \
             --manifest-path rust/Cargo.toml \
             --target aarch64-apple-darwin
+
+      # Ad-hoc signing is what an arm64 Mach-O needs to execute at all.  It
+      # does not clear Gatekeeper; see docs/CROSS-COMPILE.md for what a
+      # distributed release would still need (Developer ID + notarization).
+      - name: Install rcodesign
+        run: |
+          set -euo pipefail
+          version=0.29.0
+          sha256=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+          name="apple-codesign-${version}-x86_64-unknown-linux-musl"
+          url="https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/${version}/${name}.tar.gz"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/rcodesign.tar.gz"
+          echo "${sha256}  $RUNNER_TEMP/rcodesign.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP" "${name}/rcodesign"
+          mkdir -p "$HOME/.local/bin"
+          install -m 755 "$RUNNER_TEMP/${name}/rcodesign" "$HOME/.local/bin/rcodesign"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Ad-hoc sign macOS arm64 binary
+        run: |
+          set -euo pipefail
+          rcodesign sign rust/target/aarch64-apple-darwin/release/weblox
+          rcodesign print-signature-info rust/target/aarch64-apple-darwin/release/weblox \
+            | grep -q 'ADHOC'
 
       # No macOS x64 engine archive is pinned; host crates only.
       - name: Build host crates (macOS x64)

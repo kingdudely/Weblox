@@ -115,8 +115,16 @@ Ad-hoc signing is real and runs on Linux: `rcodesign sign` (the
 `codesign -s -`, and Apple Silicon needs at least an ad-hoc signature for an
 arm64 Mach-O to execute.  It does **not** clear Gatekeeper.  A distributed
 download still needs a Developer ID signature and notarization (Apple Developer
-Program); `rcodesign` can do both with credentials.  The workflow does not sign
-today because it builds artifacts, not a signed release.
+Program); `rcodesign` can do both with credentials.
+
+The workflow installs pinned `rcodesign` 0.29.0 (x86_64 Linux musl, SHA-256
+`dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002`) and
+ad-hoc signs `rust/target/aarch64-apple-darwin/release/weblox` after the
+build.  `rcodesign verify` prints its own "known to be buggy" warning and
+failed when tested on a re-signed Mach-O, so the workflow checks that
+`rcodesign print-signature-info` reports `ADHOC` instead.  Notarization is not
+done: it needs a Developer ID certificate and App Store Connect credentials,
+which this repository does not have.
 
 ## Windows from Linux
 

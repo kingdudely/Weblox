@@ -205,10 +205,14 @@ here if it needs to be visible from the README).
   self-naming stub; see
   [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md#wasi-previews-and-which-library-could-implement-them)
   (2026-12-07).
+- The engine's WASI surface is guarded in CI: `tools/check_wasi_imports.py`
+  fails if a new pin adds or drops a WASI function, or if one lacks a Rust
+  implementation (2026-12-07).
 - macOS cross-build: `cargo-zigbuild --target universal2-apple-darwin` works on
   Linux but still needs `SDKROOT` for Metal/AppKit/CoreAudio framework stubs,
-  so osxcross stays.  `rcodesign` can ad-hoc sign on Linux, which an arm64
-  Mach-O needs, but that does not clear Gatekeeper or replace notarization; see
+  so osxcross stays.  `rcodesign` 0.29.0 ad-hoc signs the arm64 binary in CI,
+  which an arm64 Mach-O needs, but that does not clear Gatekeeper or replace
+  notarization; see
   [`docs/CROSS-COMPILE.md`](docs/CROSS-COMPILE.md#zigbuild-universal2-and-ad-hoc-signing)
   (2026-12-07).
 - WASI's milestones are Preview 1 (0.1, frozen 45-function core module),
