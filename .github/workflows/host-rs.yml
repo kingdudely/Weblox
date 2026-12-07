@@ -6,6 +6,12 @@ name: host-rs
 
 on:
   workflow_dispatch:
+    inputs:
+      wasm2rs_spike:
+        description: 'Run the wasm2rs G2/G3 spike instead of the host-rs build'
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [host-rs-experimental]
     paths:
@@ -23,7 +29,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A called workflow keeps its own file, so this is how the wasm2rs spike runs
+  # before its workflow exists on the default branch (see wasm2rs-spike.yml).
+  wasm2rs_spike:
+    if: inputs.wasm2rs_spike
+    uses: ./.github/workflows/wasm2rs-spike.yml
+    with:
+      full_build: true
+      jobs: '4'
+
   build:
+    if: ${{ !inputs.wasm2rs_spike }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

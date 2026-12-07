@@ -23,6 +23,23 @@ on:
         required: false
         default: '4'
         type: string
+  # GitHub only registers workflows that exist on the default branch, so a
+  # new file on this branch cannot be dispatched directly (the API returns
+  # 404).  host-rs.yml is registered and calls this on the same ref instead.
+  workflow_call:
+    inputs:
+      wasm2rs_rev:
+        required: false
+        default: ''
+        type: string
+      full_build:
+        required: false
+        default: true
+        type: boolean
+      jobs:
+        required: false
+        default: '4'
+        type: string
 
 permissions:
   contents: read
