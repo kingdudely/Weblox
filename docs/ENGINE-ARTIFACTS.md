@@ -29,9 +29,9 @@ Nineteen seconds is acceptable for a host edit. The remaining cost is **size**,
 not link time: the O0 archive produces a 962 MB executable. The O3 set is now
 published and pinned: `engine-linux-x64-static-o3.tar.zst` is 97,508,779 B
 (`79ed5670…`) and Windows 103,399,907 B (`fbb83613…`) after the 2026-12-05
-trap-hook rebuild; macOS is 120,740,121 B (`95621875…`) from the earlier build,
-because its Apple-clang rebuild was cancelled at the 6 h job cap and that leg
-now uses Homebrew LLVM 18.1.8.
+trap-hook rebuild; macOS is 93,171,132 B (`17f35f31…`) from run `47599723403`
+on 2026-12-06, compiled by Homebrew clang 18.1.8 in 4 h 23 m 45 s. The earlier
+Apple-clang attempt was cancelled at the 6 h job cap.
 Optimisation solves the size problem; a shared library is not needed for it.
 
 There is also no consumer that needs shared: the executor is a separate private

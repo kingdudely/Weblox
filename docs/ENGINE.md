@@ -80,12 +80,14 @@ even after multiple attempts` (runner capacity). The set was finished later by
 a cancelled leg can still be retried with `gh run rerun 47145531396 --failed`.
 The build only
 compiles objects and runs `llvm-ar`; cross-building the Mach-O archive on an
-Ubuntu runner is possible in principle, but needs a macOS SDK/sysroot and has
-not been attempted. The build lever to take for the O3 run is `opt=O3,
-wc0_opt=O0`: **2.23x** on linux-x64 (1 h 38 m -> 44 m) and **2.92x** on
-windows-x64 (1 h 27 m -> 30 m), for ~4 us/turn (+5.6%) on the fixed-turn
-harness — see
-[An opt-level escape](#an-opt-level-escape-for-the-one-giant-function).
+Ubuntu runner needs a macOS SDK/sysroot and has not been attempted for the
+engine — see [Removing the macOS compile from the critical
+path](#removing-the-macos-compile-from-the-critical-path). The fastest
+build-time lever, if a variant archive is acceptable, is `opt=O3, wc0_opt=O0`:
+**2.23x** on linux-x64 (1 h 38 m -> 44 m) and **2.92x** on windows-x64
+(1 h 27 m -> 30 m), for ~4 us/turn (+5.6%) on the fixed-turn harness. It is not
+the shipped configuration — see [An opt-level
+escape](#an-opt-level-escape-for-the-one-giant-function).
 
 Two endpoint traps, both verified:
 
@@ -258,8 +260,8 @@ unit: `WC_0.c` (202,456,889 B) is 12,832 s on macOS versus 4,084 s on Linux and
 also has 3 vCPU where the other legs have 4, but each object is compiled by one
 clang per vCPU, so core count alone does not explain the sum. That leaves three
 candidates — Apple clang's optimizer, the virtualized M1, and memory
-contention from three concurrent clangs on 7 GB. The next paragraphs separate
-them; "the runner" alone is not yet established.
+contention from three concurrent clangs on 7 GB. The measurement below
+separates them.
 
 **Where `WC_0.c` goes.** Measured on the pinned `generated-c.tar.zst`
 (`GENERATED_C_SHA256` verified), the file is 3,563,508 lines. The dominant
@@ -292,10 +294,12 @@ major as the clang 18.1.3 behind the pinned Linux archive, and preinstalled,
 unlike the `llvm@20` keg the macOS 26 image advertises. `build-engine.yml` now
 exports that path as `CC` on macOS and fails if it is missing, instead of
 letting `clang` resolve to Apple's. Native Mach-O, same `-O3`, no cross
-toolchain. If the LLVM 18 leg lands near 4,000 s for `WC_0.c`, the gap was
-Apple clang and no Ubuntu cross-build is needed. If it stays near 12,800 s,
-the M1 runner is the cause and cross-compiling the archive on Ubuntu (Zig
-`aarch64-macos`, native link+smoke gate) is the fallback.
+toolchain. The leg ran: `WC_0.c` landed at **13,491 s**, near 12,800 s rather
+than 4,000 s, so Apple clang was not the cause. The extra `macos-15-intel` leg
+(10,654 s, same clang) rules out arm64 as well; the hosted macOS runner is.
+Cross-compiling the archive on Ubuntu is therefore the route, not a fallback
+(see [Removing the macOS compile from the critical
+path](#removing-the-macos-compile-from-the-critical-path)).
 
 **Contention is the third candidate.** The ratios are not size-monotonic:
 `WC_24` is 1.17x and `WC_11` 1.20x, while `WC_16` is 3.74x and `WC_15` 3.67x.
@@ -304,13 +308,27 @@ overlap it can change their wall time. A 20-minute screen on one macOS runner �
 `WC_30.c` alone with Apple clang and with Homebrew LLVM — separates the three
 candidates: near 300 s alone means contention, near 840 s with Apple and
 near 300 s with Homebrew means the compiler, near 840 s with both means the
-runner. That screen was not run: the 6 h cancellation forced the compiler
-switch first, and the full LLVM 18 leg answers the same question on the real
-workload.
+runner. The full LLVM 18 leg answers the compiler question but not contention:
+at 3 jobs on 3 vCPU every unit competes, and the x64 leg's 10,654 s shows the
+platform is slower regardless. Separating contention from single-core speed
+would need the one-unit screen, and it would no longer decide anything: even a
+perfectly scheduled macOS leg stays ~3x Linux.
+
+**The LLVM 18 rebuild fits, narrowly (measured 2026-12-07).** Run `47599723403`
+(commit `c0be40e`) compiled the macOS arm64 O3 set with Homebrew clang
+**18.1.8** and published it: all 35 units in **4 h 23 m 45 s** of compile time
+(02:54:26Z -> 07:18:11Z), with `WC_0.c` at **13,491 s**. That is 1.30x faster
+than Apple clang's 17,521 s, but still **3.3x** Linux's 4,084 s. The same
+workflow on `macos-15-intel` (Homebrew clang 18.1.8, x86-64, 4 vCPU) took
+**10,654 s** for `WC_0.c` and finished all 35 units in 3 h 48 m 53 s. Same
+compiler version, same sources, same core count as Linux, still 2.6x slower:
+the hosted macOS runner is the cause, not Apple clang and not arm64. The arm64
+leg has **1 h 36 m** of headroom under the 6 h cap, and a hook-carrying macOS
+O3 archive is still required for every client update.
 
 **Reopened (2026-11-30).** Build speed is active again; the earlier "keep
 three native builds, accept 5 h" decision is superseded. The first measurement
-is the 20-minute `WC_30` screen above, not a toolchain rewrite.
+was the compiler switch itself, not a toolchain rewrite.
 
 The O0 run (46494254684, commit `7d7dc20`) records the same artifact. Linux took
 **17 m 05 s**, Windows **16 m 55 s**; macOS was cancelled after 15 m 01 s before
@@ -386,6 +404,11 @@ Measured build-time anchors, same sources, GitHub-hosted runners:
 | whole build at O3 | 1 h 38 m 13 s | 1 h 27 m 24 s | 5 h 02 m 41 s |
 | whole build at O0 | 17 m 05 s | 16 m 55 s | unknown (leg cancelled) |
 | `WC_0.c` O3/O0 | 23.5x | 23.1x | unknown |
+
+Homebrew LLVM 18.1.8, measured 2026-12-06: `WC_0.c` **13,491 s** on
+`macos-15` (arm64, 3 vCPU) and **10,654 s** on `macos-15-intel` (x64, 4 vCPU),
+all 35 units in 4 h 23 m 45 s and 3 h 48 m 53 s. The macOS rows above stay as
+the Apple-clang comparison; see [Build cost](#build-cost).
 
 **Demoting `WC_0.c` alone is a 2.2x-2.9x build win on the runners, not 23x.**
 Run `46713292685` (commit `3756ea6`) dispatched `build-engine` with `opt=O3`,
@@ -472,6 +495,40 @@ a fixed turn count (see [Comparing engine builds](#comparing-engine-builds)),
 not on `ctors_ms`. Any non-O3 archive is a different artifact name
 (`engine-<platform>-static-<opt>.tar.zst`), so it cannot replace a pinned O3
 asset by accident.
+
+## Removing the macOS compile from the critical path
+
+The measured route is to compile the Mach-O **archive** on `ubuntu-24.04` and
+keep a native macOS job only as the gate. Nothing links on the build leg: the
+engine step is `clang -c` per translation unit plus `llvm-ar`, and `llvm-ar`
+writes a Mach-O archive from Mach-O objects on any host. The repository already
+proves the toolchain half: `.github/workflows/rust.yml` builds, links and
+ad-hoc signs `aarch64-apple-darwin` and `x86_64-apple-darwin` hosts on
+`ubuntu-24.04` with osxcross (SDK 13.3) and `rcodesign`; no Apple runner is
+involved.
+
+What the engine leg needs:
+
+1. an osxcross/SDK checkout on the Ubuntu job (`mbround18/setup-osxcross`, as
+   `rust.yml` uses), or Zig's bundled macOS headers;
+2. `CC=<triple>-clang --target=arm64-apple-macos13` (osxcross clang already
+   defaults to the triple);
+3. the same `-O3`, overlay, SIMDE and WABT inputs as the native leg;
+4. `llvm-ar rcs libwebloxengine.a obj/*.o`, then the existing packaging.
+
+The gate stays native and already exists: `host-smoke` on `macos-15` downloads
+the published archive, links it whole (`-force_load`) and must print
+`SMOKE_OK`. A cross-built archive therefore cannot ship without running on a
+real Mac, and that gate is minutes rather than hours.
+
+Unverified, and the reason this is a plan rather than a landed change: the
+macOS generated-C compile has never been run with osxcross or Zig, so header
+availability, `wasm-rt`'s Darwin paths and object/archiving compatibility are
+untested for the engine. The first dispatch should be `publish=false` on
+`platforms=macos-arm64`, which writes no asset; its archive then goes through
+the native smoke gate before any pin changes. The expected cost is the Linux
+figure (4,084 s for `WC_0.c`, ~1 h 40 m for the set), not the macOS one, but
+that is a projection until the run exists.
 
 ## Comparing engine builds
 

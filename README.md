@@ -109,9 +109,10 @@ next to the executable. See [`docs/DAWN.md`](docs/DAWN.md).
 at O3 by `build-engine.yml`. The 0.749 O3 archives exist for all three
 platforms. Linux (97,508,779 B, SHA-256 `79ed5670…`) and Windows (103,399,907 B,
 `fbb83613…`) were rebuilt by run `47564885723` on 2026-12-05 and carry the trap
-hook; macOS is still 120,740,121 B / `95621875…` from run `47445526632`: its
-Apple-clang rebuild was cancelled at GitHub's 6 h job cap, and the leg now uses
-Homebrew LLVM 18.1.8 (see Findings). Every extracted `WC.h` hashes to `5f58ea91…`, the same module
+hook. macOS is 93,171,132 B / `17f35f31…`, published by run `47599723403` on
+2026-12-06: Homebrew LLVM 18.1.8 compiled all 35 units in 4 h 23 m 45 s, with
+`WC_0.c` at 13,491 s, so the leg has 1 h 36 m of headroom under GitHub's 6 h
+job cap (see Findings). Every extracted `WC.h` hashes to `5f58ea91…`, the same module
 as the generated C. The O0 archives remain for the debug loop. The compiler is
 not pinned, and two Linux O3 builds from the same clang 18.1.3 differ by 47% in
 size, so an archive's size says nothing about its module — see
@@ -193,6 +194,12 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- The macOS O3 engine build now fits the 6 h cap with Homebrew LLVM 18.1.8, but
+  only just: all 35 units in 4 h 23 m 45 s, `WC_0.c` 13,491 s. macOS x64 with
+  the same clang takes 10,654 s for that unit while Linux takes 4,084 s, so the
+  gap is the hosted macOS runner, not Apple clang or arm64; the durable fix is
+  to build the Mach-O archive on `ubuntu-24.04` and gate it with native
+  `host-smoke`. See [`docs/ENGINE.md`](docs/ENGINE.md#build-cost) (2026-12-07).
 - What each build lever buys, measured on generated proxies (8 vCPU, rustc
   1.98.1): splitting one 16k-statement function into 200 functions cuts peak
   RSS **2.8x** (797.8 → 288.1 MiB) and the ratio widens with size; the same 200

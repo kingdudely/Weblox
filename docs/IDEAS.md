@@ -117,10 +117,12 @@ opt level, so it can never replace a pinned all-O3 asset.
 
 Deferred, both **unknown**:
 
-- **macOS with Homebrew LLVM instead of Apple clang.** In progress: the leg now
-  uses the preinstalled LLVM 18.1.8 after Apple clang was cancelled at the 6 h
-  cap. The 5 h O3 leg and the 12,832 s `WC_0.c` compile are still not attributed
-  to compiler versus runner (`docs/ENGINE.md`).
+- **macOS engine builds on Ubuntu.** Measured 2026-12-06: Homebrew LLVM 18.1.8
+  finishes the arm64 O3 set in 4 h 23 m 45 s (`WC_0.c` 13,491 s), and macOS x64
+  needs 10,654 s for that unit, so the 3x gap to Linux's 4,084 s is the hosted
+  macOS runner, not the compiler. The durable fix is to cross-compile the
+  Mach-O archive on `ubuntu-24.04` and keep native `host-smoke` as the gate;
+  not attempted for the engine yet (`docs/ENGINE.md`).
 - **A rendered-scene benchmark with vsync off.** The current harness is a
   non-rendered loop and `present_us_median` dominates it, so it cannot compare
   two engines on anything but startup and turn cost.

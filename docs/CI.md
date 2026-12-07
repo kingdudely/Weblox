@@ -130,7 +130,11 @@ has exceeded the maximum execution time of 6h0m0s`, after 17 of 35 TUs.
 to raise; a macOS leg must fit in 6 h. That is why the macOS compile uses
 Homebrew LLVM 18.1.8 instead of Apple clang, and why the timings artifact now
 also carries `compiler.txt` with the `clang --version` that produced the
-archive.
+archive. That switch was measured on 2026-12-06 (run `47599723403`): all 35
+units in **4 h 23 m 45 s**, `WC_0.c` **13,491 s**, leaving 1 h 36 m under the
+cap. The same compiler on `macos-15-intel` did `WC_0.c` in 10,654 s, so the
+remaining gap to Linux is the hosted macOS runner; see
+[`ENGINE.md`](ENGINE.md#build-cost).
 
 ## `generate-c.yml`
 

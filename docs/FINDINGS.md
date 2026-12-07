@@ -10,6 +10,30 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### macOS O3 fits 6 h, but only just; the runner is the cause (2026-12-07)
+
+Run `47599723403` (commit `c0be40e`) compiled the macOS arm64 O3 engine with
+Homebrew clang **18.1.8** and published
+`engine-macos-arm64-static-o3.tar.zst`: 93,171,132 B, SHA-256 `17f35f31…`,
+`include/WC.h` `5f58ea91…`. The archive names
+`_weblox_wasm_trap_notify` (the weak hook in `deps/wabt/wasm-rt-impl.c`), so it
+is post-hook, not the old 120,740,121 B archive. All 35 units compiled in
+**4 h 23 m 45 s** (02:54:26Z -> 07:18:11Z), with `WC_0.c` at **13,491 s**.
+
+Apple clang's cancelled run had **17,521 s** for that unit, so the compiler
+switch bought **1.30x** — real, but it did not close the gap to Linux's
+**4,084 s**. The `macos-15-intel` leg, with the same Homebrew clang 18.1.8 and
+the same 4 vCPU as the Linux runner, took **10,654 s** for `WC_0.c` and
+3 h 48 m 53 s for all 35 units (run `47698657932`). Same compiler version, same
+sources, same core count, 2.6x slower: the hosted macOS runner is the cause,
+not Apple clang and not arm64. The arm64 compile now has **1 h 36 m** of
+headroom under GitHub's 6 h cap.
+
+The durable fix is to move the macOS compile to `ubuntu-24.04`: the leg only
+runs `clang -c` and `llvm-ar`, `rust.yml` already builds and signs Mach-O on
+Ubuntu with osxcross, and native `host-smoke` stays the gate. Not attempted for
+the engine; see [`ENGINE.md`](ENGINE.md#removing-the-macos-compile-from-the-critical-path).
+
 ### What each build lever buys, measured (2026-12-07)
 
 Measured on this machine (8 vCPU, 7.6 GiB, rustc 1.98.1 stable) with generated

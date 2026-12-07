@@ -66,7 +66,7 @@ may survive after the 15k lines are ported; it has not yet.
 | --- | --- | --- |
 | Output | 32 C translation units, 2,409,937,745 B | 926 files, 2.1 GB, 26,632,023 lines, **one crate** |
 | Transpile | 47 s (generator build 39 s) | 18.2 s, 720.5 MiB peak RSS |
-| Compile | O0 17 m 05 s / O3 1 h 38 m 13 s on linux-x64 4 vCPU; macOS O3 exceeded the 6 h job cap | `cargo check` dies 49 s in on 16 GiB; 54 m with 32 GB swap, then the runner is lost; **never completed** |
+| Compile | O0 17 m 05 s / O3 1 h 38 m 13 s on linux-x64 4 vCPU; macOS O3 4 h 23 m 45 s at LLVM 18.1.8 (Apple clang exceeded the 6 h cap) | `cargo check` dies 49 s in on 16 GiB; 54 m with 32 GB swap, then the runner is lost; **never completed** |
 | Instantiate | yes, live | **no** |
 | Host seam | 342 `w2c_env_*` definitions + 53-line C shim | 331 required trait methods (622 declared), no C shim |
 | Turn cost | 70-72 us median | unknown |
@@ -160,7 +160,7 @@ windows-arm64 build host crates with no engine link. See
 
 With wasm2rs the engine is ordinary Rust source, so in principle the same
 `cargo build --target` covers it: no per-target C archive, no per-platform
-clang, and none of the macOS C compile that exceeded the 6 h job cap. That is
+clang, and none of the 4 h 24 m macOS C compile. That is
 a real advantage, not a cosmetic one — but the build has never run, so it is
 a design property, not a measurement.
 
@@ -171,8 +171,8 @@ Three measured caveats keep it from changing the engine decision today:
 - **wasm2c is not actually capped at three targets.** `build-engine.yml`
   already has all six hosted legs (linux-x64, linux-arm64, macos-arm64,
   macos-x64, windows-x64, windows-arm64). The missing pieces are a published,
-  pinned archive per target and a macOS compile that fits 6 h — a CI and pin
-  task, not a compiler limitation.
+  pinned archive per target and a macOS compile with only 1 h 36 m under the 6 h
+  cap — a CI and pin task, not a compiler limitation.
 - **The host's hard cross-compile costs remain either way.** Metal, AppKit and
   CoreAudio still need the macOS SDK (`wgpu`, `winit`, `cpal`), and Windows
   MSVC still needs the CRT/SDK via `cargo-xwin`. wasm2rs removes the engine
