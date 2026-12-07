@@ -167,15 +167,16 @@ stays the shipping path.
 ### G3
 
 `tools/gen_wasm2rs_host.py` reads the 331 required methods from the generated
-`lib.rs` and emits a host crate whose imports all `unimplemented!()`.  It then
-instantiates the module, runs `__wasm_call_ctors`, the embind bindings and one
-`main_loop_iteration`.  The first panic names the first import the engine
-really needs; that is the next thing to port, not all 331 at once.
+`lib.rs` and emits a host crate whose imports all `unimplemented!()`.  When it
+runs, it instantiates the module, runs `__wasm_call_ctors`, the embind bindings
+and one `main_loop_iteration`.  The first panic names the first import the
+engine really needs; that is the next thing to port, not all 331 at once.
 
 `.github/workflows/wasm2rs-spike.yml` builds the host against the same target
-directory and runs it under a 180 s guest timeout.  The three imports that
-unblocked wasm2c's constructors are **native here**, so the first missing
-import will be a JS-side one.
+directory and runs it under a 180 s guest timeout.  `_emscripten_init_main_thread_js`
+is generated natively; the mailbox await is a no-op, not the wasm2c behavior.
+The first missing import is therefore expected to be a JS-side one, but no run
+has confirmed it: G3 has never built.
 
 ## What carries over
 
@@ -198,9 +199,11 @@ Until G2 and G3 pass, **do not port new wasm2c imports**. Only port scheduler
 logic that appears in the carry-over table above. Every additional
 `w2c_env_*` implementation is work the switch throws away.
 
-This is why the worker port (`_pthread_create_js` and the per-worker pump) is
-frozen: wasm2rs implements `__pthread_create_js` natively.  Port it only if
-G2 fails and the wasm2c host remains the shipping path.
+This is why the worker port (`_pthread_create_js` and the per-worker pump) was
+frozen while the switch looked viable: wasm2rs implements `__pthread_create_js`
+natively.  G2 has now failed and wasm2c remains the shipping path, so that
+freeze no longer applies.  The worker port is the next piece of wasm2c work if
+the host is to get past constructors; it is not part of this change.
 
 ## Risks
 
