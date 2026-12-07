@@ -269,9 +269,13 @@ here if it needs to be visible from the README).
   19,073 C lines, but it has ported only the guest/WASI/scheduler/fibre
   surface — about 15k C lines (window, GL/WebGPU, HTTP, WebSocket, audio,
   input, VFS/OPFS) remain, so the current ratio is parity, not a rewrite win.
-  The C ABI seam costs 4,095 generated lines plus a 53-line shim.  Decision:
-  keep Rust as the host and wasm2c as the engine.  See
-  [`docs/RUST-VS-C.md`](docs/RUST-VS-C.md) (2026-12-07).
+  The C ABI seam costs 4,095 generated lines plus a 53-line shim.  The
+  strongest argument for wasm2rs is cross-platform — the host builds for five
+  targets from one runner, but the prebuilt engine is pinned for only three —
+  though it is unrealised until the crate compiles once.  Decision: keep Rust
+  as the host and wasm2c as the engine.  See
+  [`docs/RUST-VS-C.md`](docs/RUST-VS-C.md#5-the-cross-platform-argument)
+  (2026-12-07).
 - `--split-dispatch` cannot split the 717k-line init function: measured on a
   scratch fork copy, `func348` is 287,580 IR nodes at depth 62 and fails
   `can_flatten` on wasm `try` regions (586 rejections; 9,286 `catch_unwind`

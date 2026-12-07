@@ -22,8 +22,14 @@ The Rust host instantiates the pinned wasm2c archive and passes `SMOKE_OK`,
 `CTORS_OK` and `TURN_OK`; it has no live join and no turn timing yet.  The
 wasm2c C ABI seam costs one 4,095-line generated file and a 53-line C file —
 not the main porting cost.  Decision: keep Rust as the host and wasm2c as the
-engine; switch the engine only when G2-G4 pass.  Details:
-[`RUST-VS-C.md`](RUST-VS-C.md).
+engine; switch the engine only when G2-G4 pass.  The strongest reason to keep
+wasm2rs on the roadmap is cross-platform: the host already cross-compiles to
+five targets from one Ubuntu runner, while `deps/pins.env` pins engine archives
+for only three, so the prebuilt engine — not the host toolchain — is what holds
+the matrix at three.  But the crate has not compiled for even one target, and
+`build-engine.yml` already has all six hosted legs, so wasm2c's gap is a pin
+and macOS-compile-time task, not an impossibility.  Details:
+[`RUST-VS-C.md`](RUST-VS-C.md#5-the-cross-platform-argument).
 
 ### `--split-dispatch` cannot split the 717k-line init function (2026-12-07)
 

@@ -144,7 +144,46 @@ repository is on a personal account.
 `__wasm_call_ctors`. Splitting into more files (`funcs_per_file`) groups whole
 functions only; it cannot split one function.
 
-## 5. Decision
+## 5. The cross-platform argument
+
+This is the strongest reason to keep wasm2rs on the roadmap, and it is worth
+stating with the current matrix rather than as a feeling.
+
+Today the **host** already cross-compiles from one `ubuntu-24.04` runner to
+five targets (`rust.yml`: `x86_64-unknown-linux-gnu`,
+`aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`,
+`x86_64-apple-darwin`). What stops three of them from being shippable is not
+the host toolchain but the **engine archive**: `deps/pins.env` pins only
+linux-x64, windows-x64 and macos-arm64, so linux-arm64, macos-x64 and
+windows-arm64 build host crates with no engine link. See
+[`CROSS-COMPILE.md`](CROSS-COMPILE.md#target-matrix).
+
+With wasm2rs the engine is ordinary Rust source, so in principle the same
+`cargo build --target` covers it: no per-target C archive, no per-platform
+clang, and none of the macOS C compile that exceeded the 6 h job cap. That is
+a real advantage, not a cosmetic one — but the build has never run, so it is
+a design property, not a measurement.
+
+Three measured caveats keep it from changing the engine decision today:
+
+- **It has not compiled for one target.** G2 fails on 16 GiB for linux-x64;
+  a six-target matrix multiplies a build that does not yet finish once.
+- **wasm2c is not actually capped at three targets.** `build-engine.yml`
+  already has all six hosted legs (linux-x64, linux-arm64, macos-arm64,
+  macos-x64, windows-x64, windows-arm64). The missing pieces are a published,
+  pinned archive per target and a macOS compile that fits 6 h — a CI and pin
+  task, not a compiler limitation.
+- **The host's hard cross-compile costs remain either way.** Metal, AppKit and
+  CoreAudio still need the macOS SDK (`wgpu`, `winit`, `cpal`), and Windows
+  MSVC still needs the CRT/SDK via `cargo-xwin`. wasm2rs removes the engine
+  archive, not the framework SDK.
+
+So: keep wasm2rs for the cross-platform story, but do not sell it as shipped
+cross-platform until it compiles once and then builds per target. The Rust
+host rewrite already delivers most of the day-to-day cross-compile win because
+it replaces Dawn, libcurl + OpenSSL, ngtcp2 + nghttp3 and SDL3 with crates.
+
+## 6. Decision
 
 **Keep going with Rust, on the wasm2c engine.**
 
@@ -170,7 +209,7 @@ What would change the decision:
   arm64). Record it in `RUST-REWRITE.md`; C is allowed where it is the better
   tool.
 
-## 6. Reproducing the numbers
+## 7. Reproducing the numbers
 
 ```sh
 # host source
