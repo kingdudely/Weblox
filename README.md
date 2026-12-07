@@ -193,6 +193,17 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- What each build lever buys, measured on generated proxies (8 vCPU, rustc
+  1.98.1): splitting one 16k-statement function into 200 functions cuts peak
+  RSS **2.8x** (797.8 → 288.1 MiB) and the ratio widens with size; the same 200
+  functions as 40 crates are **1.85x faster on 8 cores** and **3.6x lower
+  memory**, but 1.6x slower on one core; `-Zthreads=8` is **1.87x faster** on
+  the many-function crate and **slower** on the single function (3.42 → 4.36 s).
+  A concrete host instead of `Instance<H>` measured identical, and sccache-dist
+  / Buck2 distribute rustc invocations, not a crate — so the order is split the
+  function, then crates, then threads.  See
+  [`docs/RUST-VS-C.md`](docs/RUST-VS-C.md#measured-what-each-lever-actually-buys)
+  (2026-12-07).
 - The JSPI fibre runtime is Rust now: `weblox-engine/src/fibers.rs` (1,214
   lines) replaces `src/fibers.c`, with `corosensei` doing the stack switch.
   The only C is a 53-line `rt-shim.c`: `g_wasm_rt_jmp_buf` is thread-local and

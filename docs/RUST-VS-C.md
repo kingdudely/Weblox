@@ -213,25 +213,118 @@ The free `ubuntu-24.04` runner is **4 vCPU / 16 GiB** (macOS is 3 vCPU / 7 GB),
 so the ceiling on that leg is 4x, not "all the compute". A GitHub larger runner
 is organization-only and billed (see §4), so 4 cores is what G2 can have.
 
+### Measured: what each lever actually buys
+
+Measured 2026-12-07 on this machine (8 vCPU, 7.6 GiB, rustc 1.98.1 stable) with
+generated **proxies**, not the real crate: straight-line statement sequences with
+a branch per statement, in throw-away crates under `build/splitbench`. Peak RSS
+is `getrusage(RUSAGE_CHILDREN).ru_maxrss` from a fresh wrapper per run, so it
+includes cargo. The proxy is a shape test — a mechanism check — and its absolute
+numbers must not be scaled to `func348` (the largest proxy is 32k lines; the real
+function is 717k).
+
+**Lever 1, one function vs the same statements in 200 functions:**
+
+| Statements | One function | Peak RSS | 200 functions | Peak RSS | Memory ratio |
+| --- | --- | --- | --- | --- | --- |
+| 4,000 | 0.99 s | 200.5 MiB | 0.65 s | 132.9 MiB | 1.5x |
+| 8,000 | 1.63 s | 365.5 MiB | 1.21 s | 189.4 MiB | 1.9x |
+| 16,000 | 3.42 s | 797.8 MiB | 2.86 s | 288.1 MiB | **2.8x** |
+
+Both columns grow with size, but the one-function column grows much faster: the
+memory ratio widens 1.5x → 1.9x → 2.8x as the same code gets longer. Splitting a
+function at top-level statements is therefore worth more the bigger the function
+is, which is exactly the direction `func348` sits in.
+
+**Lever 2, one crate vs 40 crates holding the same 200 functions:**
+
+| | `-j1` | `-j8` | Peak child RSS |
+| --- | --- | --- | --- |
+| 1 crate | 2.31 s | 2.86 s | 288.2 MiB |
+| 40 crates | 3.74 s | **1.25 s** | **80.3 MiB** |
+
+Three things fall out of this table. The crate split is **1.85x faster on 8
+cores**; it is also **3.6x lower peak memory**, because each rustc sees one small
+crate instead of one big one; and on a single core it is **1.6x slower** (3.74 s
+vs 2.31 s), so the win is parallelism and unit size, not smaller units by
+themselves. Our runner has 4 vCPU, not 8, so the wall-clock gain there is
+**unmeasured** and will be smaller.
+
+**Lever 3, the parallel frontend on the same two crates:**
+
+| crate | off | `-Zthreads=4` | `-Zthreads=8` |
+| --- | --- | --- | --- |
+| one 16k-statement function | 3.42 s | 4.70 s | 4.36 s |
+| 200 functions | 2.86 s | **1.53 s** | 1.76 s |
+
+This is the clearest result of the three. `-Zthreads` **cannot help a single
+function** — it makes it slower, because the function is one item and the thread
+pool is pure overhead. On the many-function crate the same flag is **1.87x
+faster**, which is close to the 1.79x the Rust blog reports at 8 threads. So the
+frontend threads multiply the split; they do not replace it.
+
+The flag was accepted by **stable 1.98.1** under `RUSTC_BOOTSTRAP=1`, which is
+how it was measured. That is an unsupported escape hatch for a measurement, not
+a CI configuration; on nightly it is on by default (2 threads) and is set with
+`-Zunstable-options --jobs-frontend=N`.
+
+**A negative result: the generic `Instance<H>` is not the problem.** The
+generated crate puts all 156,294 functions inside one
+`impl<H: Imports + Clone + Send + 'static> Instance<H>` and resolves
+`self.imports.env_*` against a 622-method trait bound, which looked like a
+plausible frontend multiplier and is what the 2024 wasm2rs author suspected when
+his own 122 MB of generated code stalled in
+`rustc_trait_selection::…::normalize_with_depth_to`
+([forum post](https://users.rust-lang.org/t/trying-to-compile-122-mb-worth-of-generated-code/112770)).
+Measured proxy, 622 trait methods and 200 methods calling them: generic impl
+**0.28 s / 90.4 MiB**, concrete-host impl **0.28 s / 90.4 MiB** — identical. At
+200 methods the generic shape costs nothing measurable, so de-genericising the
+generated output is not worth a generator change on this evidence.
+
+### Distributed builds do not remove the single-crate limit
+
+Every distributed Rust build in use today distributes **rustc invocations**, and
+one invocation is one crate. None of them can split a crate or a function.
+
+- **sccache-dist** does distribute Rust compilation (Mozilla builds Firefox with
+  it), not just cache it. But it hands one compile request per rustc call to one
+  build server, so a 26.6M-line crate is still one machine's problem. It also
+  needs a Linux scheduler and build server, `bubblewrap`, and a server run as
+  root — none of which a GitHub-hosted runner can provide (no inbound network).
+- **Buck2 / Bazel remote execution** (BuildBuddy, EngFlow, BuildBarn) is the
+  other route, and `buck2-rustc-bootstrap` shows Rust compiling this way. Same
+  granularity: one action per crate. Adopting Buck2 would also mean replacing
+  cargo in this repository, for zero gain on the one crate that fails.
+
+So there is no "parallel method" being missed. The upstream project's own
+evidence says the same thing: `--split-dispatch` defaults to 512 under
+`--component` because "the jco component's three 40 K-line dispatches did not
+finish in LLVM at `-C opt-level=1` whole, and build in minutes as parts"
+(`wasm2rs` CLI reference, read 2026-12-07). Splitting is the mechanism their own
+build already depends on.
+
 What that means here, in order:
 
-1. **Split `func348` first** (§4A). This bounds frontend memory per function,
-   which is what currently kills the run; it does not require crates.
-2. **Then decide about crates.** Making each of the 628 `funcs_*` modules its
-   own crate would let `cargo -j4` use the cores, but the part functions need
-   `&mut Instance<H>` and its private fields/methods. They would have to become
-   free functions over a public `Instance` surface (inherent `impl`s cannot
-   cross crates), which is an API change to the generated output. Feldera did
-   not have this problem because its units take explicit circuit/catalog
-   arguments.
-3. **Nightly is optional and second-order.** `--jobs-frontend=4` could speed
-   the check up ~1.6x, but it adds memory, needs nightly, and the numbering
-   only pays off after step 1. Reproducibility of diagnostics is also not
-   guaranteed in that mode (Rust blog, known issues).
+1. **Split `func348` first** (§4A). The measured proxy says this is where the
+   memory goes: 2.8x at 32k lines and widening. This bounds frontend memory per
+   function, which is what currently kills the run; it does not require crates.
+2. **Then decide about crates.** The measured proxy says 40 crates buy 1.85x on
+   8 cores and 3.6x lower peak RSS, but 1.6x *slower* on one core. Making each
+   of the 628 `funcs_*` modules its own crate would let `cargo -j4` use the
+   cores, but the part functions need `&mut Instance<H>` and its private
+   fields/methods. They would have to become free functions over a public
+   `Instance` surface (inherent `impl`s cannot cross crates), which is an API
+   change to the generated output. Feldera did not have this problem because
+   its units take explicit circuit/catalog arguments.
+3. **Frontend threads are last and multiply the split.** Measured 1.87x on a
+   many-function crate and *slower* on one big function, so the flag only pays
+   after step 1. It also raises compiler memory, the binding constraint here,
+   and needs nightly for support (see the `RUSTC_BOOTSTRAP` note above).
 
 So the cheap path is not "more cores on Ubuntu"; it is "make the function
-smaller", then optionally "make the output many crates". The first is required
-for the second to matter.
+smaller", then optionally "make the output many crates", then threads. The
+first is required for the other two to matter, and the measured numbers above
+are the reason to do them in that order.
 
 ## 7. Decision
 

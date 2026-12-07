@@ -150,8 +150,10 @@ still produces 2.1 GB in 628 `funcs_*.rs`, and `funcs_0.rs` is byte-for-byte
 cannot split one function.  A 16-functions-per-file transpile is worse: 24.9 s,
 9,776 files and 26,686,911 lines, with `funcs_0.rs` still 717,119 lines.  One crate is one rustc process, so there is no C-style translation-unit split to
 bound peak memory, and `cargo -j` cannot parallelise 628 modules that live in
-one crate.  Cores and nightly's parallel frontend do not fix this; the
-function split comes first.  See
+one crate.  Cores and nightly's parallel frontend do not fix this: measured on
+generated proxies, `-Zthreads=8` made a single 16k-statement function **slower**
+(3.42 s to 4.36 s) while making the same statements as 200 functions 1.87x
+faster.  The function split comes first.  See
 [`RUST-VS-C.md`](RUST-VS-C.md#6-parallelising-the-build-on-linux-x64).
 
 #### Why the existing split flag does not reach `func348`

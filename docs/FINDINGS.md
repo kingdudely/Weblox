@@ -10,6 +10,48 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### What each build lever buys, measured (2026-12-07)
+
+Measured on this machine (8 vCPU, 7.6 GiB, rustc 1.98.1 stable) with generated
+**proxies** under `build/splitbench` — straight-line statement sequences with a
+branch per statement, in throw-away crates. These test a mechanism, not the
+real crate: the largest proxy is 32k lines and `func348` is 717k, so the
+absolute numbers must not be scaled to it. Peak RSS is
+`getrusage(RUSAGE_CHILDREN).ru_maxrss` from a fresh wrapper per run (includes
+cargo).
+
+Three levers, same code:
+
+| Lever | Result |
+| --- | --- |
+| one 16k-statement function → 200 functions | **797.8 → 288.1 MiB** peak (2.8x), 3.42 → 2.86 s. Ratio widens with size: 1.5x at 4k statements, 1.9x at 8k, 2.8x at 16k |
+| same 200 functions as 1 crate → 40 crates | **2.86 → 1.25 s** at `-j8` (1.85x) and **288.2 → 80.3 MiB** (3.6x), but **3.74 s vs 2.31 s at `-j1`** (1.6x slower) |
+| `-Zthreads` on the two crates | one function: 3.42 s → **4.36 s at 8 threads (slower)**; 200 functions: 2.86 s → **1.53 s at 4 threads (1.87x)** |
+
+So the frontend threads multiply a split; they cannot touch one huge function
+and actively cost time on it. The crate split needs cores to pay for its
+per-crate overhead (1.6x slower on one core), and our runner has 4 vCPU, not
+the 8 measured here, so its gain there is unmeasured. `-Zthreads` was accepted
+by stable 1.98.1 under `RUSTC_BOOTSTRAP=1`; that is a measurement hatch, not a
+CI setting.
+
+Two negative results worth keeping. **Generics are not the problem:** the
+generated crate's `impl<H: Imports + Clone + Send + 'static> Instance<H>` over a
+622-method trait bound, which the 2024 wasm2rs author suspected when 122 MB of
+generated code stalled in trait selection, measured **identical** to a concrete
+host (0.28 s / 90.4 MiB for both at 200 methods). **There is no distributed
+shortcut:** sccache-dist does distribute Rust compiles (Mozilla uses it for
+Firefox) and Buck2/Bazel remote execution can too, but both distribute rustc
+*invocations*, and one invocation is one crate — 26.6M lines still land on one
+machine. sccache-dist also needs a Linux scheduler plus `bubblewrap` and a
+root-run build server, none of which a hosted runner provides.
+
+Upstream agrees: `--split-dispatch` defaults to 512 under `--component` because
+"the jco component's three 40 K-line dispatches did not finish in LLVM at `-C
+opt-level=1` whole, and build in minutes as parts" (`wasm2rs` CLI reference,
+read 2026-12-07). Details:
+[`RUST-VS-C.md`](RUST-VS-C.md#measured-what-each-lever-actually-buys).
+
 ### More cores do not help G2; crate-shattering is the lever (2026-12-07)
 
 The generated crate is 628 `funcs_*.rs` **modules in one crate**, and one crate
@@ -29,6 +71,8 @@ that requires the function split first, then free functions over a public
 `Instance` surface (an inherent `impl` cannot cross crates). The free
 `ubuntu-24.04` runner is 4 vCPU / 16 GiB, so the ceiling is 4x; macOS is 3
 vCPU / 7 GB. Details: [`RUST-VS-C.md`](RUST-VS-C.md#6-parallelising-the-build-on-linux-x64).
+The proxy measurements above quantify each step; the order is function split,
+then crates, then frontend threads.
 
 ### Rust host vs C host, measured; the engine stays wasm2c (2026-12-07)
 
