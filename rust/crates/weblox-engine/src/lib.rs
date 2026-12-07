@@ -15,7 +15,11 @@ pub mod sys {
 }
 
 pub mod atomics;
+pub mod deferred;
 pub mod fibers;
+pub mod host_info;
+pub mod mailbox;
+pub mod thread;
 pub mod wasi;
 
 pub use sys::{w2c_WebClient, wasm_rt_shared_memory_t};
@@ -45,6 +49,26 @@ pub unsafe extern "C" fn w2c_env_memory(
     _env: *mut core::ffi::c_void,
 ) -> *mut wasm_rt_shared_memory_t {
     &raw mut g_mem
+}
+
+/// Keep the scheduler imports in the link.
+///
+/// Rust only emits a codegen unit the binary references, and the archive calls
+/// these `#[no_mangle]` functions from C.  Taking each address marks the whole
+/// module live; without this the link fails with `undefined symbol` even
+/// though the definitions exist.
+pub fn retain_scheduler_imports() {
+    let keep: [usize; 8] = [
+        thread::w2c_env_0x5Femscripten_init_main_thread_js as usize,
+        mailbox::w2c_env_0x5Femscripten_thread_mailbox_await as usize,
+        mailbox::w2c_env_0x5Femscripten_notify_mailbox_postmessage as usize,
+        mailbox::w2c_env_0x5Femscripten_thread_cleanup as usize,
+        deferred::w2c_env_emscripten_async_call as usize,
+        deferred::w2c_env_schedule_main_loop as usize,
+        host_info::w2c_env_emscripten_resize_heap as usize,
+        atomics::wasm_rt_atomic_notify as usize,
+    ];
+    std::hint::black_box(keep);
 }
 
 /// Initialise the WABT runtime once, before any memory or module work.

@@ -1,0 +1,125 @@
+name: wasm2rs-spike
+
+# G2 of the engine switch (docs/WASM2RS-SWITCH.md): compile the crate that
+# wasm2rs generates from the pinned WebClient.wasm.  G1 (transpile) is
+# measured; G3 (constructors and one turn) needs an Imports impl and is not
+# wired here yet.  Manual only: this is a measurement, not a gate on pushes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      wasm2rs_rev:
+        description: 'wasm2rs commit (empty = WASM2RS_REV from deps/pins.env)'
+        required: false
+        default: ''
+        type: string
+      full_build:
+        description: 'Run cargo build --release after cargo check'
+        required: false
+        default: true
+        type: boolean
+      jobs:
+        description: 'Parallel rustc jobs (also codegen-units for the build)'
+        required: false
+        default: '4'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasm2rs-spike
+  cancel-in-progress: false
+
+jobs:
+  transpile-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and verify the pinned wasm
+        run: |
+          set -euo pipefail
+          source deps/pins.env
+          url="https://setup.rbxcdn.com/webclient/$WASM_VERSION/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o WebClient.wasm "$url"
+          got=$(sha256sum WebClient.wasm | cut -d' ' -f1)
+          [ "$got" = "$WASM_SHA256" ] || {
+            echo "WebClient.wasm hash mismatch: want $WASM_SHA256 got $got" >&2
+            exit 1
+          }
+          echo "wasm: $(stat -c %s WebClient.wasm) bytes, sha256 $got"
+
+      - name: Install wasm2rs from the pinned fork
+        run: |
+          set -euo pipefail
+          source deps/pins.env
+          rev="${{ inputs.wasm2rs_rev }}"
+          [ -n "$rev" ] || rev="$WASM2RS_REV"
+          echo "wasm2rs: $WASM2RS_REPO @ $rev"
+          cargo install --git "$WASM2RS_REPO" --rev "$rev" \
+            --root "$PWD/tool" wasm2rs
+          ./tool/bin/wasm2rs --version
+          echo "rev=$rev" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Transpile (G1)
+        run: |
+          set -euo pipefail
+          # Named imports turn `fn import0` into `fn env_...`; without them the
+          # 622-method trait is unusable as a host interface.
+          /usr/bin/time -v ./tool/bin/wasm2rs \
+            --named-imports --named-exports \
+            WebClient.wasm engine_rs 256 8000000 2>&1 | tee transpile.log
+          {
+            echo "source_bytes=$(stat -c %s WebClient.wasm)"
+            echo "output=$(du -sh engine_rs | cut -f1)"
+            echo "files=$(find engine_rs -type f | wc -l)"
+            echo "func_files=$(find engine_rs -maxdepth 1 -name 'funcs_*.rs' | wc -l)"
+            echo "trait_methods=$(grep -c '^    fn ' engine_rs/lib.rs)"
+          } | tee sizes.txt
+          df -h . | tee -a sizes.txt
+
+      - name: cargo check (G2)
+        run: |
+          set -euo pipefail
+          cd engine_rs
+          # `cargo check` is enough to prove the crate type-checks; the
+          # generated release profile (codegen-units = 1, thin LTO) is
+          # overridden for the real build below.
+          /usr/bin/time -v cargo check --release 2>&1 | tee ../check.log
+          du -sh target | tee -a ../sizes.txt
+
+      - name: Reclaim check artifacts
+        run: |
+          set -euo pipefail
+          rm -rf engine_rs/target
+          df -h . | tee -a sizes.txt
+
+      - name: cargo build --release
+        if: ${{ inputs.full_build }}
+        run: |
+          set -euo pipefail
+          cd engine_rs
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${{ inputs.jobs }}" \
+          CARGO_PROFILE_RELEASE_LTO=false \
+          CARGO_BUILD_JOBS="${{ inputs.jobs }}" \
+            /usr/bin/time -v cargo build --release 2>&1 | tee ../build.log
+          df -h . | tee -a ../sizes.txt
+
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm2rs-spike-${{ github.run_id }}
+          path: |
+            transpile.log
+            check.log
+            build.log
+            sizes.txt
+          if-no-files-found: ignore
+          retention-days: 14

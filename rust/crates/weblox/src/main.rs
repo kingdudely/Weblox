@@ -92,6 +92,8 @@ fn self_test(ctors: bool, turn: bool) -> anyhow::Result<()> {
     // The C host called `weblox_fibers_init()` here, before the first wasm
     // call: the JSPI imports file continuation keys in this thread's registry.
     unsafe { engine::fibers::init() };
+    // Scheduler imports live in other codegen units; keep them in the link.
+    engine::retain_scheduler_imports();
 
     if ctors || turn {
         unsafe { engine::sys::w2c_WebClient_0x5F_wasm_call_ctors(&mut inst) };

@@ -490,17 +490,6 @@ pub unsafe extern "C" fn w2c_env_0x5Femscripten_fetch_get_response_headers_lengt
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Femscripten_init_main_thread_js(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Femscripten_init_main_thread_js");
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_0x5Femscripten_log_formatted(
     _env: *mut core::ffi::c_void,
     _a2: u32,
@@ -509,18 +498,6 @@ pub unsafe extern "C" fn w2c_env_0x5Femscripten_log_formatted(
     static FIRED: AtomicBool = AtomicBool::new(false);
     if !FIRED.swap(true, Ordering::Relaxed) {
         tracing::warn!("[stub] w2c_env_0x5Femscripten_log_formatted");
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Femscripten_notify_mailbox_postmessage(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-    _a3: u32,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Femscripten_notify_mailbox_postmessage");
     }
 }
 
@@ -549,28 +526,6 @@ pub unsafe extern "C" fn w2c_env_0x5Femscripten_runtime_keepalive_clear(
     static FIRED: AtomicBool = AtomicBool::new(false);
     if !FIRED.swap(true, Ordering::Relaxed) {
         tracing::warn!("[stub] w2c_env_0x5Femscripten_runtime_keepalive_clear");
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Femscripten_thread_cleanup(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Femscripten_thread_cleanup");
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Femscripten_thread_mailbox_await(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Femscripten_thread_mailbox_await");
     }
 }
 
@@ -718,19 +673,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_asm_const_int_sync_on_main_thread(
         tracing::warn!("[stub] w2c_env_emscripten_asm_const_int_sync_on_main_thread");
     }
     0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_async_call(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-    _a3: u32,
-    _a4: u32,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_emscripten_async_call");
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -950,18 +892,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_request_pointerlock(
     static FIRED: AtomicBool = AtomicBool::new(false);
     if !FIRED.swap(true, Ordering::Relaxed) {
         tracing::warn!("[stub] w2c_env_emscripten_request_pointerlock");
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_resize_heap(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-) -> u32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_emscripten_resize_heap");
     }
     0
 }
@@ -3418,14 +3348,6 @@ pub unsafe extern "C" fn w2c_env_reset_current_text_input(_env: *mut core::ffi::
     static FIRED: AtomicBool = AtomicBool::new(false);
     if !FIRED.swap(true, Ordering::Relaxed) {
         tracing::warn!("[stub] w2c_env_reset_current_text_input");
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_schedule_main_loop(_env: *mut core::ffi::c_void) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_schedule_main_loop");
     }
 }
 

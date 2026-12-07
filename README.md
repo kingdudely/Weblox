@@ -200,6 +200,14 @@ here if it needs to be visible from the README).
   park/resume probe returned its resume code (7) and reaped the root.  See
   [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md#the-port-landed-2026-12-07)
   (2026-12-07).
+- The Rust host runs the real constructors and one engine turn:
+  `--self-test --ctors` exits 0 with `CTORS_OK`, `--self-test --turn` exits 0
+  with `TURN_OK`.  The 45 s ctor spin needed three imports, not the scheduler:
+  `_emscripten_init_main_thread_js`, `_emscripten_thread_mailbox_await` and
+  `emscripten_resize_heap`, plus the deferred queue and mailbox registry.
+  Stubs log at WARN, so `RUST_LOG=warn` is required to see which one fired;
+  without it the spin looked silent.  `_pthread_create_js` and the worker pump
+  remain stubs (2026-12-07).
 - The fibre stack switch does not need hand-written asm: `corosensei` 0.3.4
   (MIT/Apache, `cfg-if` + `scopeguard`) covers x86_64 Linux/macOS/Windows and
   aarch64 Linux/macOS, and maps one-to-one onto minicoro's four calls.  Its
@@ -212,8 +220,8 @@ here if it needs to be visible from the README).
   `weblox-engine`, `weblox-gpu`); CI on `ubuntu-24.04` cross-compiles Linux
   x64/arm64, Windows x64 MSVC and both macOS arches via osxcross, no
   macOS/Windows runner. The real wasm2c engine now instantiates from pure
-  Rust (`SMOKE_OK mem=4294967296`); the fibre runtime is ported and the
-  constructors still need the worker/thread port (2026-12-07).
+  Rust (`SMOKE_OK mem=4294967296`); the fibre runtime, constructors and one
+  turn are ported, and the worker path remains (2026-12-07).
 - WASI previews 2 and 3 are component ABIs, so the wasm2c engine's six preview1
   imports cannot call a 2/3 host function from this build; implementing them
   would add dead code, not compatibility.  Preview 3 async has no wasm2c
@@ -257,8 +265,10 @@ here if it needs to be visible from the README).
 - slproweb removed the pinned OpenSSL 3.5.4 installer; 3.5.10 is served with a
   hash that disagrees with its published JSON (2026-12-07).
 - wasm2rs 0.7.0 cannot transpile the Roblox WebClient: unsupported
-  `I32x4MinS` (and MinU/MaxS/MaxU) SIMD ops. Patch adding all 12 integer
-  min/max ops (I8x16/I16x8/I32x4 x Min/Max x S/U) submitted upstream as PR
-  https://github.com/hirosassa/wasm2rs/pull/493; transpile of the WebClient
-  wasm now succeeds. Engine stays on wasm2c until the PR lands and is
-  validated end-to-end (2026-12-07).
+  `I32x4MinS` (and MinU/MaxS/MaxU) SIMD ops. The patch adding all 12 integer
+  min/max ops is PR https://github.com/hirosassa/wasm2rs/pull/493, still open
+  (checked 2026-12-07: head `f1ce5ff5`, +28/−0). The fork transpiles the
+  pinned wasm in 18.2 s (720.5 MiB peak RSS, 2.1 GB in 926 files with
+  `--named-imports`); compiling that crate is the open gate
+  (`wasm2rs-spike.yml`), so wasm2c stays the engine until it passes. See
+  [`docs/WASM2RS-SWITCH.md`](docs/WASM2RS-SWITCH.md) (2026-12-07).

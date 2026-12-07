@@ -307,8 +307,9 @@ Measured 2026-12-07, Linux x64, debug build:
   `4026531841`, `resume_parked(handle, 7)` made `park()` return 7, the root
   finished and `root_free` reaped it.  That exercises creation, the
   corosensei switch, trap-buffer save/restore, park, resume and teardown.
-- `--self-test --ctors` still spins in the worker wait and is killed at the
-  45 s timeout (exit 124); the fibre port is not what blocks the constructors.
+- `--self-test --ctors` exits 0 with `CTORS_OK`, and `--self-test --turn`
+  exits 0 with `TURN_OK`, after the scheduler bring-up below.  The fibre port
+  alone did not unblock the constructors; three imports did.
 
 The remaining modules
 (`imports`, `vfs`/`fs`/`opfs`, `http`, `fetch`, `websocket`, `webtransport`,
@@ -317,7 +318,34 @@ about 15k C lines.
 
 A generated stub only logs `unimplemented import` and returns zero.  If the
 engine gets past the constructors with a stub that matters, the stub's name is
-in the log; that is the next module to port.
+in the log; that is the next module to port.  The log is at WARN, so set
+`RUST_LOG=warn`: the default filter hides every stub name.
+
+### Scheduler bring-up (landed 2026-12-07)
+
+`--self-test --ctors` now exits 0 (`CTORS_OK`); `--self-test --turn` exits 0
+(`TURN_OK`).  The constructors were waiting on three imports, not on a worker:
+`_emscripten_init_main_thread_js`, `_emscripten_thread_mailbox_await` and
+`emscripten_resize_heap`.
+
+- `thread.rs` sets the mailbox id, writes the pthread ready flag at TCB+112,
+  fills the indirect-function-table holes, and runs `_emscripten_thread_init`
+  / `_emscripten_tls_init` in a guarded call on the live instance.
+- `mailbox.rs` is the 64-box registry with signal/await/postmessage routing;
+  `target == main` posts to the deferred queue, `target == self` to the local
+  turn, anything else signals that mailbox and wakes a blocking waiter.
+- `deferred.rs` is the 4096-slot queue, root-fibre registry, funcref-hole fill
+  and the 1 ms turn floor.  Turns stay off until `prepare` enables them, as in
+  C, so `--ctors` does not run a loop iteration.
+- `atomics.rs` blocks on a condition variable, services the deferred queue
+  every 4 ms while waiting, and exports `wasm_rt_atomic_wait32/64/notify` plus
+  `wake_addr` for the mailbox.  The JSPI parked-waiter path is not ported.
+
+16 of 342 `w2c_env_*` imports are implemented; 326 stubs remain, including
+`_pthread_create_js`, so the worker path is still C-shaped.  Two link facts
+cost time and are now recorded: `retain_scheduler_imports()` keeps the
+`#[no_mangle]` functions in the link, and `RUST_LOG=warn` is required to see
+which stub fired.
 
 ## Migration phases
 
@@ -326,14 +354,19 @@ in the log; that is the next module to port.
    [`CROSS-COMPILE.md`](CROSS-COMPILE.md).
 2. **ABI layer** (landed).  Generated the Rust `w2c_env_*` definitions from
    the pinned `WC.h` and linked the wasm2c archive.  `--self-test` runs the
-   real module; constructors need the thread/fiber port (see above).
+   real module; constructors and one turn pass (see above).
 3. **GPU.** Port the emdawnwebgpu descriptor decoding and the `webgpu.c`
    facade to `wgpu`.  `wasmerio/webgpu`'s generated lowering is the reference.
 4. **Networking.** `quinn` + `rustls` for WebTransport, `tungstenite` for
    WebSocket, `reqwest`/`rustls` for fetch and assets.
 5. **Window/audio.** `winit` + `raw-window-handle`, `cpal`, `gilrs`.
-6. **Engine.** Switch the wasm2c archive for wasm2rs-generated Rust once the
-   upstream PR lands and the CI benchmark shows parity.
+6. **Engine.** Switch the wasm2c archive for wasm2rs-generated Rust.  The
+   direction is decided; the gate is G1–G4 in
+   [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md): G1 transpile is measured, G2
+   compiles the 2.1 GB crate in `wasm2rs-spike.yml`, G3 runs constructors and
+   one turn, G4 compares turn time.  Until G2 and G3 pass, **do not port new
+   wasm2c imports**; only the scheduler logic in that document's carry-over
+   table is worth changing.
 
 ## Crate choices
 
@@ -377,7 +410,11 @@ in the log; that is the next module to port.
   codegen, not the crate, unless its import layer is proven reusable.
 - **wasm2rs is young.**  No published benchmark against wasm2c; default
   bounds checks cost up to ~48% on memory-heavy loops; `--unsafe-memory`
-  removes them.  Benchmark on the engine before switching.
+  removes them.  The pinned fork transpiles the module in 18.2 s to 2.1 GB of
+  Rust (G1, measured); compiling that crate is unmeasured and is G2.  The
+  generated profile is `codegen-units = 1` + thin LTO, so the spike overrides
+  both.  Default bounds checks and the 622-method `Imports` trait remain
+  before a parity number exists.  See [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).
 - **macOS SDK licensing.**  See [`CROSS-COMPILE.md`](CROSS-COMPILE.md).  The
   SDK is downloaded in CI, never committed.  Zig can link a plain Rust binary
   against its bundled `libSystem` stubs, but frameworks (`Metal`, `AppKit`,

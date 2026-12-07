@@ -10,6 +10,67 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Constructors and one turn run in the Rust host (2026-12-07)
+
+Before this slice `--self-test --ctors` had no output and was killed by a 45 s
+timeout (exit 124).  It now exits 0 and prints `CTORS_OK`; `--self-test
+--turn`, which also runs `_embind_initialize_bindings` and one
+`main_loop_iteration`, exits 0 and prints `TURN_OK`.
+
+The spin needed three imports, not a thread port:
+`_emscripten_init_main_thread_js` (set the mailbox id, write the pthread
+"started" flag at TCB+112, fill indirect-function-table holes and run
+`_emscripten_thread_init`/`_emscripten_tls_init` on the live instance),
+`_emscripten_thread_mailbox_await` (pump once on the main thread and clear the
+signal; arm a worker otherwise) and `emscripten_resize_heap` (grant a request
+that already fits the 4 GiB reservation).  `thread.rs`, `mailbox.rs`,
+`deferred.rs`, `atomics.rs` and `host_info.rs` now hold the logic: the 64-box
+mailbox registry, the 4096-slot deferred queue with root fibres and the 1 ms
+turn floor, the funcref-hole fill, and blocking wait/notify with a 4 ms service
+loop.  16 of 342 `w2c_env_*` imports are implemented; 326 generated stubs
+remain, including `_pthread_create_js` and the JSPI parked-waiter path.
+
+Two host-side gotchas, both measured:
+
+- The generated stubs log at WARN, but `EnvFilter::from_default_env()` with no
+  `RUST_LOG` defaults to `error`, so the 45 s spin printed **no stub name**.
+  `RUST_LOG=warn` showed the three imports above immediately.  Every future
+  "which import is missing" run starts with that variable.
+- Rust only links codegen units the binary references.  The new `#[no_mangle]`
+  imports were compiled but absent from the link (`undefined symbol` from
+  `WC_0.o`), because nothing in Rust called their module.  Taking each
+  function's address in `retain_scheduler_imports()` keeps them; this is the
+  cost of the C ABI seam and part of the argument for wasm2rs.
+
+### wasm2rs transpiles the pinned module; the 2.1 GB crate is the gate (2026-12-07)
+
+PR #493 (integer SIMD min/max) is still open: the GitHub API on 2026-12-07
+returns `state: open`, `merged: false`, `mergeable_state: unstable`, one
+commit and +28/−0 across two files, head
+`f1ce5ff5c1ebc1291d73f38ed227aab96a65eb4e`.  crates.io is still 0.7.0, which
+rejects `I32x4MinS`.
+
+Built from that fork rev (`cargo install --git … --rev …`, release build
+36.05 s).  The pinned `WebClient.wasm` is 104,059,139 bytes, SHA-256
+`89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2`, matching
+`WASM_SHA256`.  Transpiling it with `--named-imports --named-exports` takes
+18.2 s and peaks at 720.5 MiB RSS, producing 2.1 GB in 926 files: a 22 MB
+`lib.rs`, 628 `funcs_*.rs` (largest 50 MB) and one `data_*.bin` per segment.
+Without the named flags the same run takes 18.7 s / 746.4 MiB and emits a
+`fn import0 … fn import621` trait, so the flags are mandatory for host work.
+
+The crate is `Instance<H: Imports + Clone + Send + 'static>` with 622 `env_*`
+methods.  Exports are methods: `__wasm_call_ctors`,
+`_embind_initialize_bindings`, `main_loop_iteration`, `_emscripten_thread_init`,
+`_emscripten_tls_init`, `emscripten_stack_set_limits`, `pthread_self`.  Traps
+are a `Wasm2RsTrap` enum (`lib.rs:79`), not `g_wasm_rt_jmp_buf`.
+
+Not measured: compiling the crate.  It is 2.1 GB and this machine has 7.6 GiB
+RAM (3.8 GiB available), so a local `cargo check` would swap.  That is G2 in
+[`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md), wired as
+`.github/workflows/wasm2rs-spike.yml`; G3 is constructors and one turn with an
+`Imports` impl.  The engine stays on wasm2c until both pass.
+
 ### The JSPI fibre runtime is Rust; the trap buffer is a C TLS seam (2026-12-07)
 
 `src/fibers.c` (752 lines) is now `rust/crates/weblox-engine/src/fibers.rs`

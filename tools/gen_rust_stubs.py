@@ -32,6 +32,14 @@ IMPLEMENTED = {
     "w2c_env_fiber_destroy_js",
     "w2c_env_emscripten_unwind_to_js_event_loop",
     "w2c_env_emscripten_exit_with_live_runtime",
+    # Scheduler bring-up, defined in weblox-engine/src/{thread,mailbox,deferred,host_info}.rs.
+    "w2c_env_0x5Femscripten_init_main_thread_js",
+    "w2c_env_0x5Femscripten_thread_mailbox_await",
+    "w2c_env_0x5Femscripten_notify_mailbox_postmessage",
+    "w2c_env_0x5Femscripten_thread_cleanup",
+    "w2c_env_emscripten_async_call",
+    "w2c_env_schedule_main_loop",
+    "w2c_env_emscripten_resize_heap",
 }
 
 RETURN_TYPES = {

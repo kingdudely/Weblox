@@ -273,7 +273,7 @@ unsafe fn guest_size() -> u64 {
 }
 
 /// Validate a guest address range, like `guest_ptr()` in the C host.
-unsafe fn guest_bytes(address: u32, len: u32) -> Option<*mut u8> {
+pub unsafe fn guest_bytes(address: u32, len: u32) -> Option<*mut u8> {
     let data = crate::g_mem.data as *mut u8;
     let size = guest_size() as usize;
     let at = address as usize;
@@ -883,6 +883,40 @@ pub fn has_suspended_root() -> bool {
 
 pub fn live_runtime() -> bool {
     LIVE_RUNTIME.with(|v| v.get())
+}
+
+// ---------------------------------------------------------------------------
+// Guarded host calls
+// ---------------------------------------------------------------------------
+
+/// Run `body(arg)` under a fresh WABT trap guard, with the caller's runtime
+/// state saved and restored.  A trap is reported, never propagated: no longjmp
+/// may escape while a host lock is held.
+pub unsafe fn guarded_raw(body: unsafe extern "C" fn(*mut c_void), arg: *mut c_void) -> sys::wasm_rt_trap_t {
+    let mut saved = RuntimeState::fresh();
+    capture(&mut saved);
+    let trap = weblox_rt_try(Some(body), arg) as sys::wasm_rt_trap_t;
+    restore(&saved);
+    if trap != sys::wasm_rt_trap_t_WASM_RT_TRAP_NONE {
+        fiblog!("[fib] guarded call trapped: {}\n", wasm_strerror(trap));
+    }
+    trap
+}
+
+pub type InstBody = unsafe extern "C" fn(*mut sys::w2c_WebClient);
+
+unsafe extern "C" fn guarded_entry(arg: *mut c_void) {
+    let ctx = &*(arg as *const (InstBody, *mut sys::w2c_WebClient));
+    (ctx.0)(ctx.1);
+}
+
+/// [`guarded_raw`] for a body that takes the instance.
+pub unsafe fn guarded_call(
+    inst: *mut sys::w2c_WebClient,
+    body: InstBody,
+) -> sys::wasm_rt_trap_t {
+    let ctx = (body, inst);
+    guarded_raw(guarded_entry, &ctx as *const _ as *mut c_void)
 }
 
 // ---------------------------------------------------------------------------

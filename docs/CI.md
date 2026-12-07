@@ -465,3 +465,15 @@ On Windows the same run printed `ngtcp2 TLS backend unavailable; connect()
 reports an error` while configuring the nested ngtcp2, so the Windows host
 has no WebTransport TLS backend even though `build-engine` succeeded there.
 Treat Windows WebTransport as untested until that configure line changes.
+
+## `wasm2rs-spike.yml`
+
+Manual (`workflow_dispatch`) measurement for the engine switch in
+[`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).  It downloads `WebClient.wasm` from
+the same pinned URL as `generate-c.yml` and verifies `WASM_SHA256`, installs
+wasm2rs from `WASM2RS_REPO` at `WASM2RS_REV` (`deps/pins.env`, overridable by
+input), transpiles with `--named-imports --named-exports`, then runs
+`cargo check` (G2) and optionally `cargo build --release`.  It uploads logs and
+sizes only, never the 2.1 GB crate.  G1 is measured (18.2 s, 720.5 MiB, 2.1 GB
+in 926 files); G3 (constructors and one turn) is not wired because it needs an
+`Imports` implementation.
