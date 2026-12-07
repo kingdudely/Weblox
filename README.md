@@ -173,6 +173,8 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/INEXPERIENCE.md`](docs/INEXPERIENCE.md) | `InExperience.rbxm` contents, bytecode layout, signatures |
 | [`docs/ENGINE-ARTIFACTS.md`](docs/ENGINE-ARTIFACTS.md) | static-only decision, CI matrix, cross-platform gaps |
 | [`docs/REFERENCE-BUILDS.md`](docs/REFERENCE-BUILDS.md) | builder history and its non-obvious decisions |
+| [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md) | pure-Rust rewrite: workspace, ported modules, crate choices, phases |
+| [`docs/CROSS-COMPILE.md`](docs/CROSS-COMPILE.md) | one `ubuntu-24.04` runner, all targets, osxcross/cargo-xwin requirements |
 | [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
 | [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the host package |
 | [`docs/ORACLE.md`](docs/ORACLE.md) | Chrome as the only oracle: procedure, outputs, rules of evidence |
@@ -190,6 +192,11 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- Pure-Rust rewrite started in `rust/` (workspace: `weblox`, `weblox-host`,
+  `weblox-gpu`); CI on `ubuntu-24.04` cross-compiles Linux x64/arm64,
+  Windows x64 MSVC and both macOS arches via osxcross, no macOS/Windows
+  runner. `guest.h` and `mem.c` are ported; `--self-test` prints
+  `SMOKE_OK` (2026-12-07).
 - Present drops are zero; `WEBLOX_PRESENT_MODE=immediate` fixes perceived
   input/camera lag. Audio is ported via SDL3 with a lock-free SPSC ring buffer
   (~85 ms latency, matching ScriptProcessorNode quantum) (2026-12-07).

@@ -1,6 +1,8 @@
 # Rust host port (`host-rs-experimental`)
 
-Status: in progress. Branch only; `main` stays on the C host.
+Status: superseded by the pure-Rust rewrite in [`RUST-REWRITE.md`](RUST-REWRITE.md).
+This file records the earlier incremental port (`host-rs/`, C via `cc`) and is
+kept only as history. Branch only; `main` stays on the C host.
 
 ## Strategy
 - `host-rs/` is a Cargo crate that owns `main()` and compiles the *remaining*

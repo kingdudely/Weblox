@@ -10,6 +10,24 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Pure-Rust rewrite scaffold + single-runner cross-compile (2026-12-07)
+
+Started `rust/`, a pure-Rust workspace (`weblox`, `weblox-host`, `weblox-gpu`)
+that does not compile any C host module. Ported `src/guest.h` and `src/mem.c`;
+`weblox --self-test` prints `SMOKE_OK mem=4096` from the Rust memory view.
+
+Added `.github/workflows/rust.yml`, which cross-compiles from one
+`ubuntu-24.04` runner to `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
+(`gcc-aarch64-linux-gnu`), `x86_64-pc-windows-msvc` (`cargo-xwin`) and both
+macOS arches (`mbround18/setup-osxcross@v3`, SDK 13.3 from
+`joseluisq/macosx-sdks`). The macOS SDK is proprietary and downloaded in CI,
+never committed; the action's first run compiles osxcross for ~9 minutes.
+
+Constraint recorded: the engine archives are pinned only for `linux-x64`,
+`windows-x64` and `macos-arm64` in `deps/pins.env`; `linux-arm64`,
+`macos-x64` and `windows-arm64` have no archive yet and cannot link the
+engine. The host targets still build; see `docs/CROSS-COMPILE.md`.
+
 ### host-rs experimental branch: Rust host port scaffolding (2026-12-07)
 
 Created branch `host-rs-experimental`. A `host-rs/` Cargo crate wraps the

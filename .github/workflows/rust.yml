@@ -1,0 +1,109 @@
+name: rust
+
+# Cross-compile the pure-Rust rewrite from one ubuntu-24.04 runner.
+#
+# Targets:
+#   x86_64-unknown-linux-gnu   native
+#   aarch64-unknown-linux-gnu  gcc-aarch64-linux-gnu
+#   x86_64-pc-windows-msvc     cargo-xwin (Microsoft CRT/SDK downloaded)
+#   aarch64-apple-darwin       osxcross (SDK from joseluisq/macosx-sdks)
+#   x86_64-apple-darwin        osxcross
+#
+# The macOS SDK is proprietary.  The osxcross action downloads a repackaged SDK
+# from a public GitHub release; see docs/CROSS-COMPILE.md for the licensing
+# caveat.  No Apple runner is used.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [host-rs-experimental]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-pc-windows-msvc,aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install cross toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install cargo-xwin
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin
+
+      # Builds osxcross and sets CARGO_TARGET_*_LINKER + RUSTFLAGS.  First run
+      # is ~9 minutes; the action's cache makes later runs cheap.
+      - name: Set up osxcross
+        uses: mbround18/setup-osxcross@v3
+        with:
+          osx-version: '13.3'
+
+      - name: Build and self-test (native)
+        run: |
+          set -euo pipefail
+          cargo build --workspace --release --manifest-path rust/Cargo.toml
+          rust/target/release/weblox --self-test
+
+      - name: Build (Linux arm64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          cargo build --workspace --release \
+            --manifest-path rust/Cargo.toml \
+            --target aarch64-unknown-linux-gnu
+
+      - name: Build (Windows x64, MSVC)
+        run: |
+          set -euo pipefail
+          cargo xwin build --workspace --release \
+            --manifest-path rust/Cargo.toml \
+            --target x86_64-pc-windows-msvc
+
+      - name: Build (macOS arm64)
+        run: |
+          set -euo pipefail
+          cargo build --workspace --release \
+            --manifest-path rust/Cargo.toml \
+            --target aarch64-apple-darwin
+
+      - name: Build (macOS x64)
+        run: |
+          set -euo pipefail
+          cargo build --workspace --release \
+            --manifest-path rust/Cargo.toml \
+            --target x86_64-apple-darwin
+
+      - name: Verify artifacts
+        run: |
+          set -euo pipefail
+          file rust/target/aarch64-unknown-linux-gnu/release/weblox
+          file rust/target/x86_64-pc-windows-msvc/release/weblox.exe
+          file rust/target/aarch64-apple-darwin/release/weblox
+          file rust/target/x86_64-apple-darwin/release/weblox

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/weblox",
+    "crates/weblox-host",
+    "crates/weblox-gpu",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://github.com/kingdudely/Weblox"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "30.0.2"

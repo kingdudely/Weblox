@@ -25,3 +25,7 @@ data/opfs/
 tools/keep-play-extension/_metadata/
 # crash reports
 weblox-crash.log
+
+# Rust build output
+rust/target/
+host-rs/target/
