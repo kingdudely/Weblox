@@ -272,8 +272,10 @@ here if it needs to be visible from the README).
   The C ABI seam costs 4,095 generated lines plus a 53-line shim.  The
   strongest argument for wasm2rs is cross-platform — the host builds for five
   targets from one runner, but the prebuilt engine is pinned for only three —
-  though it is unrealised until the crate compiles once.  Decision: keep Rust
-  as the host and wasm2c as the engine.  See
+  though it is unrealised until the crate compiles once.  More cores do not
+  rescue G2: the 628 generated modules are one crate (one rustc process), and
+  nightly's parallel frontend parallelises items, not one 717k-line function.
+  Decision: keep Rust as the host and wasm2c as the engine.  See
   [`docs/RUST-VS-C.md`](docs/RUST-VS-C.md#5-the-cross-platform-argument)
   (2026-12-07).
 - `--split-dispatch` cannot split the 717k-line init function: measured on a

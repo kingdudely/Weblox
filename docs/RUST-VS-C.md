@@ -183,7 +183,57 @@ cross-platform until it compiles once and then builds per target. The Rust
 host rewrite already delivers most of the day-to-day cross-compile win because
 it replaces Dawn, libcurl + OpenSSL, ngtcp2 + nghttp3 and SDL3 with crates.
 
-## 6. Decision
+## 6. Parallelising the build on linux-x64
+
+"Use all the compute" is not a flag. Measured against what Rust and Cargo
+expose today:
+
+- **One crate is one rustc process.** Cargo's `-j` parallelises *crates*, and
+  a crate's codegen units after that. The generated output is 628
+  `funcs_*.rs` **modules inside one crate** (`lib.rs` declares `mod funcs_0;`
+  … `mod funcs_627;`), so `cargo -j4` has one unit of work. Extra cores stay
+  idle; `cargo check` also does no codegen, so `codegen-units`, LTO settings
+  and the Cranelift backend cannot help the failing step at all.
+- **Stable is sequential in the frontend.** The workspace pins stable 1.98.1.
+  The parallel frontend became the nightly default with `nightly-2026-11-14`
+  (2 threads), tunable with `-Zunstable-options --jobs-frontend=N` (Rust blog,
+  2026-11-16). It parallelises *items*: a single 717k-line function is one
+  item, so it cannot be split across threads. The same post reports average
+  `cargo check` speedups of 1.28x (2 threads), 1.61x (4) and 1.79x (8), and
+  warns that higher thread counts raise compiler memory — the binding
+  constraint here, not speed.
+- **Crate-shattering is the proven lever.** Feldera's SQL-to-Rust compiler
+  emitted ~100k lines in one crate, 30-45 min to build; emitting **1,106
+  crates**, each exporting one function with a top-level crate wiring them,
+  took the build to **150.24 s** and kept every core busy (2025-04-15). The
+  precondition is that each generated unit is a standalone function with
+  explicit inputs — no shared mutable instance.
+
+The free `ubuntu-24.04` runner is **4 vCPU / 16 GiB** (macOS is 3 vCPU / 7 GB),
+so the ceiling on that leg is 4x, not "all the compute". A GitHub larger runner
+is organization-only and billed (see §4), so 4 cores is what G2 can have.
+
+What that means here, in order:
+
+1. **Split `func348` first** (§4A). This bounds frontend memory per function,
+   which is what currently kills the run; it does not require crates.
+2. **Then decide about crates.** Making each of the 628 `funcs_*` modules its
+   own crate would let `cargo -j4` use the cores, but the part functions need
+   `&mut Instance<H>` and its private fields/methods. They would have to become
+   free functions over a public `Instance` surface (inherent `impl`s cannot
+   cross crates), which is an API change to the generated output. Feldera did
+   not have this problem because its units take explicit circuit/catalog
+   arguments.
+3. **Nightly is optional and second-order.** `--jobs-frontend=4` could speed
+   the check up ~1.6x, but it adds memory, needs nightly, and the numbering
+   only pays off after step 1. Reproducibility of diagnostics is also not
+   guaranteed in that mode (Rust blog, known issues).
+
+So the cheap path is not "more cores on Ubuntu"; it is "make the function
+smaller", then optionally "make the output many crates". The first is required
+for the second to matter.
+
+## 7. Decision
 
 **Keep going with Rust, on the wasm2c engine.**
 
@@ -209,7 +259,7 @@ What would change the decision:
   arm64). Record it in `RUST-REWRITE.md`; C is allowed where it is the better
   tool.
 
-## 7. Reproducing the numbers
+## 8. Reproducing the numbers
 
 ```sh
 # host source

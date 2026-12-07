@@ -10,6 +10,26 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### More cores do not help G2; crate-shattering is the lever (2026-12-07)
+
+The generated crate is 628 `funcs_*.rs` **modules in one crate**, and one crate
+is one rustc process, so Cargo `-j` has nothing to parallelise. `cargo check`
+does no codegen, so `codegen-units`, LTO and the Cranelift backend cannot help
+the failing step. Stable 1.98.1 (the workspace pin) has a sequential frontend;
+the parallel frontend is a nightly default since `nightly-2026-11-14` (2
+threads, `-Zunstable-options --jobs-frontend=N`) and parallelises **items** —
+one 717k-line function is one item. The Rust blog reports average `cargo
+check` gains of 1.28x / 1.61x / 1.79x at 2 / 4 / 8 threads and warns memory
+rises with threads.
+
+Feldera is the precedent for the real lever: ~100k generated lines in one
+crate took 30-45 min; emitting **1,106 crates**, each exporting one function
+and wired by a top-level crate, took **150.24 s** with every core busy. Here
+that requires the function split first, then free functions over a public
+`Instance` surface (an inherent `impl` cannot cross crates). The free
+`ubuntu-24.04` runner is 4 vCPU / 16 GiB, so the ceiling is 4x; macOS is 3
+vCPU / 7 GB. Details: [`RUST-VS-C.md`](RUST-VS-C.md#6-parallelising-the-build-on-linux-x64).
+
 ### Rust host vs C host, measured; the engine stays wasm2c (2026-12-07)
 
 The Rust host is **3,278 hand-written lines** (7,320 `.rs` lines minus the

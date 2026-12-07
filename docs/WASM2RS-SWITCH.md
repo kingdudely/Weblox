@@ -148,9 +148,11 @@ init function).  It has no `match pc` dispatch and no numeric arms, so
 still produces 2.1 GB in 628 `funcs_*.rs`, and `funcs_0.rs` is byte-for-byte
 717,119 lines.  `funcs_per_file` only groups whole functions into files; it
 cannot split one function.  A 16-functions-per-file transpile is worse: 24.9 s,
-9,776 files and 26,686,911 lines, with `funcs_0.rs` still 717,119 lines.  One
-crate is one rustc process, so there is no C-style translation-unit split to
-bound peak memory.
+9,776 files and 26,686,911 lines, with `funcs_0.rs` still 717,119 lines.  One crate is one rustc process, so there is no C-style translation-unit split to
+bound peak memory, and `cargo -j` cannot parallelise 628 modules that live in
+one crate.  Cores and nightly's parallel frontend do not fix this; the
+function split comes first.  See
+[`RUST-VS-C.md`](RUST-VS-C.md#6-parallelising-the-build-on-linux-x64).
 
 #### Why the existing split flag does not reach `func348`
 
