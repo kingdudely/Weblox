@@ -270,8 +270,13 @@ here if it needs to be visible from the README).
   (checked 2026-12-07: head `f1ce5ff5`, +28/−0). The fork transpiles the
   pinned wasm in 18.2 s (720.5 MiB peak RSS, 2.1 GB in 926 files with
   `--named-imports`), with 331 required host imports; the 17 thread, mailbox
-  and heap imports are native, so the wasm2c scheduler port is not carried.
-  Compiling it exhausts a 16 GiB runner's memory 49 s into `cargo check`
-  (13,911 MB to 138 MB available, then SIGTERM), so the spike now adds 32 GB
-  of swap; wasm2c stays the engine until that gate passes. See
+  and heap imports are native, but the mailbox and heap ones are stubs (no-op
+  await/post, `resize_heap -> 0`), so the wasm2c scheduler port is not carried
+  without a semantic gap.  Compiling it exhausts a 16 GiB runner's memory 49 s
+  into `cargo check` (13,911 MB to 138 MB available, then SIGTERM).  A 32 GB
+  swapfile got 54 minutes into the check before the hosted runner lost
+  communication; the init function is one 717k-line function and
+  `--split-dispatch` does not split it (a 16-functions-per-file transpile is
+  worse: 9,776 files).  Larger runners are organization-only, so G2 is blocked
+  and wasm2c stays the engine. See
   [`docs/WASM2RS-SWITCH.md`](docs/WASM2RS-SWITCH.md) (2026-12-07).

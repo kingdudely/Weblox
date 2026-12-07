@@ -24,7 +24,7 @@ on:
         default: '4'
         type: string
       runner:
-        description: 'Runner label; use a larger runner if the 16 GiB one dies in G2'
+        description: 'Runner label; larger runners need an org Team/Enterprise plan'
         required: false
         default: 'ubuntu-24.04'
         type: string
@@ -115,7 +115,8 @@ jobs:
           set -euo pipefail
           # Measured 2026-12-07: cargo check drives available memory from
           # 13,911 MB to 138 MB in 45 s and the 16 GiB runner is killed with
-          # SIGTERM.  The runner has 83 GB free disk, so swap keeps it alive.
+          # SIGTERM.  32 GB of swap does not make G2 pass: run 47857146931
+          # lost the hosted runner at 54m2s.  Kept for the record, not a fix.
           # /swapfile already exists on the image and is active, so fallocate
           # fails with "Text file busy".  Use a dedicated path.
           file=/swapfile-wasm2rs
@@ -133,8 +134,8 @@ jobs:
           cd engine_rs
           free -h | tee -a ../sizes.txt
           # A 2.1 GB crate is one rustc process; record available memory until
-          # the process exits.  The 2026-12-07 runs died 49 s in with a runner
-          # shutdown and no diagnostic, which this distinguishes from a
+          # the process exits.  The 2026-12-07 no-swap runs died 49 s in with a
+          # runner shutdown and no diagnostic, which this distinguishes from a
           # compiler error (a real error leaves check.log).
           ( while true; do
               free -m | awk '/^Mem:/ {print systime(), "avail_mb=" $7}'

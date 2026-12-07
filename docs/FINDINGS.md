@@ -71,25 +71,53 @@ are a `Wasm2RsTrap` enum (`lib.rs:79`), not `g_wasm_rt_jmp_buf`.
 the wasm2c scheduler ports by hand: `_emscripten_init_main_thread_js`,
 `_emscripten_thread_mailbox_await`, `__pthread_create_js`,
 `_emscripten_thread_cleanup`, `_emscripten_notify_mailbox_postmessage` and
-`emscripten_resize_heap`.  wasm2rs's `SharedMemory` and thread runtime own them,
-so `thread.rs`, `mailbox.rs`, `host_info.rs` and the atomics hooks are deleted
-rather than carried.  `--reentrant-imports` is rejected with an imported
+`emscripten_resize_heap`.  wasm2rs's `SharedMemory` and generated `Instance` own
+them, so `thread.rs`, `mailbox.rs`, `host_info.rs` and the atomics hooks have no
+wasm2rs counterpart.  They are **not deleted** from this repository while
+wasm2c is the shipping path.
+
+"Native" is not equivalent.  `src/codegen/wasi.rs` maps
+`_emscripten_thread_mailbox_await`, `_emscripten_thread_cleanup` and
+`_emscripten_thread_set_strongref` to `EmscriptenNoop1`,
+`_emscripten_notify_mailbox_postmessage` to `EmscriptenNoop2`, and generates
+`emscripten_resize_heap` as `{ 0 }`.  The wasm2c mailbox and heap behavior is
+stubbed, not ported.  `--reentrant-imports` is rejected with an imported
 memory (`reentrant_imports with an imported memory, table or global`), so a
 host import cannot call an export.
 
-G2 on the standard `ubuntu-24.04` runner (16 GiB) fails by exhausting memory.
+G2 on the standard `ubuntu-24.04` runner (16 GiB) fails.  Without swap,
 `cargo check` starts at 15:36:59 and available memory falls from 13,911 MB to
 138 MB by 15:37:37; at 15:37:55 the runner receives SIGTERM (exit 143) with no
-compiler diagnostic.  The trace is in the job log and `sizes.txt`.  The spike
-now creates 32 GB of swap on the runner's 83 GB free disk before G2, and takes
-a `runner` input for a larger label.
+compiler diagnostic.  With a 32 GB swapfile on `/swapfile-wasm2rs`, run
+`47857146931` started at 15:41:31Z and the hosted runner lost communication at
+16:35:33Z (54m2s) while `cargo check` was still in progress; GitHub uploaded no
+step log, so that cause is not captured.
 
-With a 32 GB swapfile on the dedicated path `/swapfile-wasm2rs` the runner
-survives: run `47857146931` was still in `cargo check` more than 16 minutes
-after dispatch.  The check has not completed, so G2 is still open.
+The crate is one 26,632,023-line Rust crate.  `funcs_0.rs` is a single
+717,119-line function (`func348`, the Emscripten init function) with no
+`match pc` dispatch and no numeric arms.  `--split-dispatch=128` therefore
+changes nothing: 19.8 s transpile, 2.1 GB, 628 `funcs_*.rs`, and `funcs_0.rs`
+is still 717,119 lines.  `funcs_per_file=16` is worse: 24.9 s, 9,776 files and
+26,686,911 lines, with the same 717,119-line `funcs_0.rs`.  It only groups whole
+functions; it cannot split one.  One crate is one rustc process, so there is no
+C-style translation-unit split to bound memory.
 
-G3 is constructors and one turn with an `Imports` impl.  The engine stays on
-wasm2c until G2 and G3 pass.  See [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).
+Larger GitHub-hosted runners are organization/enterprise Team or Enterprise
+Cloud only, billed even for public repositories, with a card and spending
+limit (GitHub docs, checked 2026-12-07:
+https://docs.github.com/en/actions/reference/runners/larger-runners).  A
+personal public repository cannot reach one.  G2 is blocked: it needs a
+wasm2rs generator change that splits the init function, or an org runner with
+>48 GB.  wasm2c stays the engine.
+
+G3 is constructors and one turn with an `Imports` impl.  It has not run: it is
+gated behind G2's build, and G2 never completes, so no missing import has been
+runtime-confirmed.  Statically, the only direct `self.imports.*` call in
+`func348` is `env_emscripten_asm_const_int` (`funcs_0.rs:682322` in the current
+named output); that is a source position, not execution order, because
+`func348` calls other functions first.  Do not port it on that basis.
+
+See [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).
 
 ### The JSPI fibre runtime is Rust; the trap buffer is a C TLS seam (2026-12-07)
 

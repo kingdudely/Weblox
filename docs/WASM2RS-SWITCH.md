@@ -1,9 +1,10 @@
 # Switching the engine to wasm2rs
 
-Status 2026-12-07: the switch is the decided direction, and G1 (transpile) is
-measured. G2 (compile the generated crate), G3 (constructors and one turn) and
-G4 (turn-time parity) are open. **wasm2c remains the only validated engine
-until G2 and G3 pass.**
+Status 2026-12-07: G1 (transpile) passes. G2 (compile the generated crate)
+fails on the free 16 GiB runner: the runner lost communication 54m2s into
+`cargo check` even with 32 GB of swap. G3 and G4 are blocked behind G2, so the
+switch is **blocked under the free-runner constraint**. **wasm2c remains the
+only validated engine.**
 
 ## Why switch
 
@@ -37,7 +38,7 @@ release as soon as it contains the patch.
 | Gate | What it proves | State |
 | --- | --- | --- |
 | G1 | The pinned wasm transpiles | **measured, passes** |
-| G2 | The generated crate compiles | unmeasured; `wasm2rs-spike.yml` |
+| G2 | The generated crate compiles | **failed on 16 GiB**; needs >48 GB or a generator change |
 | G3 | Instantiate, run `__wasm_call_ctors`, run one `main_loop_iteration` | unmeasured; needs an `Imports` impl |
 | G4 | Turn time is acceptable against wasm2c | unmeasured |
 
@@ -92,8 +93,25 @@ the six WASI preview1 calls.
 
 That is the entire scheduler surface the wasm2c host ports by hand.  In a
 wasm2rs world `thread.rs`, `mailbox.rs`, `host_info.rs` and the atomics hooks
-are not carried at all; wasm2rs's `SharedMemory` and thread runtime own them.
-It also means G3 can run constructors without a thread port.
+have no host-side counterpart; the generated `Instance` owns them.  **Nothing
+is deleted from this repository**: wasm2c is still the shipping path and the
+switch is blocked, so those files stay until the switch actually lands.
+
+"Native" does not mean equivalent.  `src/codegen/wasi.rs` maps
+`_emscripten_thread_mailbox_await`, `_emscripten_thread_cleanup` and
+`_emscripten_thread_set_strongref` to `EmscriptenNoop1`, and
+`_emscripten_notify_mailbox_postmessage` to `EmscriptenNoop2`: the generated
+bodies do nothing.  `emscripten_resize_heap` is generated as `{ 0 }`, i.e.
+always failure.  The wasm2c `mailbox.rs` and `host_info.rs` implement real
+wakeups and a real grow; wasm2rs stubs them.  For constructors that may be
+harmless, but for worker wakeups and memory growth it is a semantic gap that
+G3/G4 must measure, not a free deletion of boilerplate.
+
+The generated `emscripten_pthread_create_js` is an inherent `Instance` method
+(`lib.rs:365965` in the current named output) that spawns a `std::thread` and
+runs `_emscripten_thread_init` / `_emscripten_tls_init` / the start routine /
+`_emscripten_thread_exit`.  It is not a host import, so the host cannot
+override it without changing wasm2rs.
 
 The 331 required methods are the JS surface: by class over all 342 env imports,
 `gl` 103, `webgpu` 61, `emscripten` 75, `other` 66, `opfs` 15,
@@ -110,17 +128,41 @@ The generated crate is 2.1 GB of Rust.  This machine has 7.6 GiB of RAM
 (3.8 GiB available), so compiling it here would swap or OOM; the gate is
 `.github/workflows/wasm2rs-spike.yml` on a runner.
 
-Measured 2026-12-07 on `ubuntu-24.04` (16 GiB): the runner dies 49 s into
-`cargo check`, always with no compiler diagnostic.  Available memory falls
-from 13,911 MB to 138 MB in 45 s, then the agent receives SIGTERM (exit 143),
-so this is memory exhaustion, not a type error.  The workflow now adds 32 GB
-of swap on the runner's 83 GB free disk before G2; it also overrides the
-generated `codegen-units = 1` / `lto = "thin"` profile for the later build.
-A larger runner is the other way out; the spike takes a `runner` input.
+Measured 2026-12-07 on `ubuntu-24.04` (16 GiB), no swap: the runner dies 49 s
+into `cargo check`, always with no compiler diagnostic.  Available memory
+falls from 13,911 MB to 138 MB in 45 s, then the agent receives SIGTERM (exit
+143), so that failure is memory exhaustion, not a type error.
 
-With the 32 GB swapfile the runner survives.  Run `47857146931`, dispatched
-2026-12-07T15:41:27Z, was still in `cargo check` more than 16 minutes later.
-The check has not completed, so G2 stays open.
+With 32 GB of swap (`/swapfile-wasm2rs`), run `47857146931` started at
+15:41:31Z and the hosted runner **lost communication with the server** at
+16:35:33Z, 54m2s later, while `cargo check` was still in progress.  GitHub
+uploaded no step log (`BlobNotFound`), so the cause of that death is not
+captured; it is consistent with the same memory exhaustion reaching RAM+swap,
+not proven.
+
+The shape explains it.  The crate is 26,632,023 lines in one Rust crate, and
+`funcs_0.rs` is a **single** 717,119-line function, `func348` (the Emscripten
+init function).  It has no `match pc` dispatch and no numeric arms, so
+`--split-dispatch=128` changes nothing: the split transpile takes 19.8 s,
+still produces 2.1 GB in 628 `funcs_*.rs`, and `funcs_0.rs` is byte-for-byte
+717,119 lines.  `funcs_per_file` only groups whole functions into files; it
+cannot split one function.  A 16-functions-per-file transpile is worse: 24.9 s,
+9,776 files and 26,686,911 lines, with `funcs_0.rs` still 717,119 lines.  One
+crate is one rustc process, so there is no C-style translation-unit split to
+bound peak memory.
+
+A larger GitHub-hosted runner is the obvious way out, but larger runners are
+available only to organizations and enterprises on GitHub Team or Enterprise
+Cloud, are billed per minute even for public repositories, and need a credit
+card and a spending limit (GitHub docs, checked 2026-12-07:
+https://docs.github.com/en/actions/reference/runners/larger-runners).  This
+repository is owned by a personal account, so the `runner` input cannot reach
+one today.
+
+G2 is therefore **blocked**, not merely unmeasured.  It needs either a
+wasm2rs generator change that splits the 717k-line init function into bounded
+units, or an organization runner with >48 GB.  Until then the wasm2c engine
+stays the shipping path.
 
 ### G3
 
@@ -143,10 +185,10 @@ The scheduler *logic* is engine-neutral; the ABI wrappers are not.
 | --- | --- | --- |
 | `fibers.rs` | corosensei fibres, registry, park/resume, root launch | trap capture through `g_wasm_rt_jmp_buf`; `rt-shim.c` |
 | `deferred.rs` | queue, root registry, 1 ms turn floor | funcref dispatch; it backs the host imports `env_emscripten_async_call`, `env_schedule_main_loop` and `env_emscripten_asm_const_async_on_main_thread` |
-| `mailbox.rs` | **nothing** | `_emscripten_notify_mailbox_postmessage` and the await are native |
+| `mailbox.rs` | **nothing** | wasm2rs emits no-ops for await/post; not equivalent |
 | `atomics.rs` | **nothing** | `SharedMemory` implements wait/notify natively |
-| `thread.rs` | **nothing** | all six thread/init imports are native |
-| `host_info.rs` | **nothing** | `emscripten_resize_heap` is native |
+| `thread.rs` | **nothing** | generated `pthread_create_js` uses `std::thread` |
+| `host_info.rs` | **nothing** | `emscripten_resize_heap` is generated as `{ 0 }` |
 | `imports.rs` (326 stubs) | nothing | one 331-method `Imports` impl |
 | `rt-shim.c` (53 lines) | nothing | deleted |
 
@@ -162,9 +204,11 @@ G2 fails and the wasm2c host remains the shipping path.
 
 ## Risks
 
-- **Compile resources.** 2.1 GB, `codegen-units = 1`, thin LTO. Unknown wall
-  time and peak RSS. This is G2, and a failure here means wait for wasm2rs's
-  large-module story to improve, not "try harder".
+- **Compile resources.** 2.1 GB / 26.6M lines in one crate; G2 dies on 16 GiB
+  (49 s without swap, 54 min with 32 GB of swap and then the runner is lost).
+  A 717k-line init function is the bulk of it and no current flag splits it.
+  A failure here means wait for wasm2rs's large-module story to improve, not
+  "try harder".
 - **622 vs 342 imports.** Reconcile before writing the host.
 - **Trap model.** `Wasm2RsTrap` is typed; the fibre runtime's C trap buffer and
   `weblox_rt_try` do not exist in the generated crate. How a trap crosses a
