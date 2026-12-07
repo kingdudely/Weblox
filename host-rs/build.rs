@@ -78,7 +78,6 @@ fn main() {
         .include(repo.join("build").join("assets").join("ngtcp2-build").join("lib").join("includes"))
         .include(repo.join("build").join("assets").join("ngtcp2-src").join("ngtcp2-1.26.0").join("crypto").join("includes"))
         .include(repo.join("build").join("assets").join("nghttp3-src").join("nghttp3-1.19.0").join("lib").join("includes"))
-        .include(repo.join("build").join("assets").join("native-dawn-0.1.6-linux-x64").join("include"))
         .include(repo.join("build"))
         .define("WEBLOX_HAVE_SDL3", "1")
         .define("WEBLOX_USE_HTTP", "1")
@@ -86,8 +85,6 @@ fn main() {
         .define("WEBLOX_HAVE_NGTCP2", "1")
         .define("WEBLOX_HAVE_NGHTTP3", "1")
         .define("WEBLOX_HAVE_NGTCP2_TLS", "1")
-        .define("WEBLOX_HAVE_DAWN", "1")
-        .define("WEBLOX_HAVE_DAWN_SURFACE", "1")
         .define("WEBLOX_SOURCE_DIR", format!("\"{}\"", repo.display()).as_str())
         .define("WEBLOX_ASSET_VERSION", "\"experimental\"");
     if yyjson_dir.exists() {
@@ -105,14 +102,18 @@ fn main() {
             continue;
         }
         let name = p.file_name().unwrap().to_string_lossy();
-        if name == "main.c" {
-            continue;
+        if name == "main.c" || name == "webgpu.c" || name == "webgpu_imports.c" || name == "mem.c" {
+            continue; // ported to Rust (host-rs/src/lib.rs::mem)
         }
         cc_build.file(&p);
     }
     let stubs = repo.join("build").join("stubs.c");
     if stubs.exists() {
         cc_build.file(&stubs);
+    }
+    let wg_stubs = manifest_dir.join("webgpu_stubs.c");
+    if wg_stubs.exists() {
+        cc_build.file(&wg_stubs);
     }
     // wasm-rt-impl*.c are already inside libwebloxengine.a; do not recompile.
     let yyjson_c = yyjson_dir.join("yyjson.c");
@@ -135,7 +136,6 @@ fn main() {
         .include(repo.join("build").join("assets").join("ngtcp2-build").join("lib").join("includes"))
         .include(repo.join("build").join("assets").join("ngtcp2-src").join("ngtcp2-1.26.0").join("crypto").join("includes"))
         .include(repo.join("build").join("assets").join("nghttp3-src").join("nghttp3-1.19.0").join("lib").join("includes"))
-        .include(repo.join("build").join("assets").join("native-dawn-0.1.6-linux-x64").join("include"))
         .include(repo.join("build"))
         .define("main", "weblox_c_main")
         .define("WEBLOX_HAVE_SDL3", "1")
@@ -144,8 +144,6 @@ fn main() {
         .define("WEBLOX_HAVE_NGTCP2", "1")
         .define("WEBLOX_HAVE_NGHTTP3", "1")
         .define("WEBLOX_HAVE_NGTCP2_TLS", "1")
-        .define("WEBLOX_HAVE_DAWN", "1")
-        .define("WEBLOX_HAVE_DAWN_SURFACE", "1")
         .define("WEBLOX_SOURCE_DIR", format!("\"{}\"", repo.display()).as_str())
         .define("WEBLOX_ASSET_VERSION", "\"experimental\"");
     if yyjson_dir.exists() {
@@ -217,13 +215,6 @@ fn main() {
     println!("cargo:rustc-link-lib=crypto");
 
     println!("cargo:rustc-link-arg=-Wl,--end-group");
-    let dawn_lib = repo.join("build").join("assets").join("native-dawn-0.1.6-linux-x64").join("lib");
-    if dawn_lib.exists() {
-        println!("cargo:rustc-link-search=native={}", dawn_lib.display());
-        println!("cargo:rustc-link-lib=dylib=webgpu_dawn");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dawn_lib.display());
-    }
-
     println!("cargo:rerun-if-changed={}", wc_h.display());
     println!("cargo:rerun-if-env-changed=WEBLOX_ENGINE_DIR");
     println!("cargo:rerun-if-env-changed=WEBLOX_ENGINE_MODE");

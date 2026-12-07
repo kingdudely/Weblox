@@ -10,23 +10,40 @@
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
+// Rust port of src/mem.c: owns the `weblox_instance` global and exposes the
+// guest linear-memory base/size.  Compiled out of the C build (see build.rs).
+pub mod mem {
+    use super::*;
+
+    #[unsafe(no_mangle)]
+    pub static mut weblox_instance: *mut w2c_WebClient = core::ptr::null_mut();
+
+    unsafe extern "C" {
+        static mut g_mem: wasm_rt_shared_memory_t;
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn weblox_mem_base() -> *mut u8 {
+        g_mem.data
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn weblox_mem_size() -> u64 {
+        g_mem.size
+    }
+}
+
 // Rust port of src/guest.h.  The C originals remain authoritative until this
 // module is wired in; this is the template for how a module gets ported.
 pub mod guest {
     use super::*;
 
-    #[link(name = "webloxhost_c")]
-    unsafe extern "C" {
-        pub fn weblox_mem_base() -> *mut u8;
-        pub fn weblox_mem_size() -> u64;
-    }
-
     /// Bounds-checked view into guest linear memory.  Returns None on any
     /// out-of-range access, mirroring guest_ptr() in src/guest.h.
     pub fn guest_ptr(address: u32, need: usize) -> Option<*mut u8> {
         unsafe {
-            let base = weblox_mem_base();
-            let size = weblox_mem_size() as usize;
+            let base = crate::mem::weblox_mem_base();
+            let size = crate::mem::weblox_mem_size() as usize;
             if base.is_null() {
                 return None;
             }
@@ -46,7 +63,7 @@ pub mod guest {
             None => "",
             Some(p) => unsafe {
                 let mut i = 0usize;
-                let limit = (weblox_mem_size() as usize).saturating_sub(address as usize);
+                let limit = (crate::mem::weblox_mem_size() as usize).saturating_sub(address as usize);
                 while i < limit && *p.add(i) != 0 {
                     i += 1;
                 }

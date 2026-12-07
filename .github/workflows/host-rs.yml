@@ -1,0 +1,77 @@
+name: host-rs
+
+# Experimental Rust host build on the host-rs-experimental branch.
+# Single stable runner (ubuntu-24.04) per the user's preference; cross-compiling
+# other targets is a follow-up.  Gates: cmake engine build + cargo build + --self-test.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [host-rs-experimental]
+    paths:
+      - 'host-rs/**'
+      - 'src/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - '.github/workflows/host-rs.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-rs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config python3 \
+            libssl-dev libcurl4-openssl-dev \
+            libsdl3-dev 2>/dev/null || true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host-rs
+
+      - name: Configure CMake (engine)
+        run: |
+          set -euo pipefail
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 | tee ci-logs/configure.log
+
+      - name: Build engine
+        run: |
+          set -euo pipefail
+          mkdir -p ci-logs
+          cmake --build build --config Release 2>&1 | tee ci-logs/build.log
+
+      - name: Build host-rs
+        run: |
+          set -euo pipefail
+          cd host-rs
+          cargo build 2>&1 | tee ../ci-logs/cargo.log
+
+      - name: Self-test
+        run: |
+          set -euo pipefail
+          host-rs/target/debug/weblox --self-test
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-rs-logs
+          path: ci-logs/
+          if-no-files-found: warn
