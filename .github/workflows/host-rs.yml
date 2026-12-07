@@ -25,7 +25,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: host-rs-${{ github.ref }}
+  # The wasm2rs spike is dispatched on this same ref; without the input in the
+  # group its push-triggered sibling cancels it mid-compile (observed on run
+  # 47854721229, killed 50 s into cargo check).
+  group: host-rs-${{ github.ref }}-${{ github.event.inputs.wasm2rs_spike || 'build' }}
   cancel-in-progress: true
 
 jobs:

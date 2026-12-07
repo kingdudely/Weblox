@@ -97,7 +97,7 @@ jobs:
             echo "output=$(du -sh engine_rs | cut -f1)"
             echo "files=$(find engine_rs -type f | wc -l)"
             echo "func_files=$(find engine_rs -maxdepth 1 -name 'funcs_*.rs' | wc -l)"
-            echo "trait_methods=$(grep -c '^    fn ' engine_rs/lib.rs)"
+            echo "required_imports=$(grep -cE '^    fn env_.*;$' engine_rs/lib.rs)"
           } | tee sizes.txt
           df -h . | tee -a sizes.txt
 
