@@ -110,6 +110,18 @@ jobs:
           } | tee sizes.txt
           df -h . | tee -a sizes.txt
 
+      - name: Add swap for the 2.1 GB crate
+        run: |
+          set -euo pipefail
+          # Measured 2026-12-07: cargo check drives available memory from
+          # 13,911 MB to 138 MB in 45 s and the 16 GiB runner is killed with
+          # SIGTERM.  The runner has 83 GB free disk, so swap keeps it alive.
+          sudo fallocate -l 32G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h | tee -a sizes.txt
+
       - name: cargo check (G2)
         run: |
           set -euo pipefail

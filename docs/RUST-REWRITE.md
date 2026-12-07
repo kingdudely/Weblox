@@ -413,7 +413,9 @@ which stub fired.
   removes them.  The pinned fork transpiles the module in 18.2 s to 2.1 GB of
   Rust (G1, measured); compiling that crate is unmeasured and is G2.  The
   generated profile is `codegen-units = 1` + thin LTO, so the spike overrides
-  both.  The `Imports` trait declares 622 methods but needs 331; the other 291
+  both.  On a 16 GiB runner `cargo check` exhausts memory 49 s in (13,911 MB
+  to 138 MB available, then SIGTERM), so the spike adds 32 GB of swap.  The
+  `Imports` trait declares 622 methods but needs 331; the other 291
   are provided helpers.  Of the 342 env imports, 17 (including all the thread,
   mailbox and heap imports) are native, so `thread.rs`, `mailbox.rs`,
   `host_info.rs` and the atomics hooks do not carry over.  Default bounds

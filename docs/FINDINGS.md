@@ -77,11 +77,15 @@ rather than carried.  `--reentrant-imports` is rejected with an imported
 memory (`reentrant_imports with an imported memory, table or global`), so a
 host import cannot call an export.
 
-Not measured: compiling the crate.  It is 2.1 GB and this machine has 7.6 GiB
-RAM (3.8 GiB available), so a local `cargo check` would swap.  That is G2 in
-[`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md), wired as
-`.github/workflows/wasm2rs-spike.yml`; G3 is constructors and one turn with an
-`Imports` impl.  The engine stays on wasm2c until both pass.
+G2 on the standard `ubuntu-24.04` runner (16 GiB) fails by exhausting memory.
+`cargo check` starts at 15:36:59 and available memory falls from 13,911 MB to
+138 MB by 15:37:37; at 15:37:55 the runner receives SIGTERM (exit 143) with no
+compiler diagnostic.  The trace is in the job log and `sizes.txt`.  The spike
+now creates 32 GB of swap on the runner's 83 GB free disk before G2, and takes
+a `runner` input for a larger label.
+
+G3 is constructors and one turn with an `Imports` impl.  The engine stays on
+wasm2c until G2 and G3 pass.  See [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).
 
 ### The JSPI fibre runtime is Rust; the trap buffer is a C TLS seam (2026-12-07)
 

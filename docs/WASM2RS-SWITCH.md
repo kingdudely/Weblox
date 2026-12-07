@@ -106,11 +106,17 @@ callback that must re-enter the instance needs a different design.
 
 ### G2
 
-The generated crate is 2.1 GB of Rust. This machine has 7.6 GiB of RAM
+The generated crate is 2.1 GB of Rust.  This machine has 7.6 GiB of RAM
 (3.8 GiB available), so compiling it here would swap or OOM; the gate is
-`.github/workflows/wasm2rs-spike.yml` on a runner. The workflow overrides the
-generated `codegen-units = 1` / `lto = "thin"` profile because those settings
-on 2.1 GB are the most likely way to exhaust the runner.
+`.github/workflows/wasm2rs-spike.yml` on a runner.
+
+Measured 2026-12-07 on `ubuntu-24.04` (16 GiB): the runner dies 49 s into
+`cargo check`, always with no compiler diagnostic.  Available memory falls
+from 13,911 MB to 138 MB in 45 s, then the agent receives SIGTERM (exit 143),
+so this is memory exhaustion, not a type error.  The workflow now adds 32 GB
+of swap on the runner's 83 GB free disk before G2; it also overrides the
+generated `codegen-units = 1` / `lto = "thin"` profile for the later build.
+A larger runner is the other way out; the spike takes a `runner` input.
 
 ### G3
 
