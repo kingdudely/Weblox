@@ -473,7 +473,8 @@ Manual (`workflow_dispatch`) measurement for the engine switch in
 the same pinned URL as `generate-c.yml` and verifies `WASM_SHA256`, installs
 wasm2rs from `WASM2RS_REPO` at `WASM2RS_REV` (`deps/pins.env`, overridable by
 input), transpiles with `--named-imports --named-exports`, then runs
-`cargo check` (G2) and optionally `cargo build --release`.  It uploads logs and
-sizes only, never the 2.1 GB crate.  G1 is measured (18.2 s, 720.5 MiB, 2.1 GB
-in 926 files); G3 (constructors and one turn) is not wired because it needs an
-`Imports` implementation.
+`cargo check` (G2), optionally `cargo build --release`, generates the
+331-import host with `tools/gen_wasm2rs_host.py`, and runs constructors plus
+one turn (G3).  It uploads logs and sizes only, never the 2.1 GB crate.  G1 is
+measured (18.2 s, 720.5 MiB, 2.1 GB in 926 files); G3 records the first
+unimplemented host import rather than passing or failing the job.

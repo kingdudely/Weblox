@@ -413,8 +413,12 @@ which stub fired.
   removes them.  The pinned fork transpiles the module in 18.2 s to 2.1 GB of
   Rust (G1, measured); compiling that crate is unmeasured and is G2.  The
   generated profile is `codegen-units = 1` + thin LTO, so the spike overrides
-  both.  Default bounds checks and the 622-method `Imports` trait remain
-  before a parity number exists.  See [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).
+  both.  The `Imports` trait declares 622 methods but needs 331; the other 291
+  are provided helpers.  Of the 342 env imports, 17 (including all the thread,
+  mailbox and heap imports) are native, so `thread.rs`, `mailbox.rs`,
+  `host_info.rs` and the atomics hooks do not carry over.  Default bounds
+  checks remain before a parity number exists.  See
+  [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).
 - **macOS SDK licensing.**  See [`CROSS-COMPILE.md`](CROSS-COMPILE.md).  The
   SDK is downloaded in CI, never committed.  Zig can link a plain Rust binary
   against its bundled `libSystem` stubs, but frameworks (`Metal`, `AppKit`,

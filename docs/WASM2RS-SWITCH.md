@@ -67,8 +67,10 @@ profile is `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`.
 
 Shape of the interface:
 
-- `pub trait Imports` — **622** methods, all named `env_*`, e.g.
-  `env_emscripten_init_main_thread_js`, `env_asyncjs_rbx_futex_wait_main_jspi`.
+- `pub trait Imports` declares **622** methods, but only **331** are required
+  (`env_*`, ending in `;`).  The other 291 are provided `call_*` helpers with
+  bodies and need no implementation.  The required count matches the dump's
+  331 `[host trait]` imports exactly.
 - `Instance<H: Imports + Clone + Send + 'static>` — `new(SharedMemory, H)`,
   plus exports as methods: `__wasm_call_ctors`, `_embind_initialize_bindings`,
   `main_loop_iteration`, `_emscripten_thread_init`, `_emscripten_tls_init`,
@@ -76,9 +78,31 @@ Shape of the interface:
   `emscripten_call_start`, `pthread_self`.
 - Traps are a `Wasm2RsTrap` enum (`lib.rs:79`), not a longjmp buffer.
 
-622 trait methods against 342 `w2c_env_*` imports in `WC.h` is **not
-explained** yet. Reconcile the counts before G3; it may be aliases or
-per-module duplicates.
+### Native in wasm2rs
+
+`--dump` marks 17 of the 342 `env` imports `[native WASI]`, and the host never
+implements them.  The ones that matter here:
+
+`_emscripten_init_main_thread_js`, `_emscripten_thread_mailbox_await`,
+`__pthread_create_js`, `_emscripten_thread_cleanup`,
+`_emscripten_notify_mailbox_postmessage`, `emscripten_resize_heap`,
+`_emscripten_thread_set_strongref`, plus `emscripten_get_now`, `exit`,
+`emscripten_exit_with_live_runtime`, `emscripten_check_blocking_allowed` and
+the six WASI preview1 calls.
+
+That is the entire scheduler surface the wasm2c host ports by hand.  In a
+wasm2rs world `thread.rs`, `mailbox.rs`, `host_info.rs` and the atomics hooks
+are not carried at all; wasm2rs's `SharedMemory` and thread runtime own them.
+It also means G3 can run constructors without a thread port.
+
+The 331 required methods are the JS surface: by class over all 342 env imports,
+`gl` 103, `webgpu` 61, `emscripten` 75, `other` 66, `opfs` 15,
+`webtransport` 12, `embind` 10.
+
+`--reentrant-imports` is rejected for this module: `reentrant_imports with an
+imported memory, table or global`.  A host import cannot call an export.  The
+native thread imports avoid needing that during constructors, but any later
+callback that must re-enter the instance needs a different design.
 
 ### G2
 
@@ -90,11 +114,16 @@ on 2.1 GB are the most likely way to exhaust the runner.
 
 ### G3
 
-Needs an `Imports` implementation for all 622 methods. Start with the three
-imports that unblocked wasm2c's constructors
-(`env_emscripten_init_main_thread_js`, `env_emscripten_thread_mailbox_await`,
-`env_emscripten_resize_heap`), stub the rest, and record the first trap or
-`unimplemented!` that fires. Do not port the other 619 to make G3 pass.
+`tools/gen_wasm2rs_host.py` reads the 331 required methods from the generated
+`lib.rs` and emits a host crate whose imports all `unimplemented!()`.  It then
+instantiates the module, runs `__wasm_call_ctors`, the embind bindings and one
+`main_loop_iteration`.  The first panic names the first import the engine
+really needs; that is the next thing to port, not all 331 at once.
+
+`.github/workflows/wasm2rs-spike.yml` builds the host against the same target
+directory and runs it under a 180 s guest timeout.  The three imports that
+unblocked wasm2c's constructors are **native here**, so the first missing
+import will be a JS-side one.
 
 ## What carries over
 
@@ -103,12 +132,12 @@ The scheduler *logic* is engine-neutral; the ABI wrappers are not.
 | Module | Carries | Replaced |
 | --- | --- | --- |
 | `fibers.rs` | corosensei fibres, registry, park/resume, root launch | trap capture through `g_wasm_rt_jmp_buf`; `rt-shim.c` |
-| `deferred.rs` | queue, root registry, 1 ms turn floor, mailbox sentinel | funcref-table dispatch and `sys::w2c_WebClient_*` calls |
-| `mailbox.rs` | registry, signal/await/postmessage rules, condvar | `w2c_env_*` wrappers become `Imports::env_*` |
-| `atomics.rs` | waiter registry, timeout and 4 ms service loop | `wasm_rt_atomic_*` hooks, `g_mem` reads, JS waiter path |
-| `thread.rs` | init ordering, ready flag, deferred main init | `sys::w2c_WebClient_0x5F*` calls become `Instance` methods |
-| `host_info.rs` | `resize_heap` body | the wrapper itself |
-| `imports.rs` (326 stubs) | nothing | one `Imports` impl |
+| `deferred.rs` | queue, root registry, 1 ms turn floor | funcref dispatch; it backs the host imports `env_emscripten_async_call`, `env_schedule_main_loop` and `env_emscripten_asm_const_async_on_main_thread` |
+| `mailbox.rs` | **nothing** | `_emscripten_notify_mailbox_postmessage` and the await are native |
+| `atomics.rs` | **nothing** | `SharedMemory` implements wait/notify natively |
+| `thread.rs` | **nothing** | all six thread/init imports are native |
+| `host_info.rs` | **nothing** | `emscripten_resize_heap` is native |
+| `imports.rs` (326 stubs) | nothing | one 331-method `Imports` impl |
 | `rt-shim.c` (53 lines) | nothing | deleted |
 
 ## Freeze
@@ -116,6 +145,10 @@ The scheduler *logic* is engine-neutral; the ABI wrappers are not.
 Until G2 and G3 pass, **do not port new wasm2c imports**. Only port scheduler
 logic that appears in the carry-over table above. Every additional
 `w2c_env_*` implementation is work the switch throws away.
+
+This is why the worker port (`_pthread_create_js` and the per-worker pump) is
+frozen: wasm2rs implements `__pthread_create_js` natively.  Port it only if
+G2 fails and the wasm2c host remains the shipping path.
 
 ## Risks
 

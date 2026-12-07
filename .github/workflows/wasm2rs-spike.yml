@@ -111,6 +111,33 @@ jobs:
             /usr/bin/time -v cargo build --release 2>&1 | tee ../build.log
           df -h . | tee -a ../sizes.txt
 
+      - name: Generate the G3 host
+        if: ${{ inputs.full_build }}
+        run: |
+          set -euo pipefail
+          python3 tools/gen_wasm2rs_host.py --expect 331 engine_rs host \
+            | tee host_gen.log
+
+      - name: Build the G3 host
+        if: ${{ inputs.full_build }}
+        run: |
+          set +e
+          CARGO_TARGET_DIR="$PWD/engine_rs/target" \
+            cargo build --release --manifest-path host/Cargo.toml \
+            2>&1 | tee g3_build.log
+          echo "g3_build_exit=${PIPESTATUS[0]}" | tee -a sizes.txt
+          exit 0
+
+      - name: Run ctors and one turn (G3)
+        if: ${{ inputs.full_build }}
+        run: |
+          set +e
+          # The build is separate: a 180 s timeout here is for the guest, not
+          # for rustc.  Reaching the first unimplemented import is the result.
+          timeout 180 ./engine_rs/target/release/wasm2rs-g3 2>&1 | tee g3.log
+          echo "g3_exit=${PIPESTATUS[0]}" | tee -a sizes.txt
+          exit 0
+
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@v4
@@ -120,6 +147,9 @@ jobs:
             transpile.log
             check.log
             build.log
+            host_gen.log
+            g3_build.log
+            g3.log
             sizes.txt
           if-no-files-found: ignore
           retention-days: 14

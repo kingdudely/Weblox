@@ -59,11 +59,23 @@ Built from that fork rev (`cargo install --git … --rev …`, release build
 Without the named flags the same run takes 18.7 s / 746.4 MiB and emits a
 `fn import0 … fn import621` trait, so the flags are mandatory for host work.
 
-The crate is `Instance<H: Imports + Clone + Send + 'static>` with 622 `env_*`
-methods.  Exports are methods: `__wasm_call_ctors`,
+The crate is `Instance<H: Imports + Clone + Send + 'static>`.  The trait
+declares 622 methods, but only **331** are required `env_*` methods; the other
+291 are provided `call_*` helpers with bodies.  The 331 matches the dump's
+`[host trait]` count exactly.  Exports are methods: `__wasm_call_ctors`,
 `_embind_initialize_bindings`, `main_loop_iteration`, `_emscripten_thread_init`,
 `_emscripten_tls_init`, `emscripten_stack_set_limits`, `pthread_self`.  Traps
 are a `Wasm2RsTrap` enum (`lib.rs:79`), not `g_wasm_rt_jmp_buf`.
+
+17 of the 342 `env` imports are marked `[native WASI]`, including every import
+the wasm2c scheduler ports by hand: `_emscripten_init_main_thread_js`,
+`_emscripten_thread_mailbox_await`, `__pthread_create_js`,
+`_emscripten_thread_cleanup`, `_emscripten_notify_mailbox_postmessage` and
+`emscripten_resize_heap`.  wasm2rs's `SharedMemory` and thread runtime own them,
+so `thread.rs`, `mailbox.rs`, `host_info.rs` and the atomics hooks are deleted
+rather than carried.  `--reentrant-imports` is rejected with an imported
+memory (`reentrant_imports with an imported memory, table or global`), so a
+host import cannot call an export.
 
 Not measured: compiling the crate.  It is 2.1 GB and this machine has 7.6 GiB
 RAM (3.8 GiB available), so a local `cargo check` would swap.  That is G2 in

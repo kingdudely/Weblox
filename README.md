@@ -269,6 +269,8 @@ here if it needs to be visible from the README).
   min/max ops is PR https://github.com/hirosassa/wasm2rs/pull/493, still open
   (checked 2026-12-07: head `f1ce5ff5`, +28/−0). The fork transpiles the
   pinned wasm in 18.2 s (720.5 MiB peak RSS, 2.1 GB in 926 files with
-  `--named-imports`); compiling that crate is the open gate
-  (`wasm2rs-spike.yml`), so wasm2c stays the engine until it passes. See
+  `--named-imports`), with 331 required host imports; the 17 thread, mailbox
+  and heap imports are native, so the wasm2c scheduler port is not carried.
+  Compiling that crate is the open gate (`wasm2rs-spike.yml`), so wasm2c stays
+  the engine until it passes. See
   [`docs/WASM2RS-SWITCH.md`](docs/WASM2RS-SWITCH.md) (2026-12-07).
