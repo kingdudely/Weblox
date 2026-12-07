@@ -178,6 +178,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/RUST-VS-C.md`](docs/RUST-VS-C.md) | measured Rust-host vs C-host comparison, engine-path costs, the keep-going decision |
 | [`docs/CROSS-COMPILE.md`](docs/CROSS-COMPILE.md) | one `ubuntu-24.04` runner, all targets, osxcross/cargo-xwin requirements |
 | [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
+| [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md) | what already transpiles wasm to Rust, and the measured Wasmtime AOT alternative |
 | [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the host package |
 | [`docs/ORACLE.md`](docs/ORACLE.md) | Chrome as the only oracle: procedure, outputs, rules of evidence |
 | [`docs/IDEAS.md`](docs/IDEAS.md) | open ideas: embedding the asset list, host backlog, deferred engine work, what is reusable from `pluto-roblox` |
@@ -194,6 +195,17 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- **No existing tool gets wasm2rs past G2, but a pure-Rust engine already runs
+  this module.** `--split-dispatch` only splits a *flattened* dispatch and
+  `func348` is never flattened, so 0.7.0 cannot divide it; `davnavr/wasm2rs`,
+  `unwasm` and `herkos-core` were checked and none is a candidate for a 104 MB
+  module. Wasmtime 51 AOT-compiles the pinned module on this 7.6 GiB laptop in
+  **130.4 s at 4,327 MiB peak RSS**, producing a 405,249,680 B artifact — where
+  26.6M lines of generated Rust die at 16 GiB. It needs no legacy-exception
+  opt-in, and five of the six shipping targets cross-compile from one Linux
+  runner in 112-130 s each; `aarch64-pc-windows-msvc` panics `function too
+  large` — the same single function that blocks G2. Turn cost is unproven.
+  See [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md) (2026-12-07).
 - All six engine targets now have a published archive and a pin. The arm64
   legs failed on clang 22.1.8 before `cc72b95` added
   `-Wno-incompatible-pointer-types`, then compiled in 11 m 55 s (linux-arm64)

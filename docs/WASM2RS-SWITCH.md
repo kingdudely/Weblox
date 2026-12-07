@@ -5,7 +5,9 @@ fails on the free 16 GiB runner: the runner lost communication 54m2s into
 `cargo check` even with 32 GB of swap. G3 and G4 are blocked behind G2, so the
 switch is **blocked under the free-runner constraint**. **wasm2c remains the
 only validated engine.** The measured host comparison and the decision are in
-[`RUST-VS-C.md`](RUST-VS-C.md).
+[`RUST-VS-C.md`](RUST-VS-C.md). No existing wasm-to-Rust tool changes that; a
+pure-Rust engine that compiles the wasm instead of transpiling it is measured
+separately in [`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md).
 
 ## Why switch
 

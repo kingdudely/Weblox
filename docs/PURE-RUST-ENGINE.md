@@ -1,0 +1,211 @@
+# A pure-Rust engine: what already exists
+
+Status 2026-12-07. This file answers one question: **is there an existing tool
+that already does G2 for us** — that is, gets the pinned `WebClient.wasm` into a
+native program without a C compiler — and what would a pure-Rust engine cost.
+Every number here was measured in this repository unless marked **unknown**,
+with the way to measure it named.
+
+Two different asks get confused under "pure Rust", so they are separated below:
+
+1. **wasm → Rust source** (wasm2rs and friends). The engine becomes readable
+   Rust that `cargo` builds. This is the G2 path, and it is blocked.
+2. **wasm → native code, built by a Rust toolchain** (Wasmtime AOT). The
+   engine becomes a binary artifact produced by Cranelift and loaded by a Rust
+   runtime. No C compiler, no C archive, no C shim — but not Rust *source*.
+
+**Nothing found in either category gets wasm2rs past G2. The second category
+works today for five of the six shipping targets — measured here, on this
+machine — and fails on `aarch64-pc-windows-msvc` for the same
+single-huge-function reason that blocks G2.**
+
+## 1. Nothing already transpiles this module to compilable Rust
+
+Checked 2026-12-07 against the project sources and docs. "Handles this module"
+means the 104,059,139 B `WebClient.wasm` with `atomics, simd, exceptions`, one
+imported 4 GiB shared memory, 2 tags and 331 required host imports (`wasm2rs
+--dump`).
+
+| Tool | Emits | State for this module |
+| --- | --- | --- |
+| `hirosassa/wasm2rs` 0.7.0 | Rust source | transpiles in 18.2 s; **G2 fails** (16 GiB + 32 GB swap, 54 min, runner lost) |
+| `kingdudely/wasm2rs` fork `f1ce5ff5` (the pin) | Rust source | same; adds the 12 integer SIMD min/max ops so G1 passes at all |
+| `davnavr/wasm2rs` (2024, `rearchitect`) | Rust source | not tried here. Its author reported the same wall on a 122 MB module: type-check stall in `rustc_trait_selection`, then OOM (forum post, 2024-06-11) |
+| `oxidezap/unwasm` | Rust source (decompiler) | not tried. Differential-tested against V8, but its own example output is 50,682 lines / 478 functions — three orders of magnitude below this module |
+| `herkos-core` 0.2.0 | Rust source (`no_std`) | not tried. Its README says "not all Wasm features or corner cases are covered. Do not use in production", and it exists for MMU-free isolation, not for a 104 MB app |
+| `wabt` wasm2c | C | what ships today |
+
+### Why the existing splitter still cannot split `func348`
+
+This is the part worth re-reading, because it is the thing that looks like it
+should already work. From the upstream CLI reference (read 2026-12-07):
+
+- `--split-dispatch=N` splits **"a flattened dispatch function with more than N
+  arms"**. `func348` is never flattened — `can_flatten` rejects it on `try` — so
+  the flag has nothing to act on. Measured: byte-identical 717,119-line output.
+- The unreleased change makes `split_dispatch` default to 512 **under
+  `--component` only**, for the same reason (a 40 K-line dispatch). It does not
+  add a general function splitter.
+- `funcs_per_file` / `max_bytes_per_file` are enforced **at function
+  boundaries**, so they group functions and cannot divide one.
+- `--entry-exports` prunes to functions reachable from named exports, but
+  `func348` is reachable from `__wasm_call_ctors`, which the host must call.
+
+So the upstream design assumption is that a function is the smallest unit, and
+this module has one function that is 2.7% of all generated lines. Nothing in
+the 0.7.0 line changes that.
+
+One correction to an easy misreading: upstream **already fixed** the quadratic
+`unused_parens` lint that made large modules slow (0.5.0: 124 MB component
+587 s → 55 s of metadata work). Our 54-minute death happens *after* that fix, so
+waiting for that bug is not a route.
+
+## 2. What does work: Wasmtime AOT, measured
+
+`wasmtime` 51.0.0 (the Python wheel; the Rust API is the same engine) on
+**this machine**: Linux x64, 8 vCPU, **7.6 GiB RAM** — less than the 16 GiB
+runner that G2 killed.
+
+```python
+import wasmtime
+data = open("WebClient.wasm","rb").read()
+engine = wasmtime.Engine()          # default Config
+module = wasmtime.Module(engine, data)
+blob = module.serialize()
+```
+
+| Step | Result |
+| --- | --- |
+| Validate + compile, default `Config` | **valid, 130.4 s** |
+| Serialise | 1.0 s → **405,249,680 B** |
+| Peak RSS of the process (held the 104 MB input and the 405 MB output) | **4,327 MiB** |
+| Legacy exception opt-in | not needed (no such attribute in the Python bindings; the module compiled without it) |
+
+The rows above are all the **host** target. The wheel's Python bindings crash on
+a non-host target (§4), so cross-compilation was measured with the Rust CLI:
+`cargo install wasmtime-cli --version 51.0.0 --features all-arch`, 13 m 34 s to
+build. Each row is one `wasmtime compile --target <triple>` of the same module
+on the same Linux x64 host.
+
+| Target | Result | Wall | Artifact |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu` (host) | ok | 130.4 s | 405,249,680 B |
+| `aarch64-unknown-linux-gnu` | ok | 123.1 s | 381,353,448 B |
+| `x86_64-apple-darwin` | ok | 124.1 s | 409,004,744 B |
+| `aarch64-apple-darwin` | ok | 114.2 s | 382,041,576 B |
+| `x86_64-pc-windows-msvc` | ok | 111.8 s | 441,943,152 B |
+| `aarch64-pc-windows-msvc` | **panic** | 112.1 s | none |
+
+The whole matrix therefore costs about **12 minutes of one Linux runner** and
+no macOS runner at all, against 4 h 23 m 45 s for the macOS O3 engine archive
+alone today.
+
+Windows arm64 is the single failure, and it is the G2 problem again in a
+different place:
+
+```
+thread 'main' panicked at wasmtime-internal-cranelift-51.0.0/src/obj.rs:331:17:
+function too large
+```
+
+`obj.rs` is Cranelift's object-file writer; the message is Cranelift's own. The
+exact limit it enforces is **unknown** — read that line in
+`wasmtime-internal-cranelift-51.0.0/src/obj.rs` to find out — and the run takes
+112 s, so it is not memory. Four other targets accept the same function, so the
+limit is target-specific. The panic does not name the function; the module's
+only function of that size is the 717k-line `func348`. More RAM does not fix it.
+
+For comparison, on the same module: wasm2c compiles to **2,409,937,745 B** of C
+(17 m 05 s at O0, 1 h 38 m 13 s at O3, 4 h 23 m 45 s on macOS), and wasm2rs
+emits **2.1 GB / 26,632,023 lines** of Rust that never finish type-checking.
+
+### Why it does not hit G2 at all
+
+G2 is a *source* problem, not a *module* problem. rustc has to type-check one
+717,119-line function as a single item, so peak memory is set by the whole
+module's source. Cranelift compiles function by function and never materialises
+26M lines of text, so peak memory is set by the largest function. That is the
+entire difference, and it is why the same module fits in 4.3 GiB here.
+
+### Which exception proposal
+
+`wasm2rs --dump` reports `features: atomics, simd, exceptions` and `tags: 2`.
+Wasmtime's documented default enables `EXCEPTIONS` and leaves
+`LEGACY_EXCEPTIONS` **off** (`WasmFeatures`, wasmtime 51). The module compiled
+under those defaults, so **the pinned module does not depend on the deprecated
+legacy proposal** — which matters, because `Config::wasm_legacy_exceptions` is
+`#[doc(hidden)]`, `#[deprecated]` and documented as "may be removed at any time
+and without warning". A control module written with legacy `try`/`catch` was
+rejected by the same default configuration; one written with `try_table` was
+accepted.
+
+## 3. What that would change in this repository
+
+Replaced or deleted:
+
+| Today | With Wasmtime AOT |
+| --- | --- |
+| 2,409,937,745 B C archive, six pins in `deps/pins.env` | one `.cwasm` per target (405,249,680 B measured for linux-x64) |
+| macOS O3 engine build, 4 h 23 m 45 s, 1 h 36 m under the cap | removed: both macOS targets compile on Linux in 114.2 s and 124.1 s (§2) |
+| osxcross + SDK for the engine link | still needed for the **host** (`wgpu`/Metal, `winit`/AppKit) |
+| 342 `w2c_env_*` definitions, `#[unsafe(no_mangle)]`, bindgen | one `Linker`/host-function surface — still 331 imports, no C ABI |
+| `rt-shim.c` 53 lines, `g_wasm_rt_jmp_buf` | traps are `Result`/`WasmtimeError`; no TLS seam |
+| clang in the engine build | not used |
+
+Kept: every host module, the `corosensei` fibre runtime, and the scheduler
+logic (`thread.rs`, `mailbox.rs`, `deferred.rs`, `atomics.rs`, `host_info.rs`).
+Those implement the JSPI-style imports *on the host side*, so they do not
+disappear the way they would under wasm2rs — the module does not use the
+stack-switching proposal (`features: atomics, simd, exceptions`), so the fibres
+stay ours either way.
+
+## 4. Limits and unproven claims
+
+- **Windows arm64.** The one target that does not compile: `wasmtime compile
+  --target aarch64-pc-windows-msvc` panics `function too large` after 112 s,
+  while the other five targets accept the same module. That is the same
+  717k-line function that blocks G2, reached through the object writer instead
+  of rustc, so the AOT route does not remove the function-split requirement on
+  that target. Aarch64 Windows is already a problem there for a second reason:
+  `corosensei` does not support it (`RUST-VS-C.md` §2).
+- **The Python bindings cannot cross-compile.** Setting
+  `Config.target = "aarch64-apple-darwin"` and compiling **segfaulted** (exit
+  139, no message). Use the Rust crate or CLI with `all-arch`; do not conclude
+  anything about the engine from the wheel.
+- **Turn cost.** wasm2c measures 70-72 us median per turn. Cranelift at O3 is
+  not clang at O3; the gap is **unknown** and is the G4-equivalent gate. Measure
+  it with the same harness before changing the engine.
+- **Instantiation.** 331 host imports and a 4 GiB *shared* memory have not been
+  brought up under Wasmtime. Shared memories are reserved eagerly, so the
+  reservation size on a 16 GiB runner is **unknown**.
+- **Artifact pinning.** A `.cwasm` is tied to the Wasmtime version and the
+  target. Six targets means six artifacts and a version pin that is stricter
+  than a source pin, because a mismatch is a load error rather than a rebuild.
+- **"Pure Rust" is a build property, not a source-code property.** If the goal
+  is that a reader can inspect the engine, this does not deliver it.
+
+## 5. Reproducing
+
+```sh
+python3 -m venv /tmp/wtvenv && /tmp/wtvenv/bin/pip install wasmtime
+/tmp/wtvenv/bin/python - <<'PY'
+import wasmtime, time, resource
+data = open("build/wasm2rs-spike/WebClient.wasm","rb").read()
+eng = wasmtime.Engine()
+t = time.time(); m = wasmtime.Module(eng, data)
+print("compile", round(time.time()-t, 1), "s")
+print("serialised", len(m.serialize()), "B")
+print("peak RSS MiB", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+PY
+```
+
+Cross-target:
+
+```sh
+cargo install wasmtime-cli --version 51.0.0 --features all-arch --root /tmp/wtcli
+/tmp/wtcli/bin/wasmtime compile --target aarch64-apple-darwin \
+  -o /tmp/WebClient.cwasm build/wasm2rs-spike/WebClient.wasm
+```
+
+The module is the pinned one: 104,059,139 B, SHA-256 `89741c54…` (`WASM_SHA256`
+in `deps/pins.env`).

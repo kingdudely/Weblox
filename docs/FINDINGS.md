@@ -10,6 +10,50 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Nothing already transpiles this module to Rust; Wasmtime AOT does compile it (2026-12-07)
+
+Surveyed every tool that emits Rust from wasm. None gets past G2, and the
+reason is structural: `--split-dispatch` only splits a **flattened** dispatch
+("a flattened dispatch function with more than N arms", CLI reference), and
+`func348` is never flattened because `can_flatten` rejects it on `try`.
+`funcs_per_file`/`max_bytes_per_file` are enforced at function boundaries, and
+`--entry-exports` cannot drop `func348` because `__wasm_call_ctors` reaches it.
+The unreleased upstream change defaults `split_dispatch` to 512 under
+`--component` only. `davnavr/wasm2rs` (2024) reported the same wall on a
+122 MB module; `oxidezap/unwasm` and `herkos-core` 0.2.0 were checked and are
+not candidates at this scale. Upstream **already fixed** the quadratic
+`unused_parens` cost in 0.5.0 (124 MB component 587 s -> 55 s), so our
+54-minute death is after that fix and not waiting on it.
+
+Measured alternative, on this machine (Linux x64, 8 vCPU, **7.6 GiB**):
+`wasmtime` 51.0.0 validates and AOT-compiles the pinned `WebClient.wasm`
+(104,059,139 B, `89741c54…`) in **130.4 s**, serialising to **405,249,680 B**,
+with **4,327 MiB** peak RSS for the process that held both the input and the
+output. The 16 GiB runner that G2 killed is not the constraint here, because
+Cranelift compiles function by function and never type-checks 26.6M lines of
+source.
+
+The module needs no deprecated feature: `wasm2rs --dump` reports
+`features: atomics, simd, exceptions` and Wasmtime's default leaves
+`LEGACY_EXCEPTIONS` off, yet the module compiles. A control module using legacy
+`try`/`catch` was rejected by the same default config and one using `try_table`
+was accepted. Cross-target was measured with the Rust CLI (`wasmtime-cli` 51.0.0 with
+`all-arch`, 13 m 34 s to build) on the same Linux x64 host: `linux-arm64`
+123.1 s / 381,353,448 B, `macos-x64` 124.1 s / 409,004,744 B, `macos-arm64`
+114.2 s / 382,041,576 B, `windows-x64` 111.8 s / 441,943,152 B. **The whole
+six-target matrix costs about 12 minutes of one Linux runner** and no macOS
+runner, against 4 h 23 m 45 s for the macOS O3 archive alone today.
+`windows-arm64` is the one failure: `wasmtime compile` panics at
+`wasmtime-internal-cranelift-51.0.0/src/obj.rs:331` with `function too large`
+after 112 s. That is the G2 problem in the object writer instead of rustc —
+the same 717k-line function, a target-specific limit, not memory. Setting
+`Config.target` in the **Python** bindings segfaults (exit 139, no message);
+use the Rust crate or CLI with `all-arch`.
+
+**Unproven:** turn cost against wasm2c's 70-72 us, and instantiating with the
+331 host imports and a 4 GiB shared memory. Details:
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md).
+
 ### All six engine targets have archives; the arm64 failure was clang 22 (2026-12-07)
 
 Run `47752047862` (main, `cc72b95`) compiled `linux-arm64` O0 in **11 m 55 s**

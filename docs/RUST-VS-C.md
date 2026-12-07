@@ -99,7 +99,10 @@ requires a flat dispatch, and flat dispatch has no lowering for `try`.
 
 ## 4. How to fix G2
 
-Three routes, cheapest first. None has been implemented; none is proven.
+Three routes to make the G2 build finish, cheapest first. None has been
+implemented; none is proven. A fourth option that sidesteps G2 entirely — a
+pure-Rust engine that compiles the wasm itself — is measured in
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md).
 
 ### A. Split the function at top-level statement boundaries
 
@@ -139,6 +142,18 @@ Unknown requirement. 16 GiB RAM + 32 GB swap was not enough. Do not quote
 preflight that fails below a measured threshold. Larger GitHub-hosted runners
 are organization/enterprise only, billed, with a card and spending limit; this
 repository is on a personal account.
+
+### D. Do not transpile: Wasmtime AOT
+
+G2 is a source problem, not a module problem. Wasmtime 51 compiles the pinned
+module function by function in **130.4 s / 4,327 MiB** on this 7.6 GiB machine
+and serialises 405,249,680 B, where 26.6M lines of Rust need more than 16 GiB
++ 32 GB swap. It removes the C archive, the C shim and clang from the engine
+build, and five of the six targets cross-compile from one Linux runner in
+112-130 s (`aarch64-pc-windows-msvc` panics `function too large` — the same
+717k-line function). It is a binary artifact rather than Rust source, though.
+See
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md).
 
 `--entry-exports` is not a route: `func348` is reachable from
 `__wasm_call_ctors`. Splitting into more files (`funcs_per_file`) groups whole
