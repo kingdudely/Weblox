@@ -40,6 +40,7 @@ jobs:
     with:
       full_build: true
       jobs: '4'
+      runner: 'ubuntu-24.04'
 
   build:
     if: ${{ !inputs.wasm2rs_spike }}

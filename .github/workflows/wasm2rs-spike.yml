@@ -23,6 +23,11 @@ on:
         required: false
         default: '4'
         type: string
+      runner:
+        description: 'Runner label; use a larger runner if the 16 GiB one dies in G2'
+        required: false
+        default: 'ubuntu-24.04'
+        type: string
   # GitHub only registers workflows that exist on the default branch, so a
   # new file on this branch cannot be dispatched directly (the API returns
   # 404).  host-rs.yml is registered and calls this on the same ref instead.
@@ -40,6 +45,10 @@ on:
         required: false
         default: '4'
         type: string
+      runner:
+        required: false
+        default: 'ubuntu-24.04'
+        type: string
 
 permissions:
   contents: read
@@ -50,7 +59,7 @@ concurrency:
 
 jobs:
   transpile-and-build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     defaults:
       run:
@@ -105,11 +114,22 @@ jobs:
         run: |
           set -euo pipefail
           cd engine_rs
-          # `cargo check` is enough to prove the crate type-checks; the
-          # generated release profile (codegen-units = 1, thin LTO) is
-          # overridden for the real build below.
+          free -h | tee -a ../sizes.txt
+          # A 2.1 GB crate is one rustc process; record available memory until
+          # the process exits.  The 2026-12-07 runs died 49 s in with a runner
+          # shutdown and no diagnostic, which this distinguishes from a
+          # compiler error (a real error leaves check.log).
+          ( while true; do
+              free -m | awk '/^Mem:/ {print systime(), "avail_mb=" $7}'
+              sleep 2
+            done ) | stdbuf -oL tee -a ../sizes.txt &
+          mon=$!
+          set +e
           /usr/bin/time -v cargo check --release 2>&1 | tee ../check.log
+          rc=${PIPESTATUS[0]}
+          kill "$mon" 2>/dev/null || true
           du -sh target | tee -a ../sizes.txt
+          exit "$rc"
 
       - name: Reclaim check artifacts
         run: |
