@@ -93,6 +93,31 @@ SDK URL is an input to `setup-osxcross@v3`, so changing it is a workflow edit,
 not a code change.  A macOS runner is the third option and deliberately not
 used: the requirement is one Linux runner.
 
+### Zigbuild, universal2 and ad-hoc signing
+
+`cargo-zigbuild` does support `--target universal2-apple-darwin`: it builds
+`x86_64-apple-darwin` and `aarch64-apple-darwin` and combines the two into one
+Mach-O (confirmed in its README, not run in this repository).  It does **not**
+remove the SDK requirement for this host.  `cargo-zigbuild` lists `SDKROOT` as
+an input and sets `PKG_CONFIG_SYSROOT_DIR` from it for Apple targets; Zig's own
+`libSystem.tbd` and libc headers only cover a binary that links no frameworks,
+while `wgpu` (Metal), `winit` (AppKit) and `cpal` (CoreAudio) each need the
+SDK's framework stubs.  Switching from osxcross would trade a cached, working
+toolchain for the same SDK requirement, so it is not done.
+
+A pre-packaged SDK downloaded from a public mirror is the same Apple-proprietary
+artifact described above; downloading it does not change the licence position.
+The first osxcross run is about 9 minutes and the action caches it, so the
+workflow does not pay a from-source compile on every run.
+
+Ad-hoc signing is real and runs on Linux: `rcodesign sign` (the
+`apple-codesign` project) produces the same ad-hoc signature shape as
+`codesign -s -`, and Apple Silicon needs at least an ad-hoc signature for an
+arm64 Mach-O to execute.  It does **not** clear Gatekeeper.  A distributed
+download still needs a Developer ID signature and notarization (Apple Developer
+Program); `rcodesign` can do both with credentials.  The workflow does not sign
+today because it builds artifacts, not a signed release.
+
 ## Windows from Linux
 
 `cargo-xwin` downloads the Microsoft CRT and Windows SDK and drives

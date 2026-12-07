@@ -198,6 +198,19 @@ here if it needs to be visible from the README).
   macOS/Windows runner. The real wasm2c engine now instantiates from pure
   Rust (`SMOKE_OK mem=4294967296`); constructors still need the thread/fiber
   port (2026-12-07).
+- WASI previews 2 and 3 are component ABIs, so the wasm2c engine's six preview1
+  imports cannot call a 2/3 host function from this build; implementing them
+  would add dead code, not compatibility.  Preview 3 async has no wasm2c
+  lowering.  The import audit already turns any newly imported name into a
+  self-naming stub; see
+  [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md#wasi-previews-and-which-library-could-implement-them)
+  (2026-12-07).
+- macOS cross-build: `cargo-zigbuild --target universal2-apple-darwin` works on
+  Linux but still needs `SDKROOT` for Metal/AppKit/CoreAudio framework stubs,
+  so osxcross stays.  `rcodesign` can ad-hoc sign on Linux, which an arm64
+  Mach-O needs, but that does not clear Gatekeeper or replace notarization; see
+  [`docs/CROSS-COMPILE.md`](docs/CROSS-COMPILE.md#zigbuild-universal2-and-ad-hoc-signing)
+  (2026-12-07).
 - WASI's milestones are Preview 1 (0.1, frozen 45-function core module),
   Preview 2 (0.2, components/WIT) and Preview 3 (0.3, native async, ratified
   2026-06-11); the engine's six imports are all 0.1.  `fusedwasi` — a C/Python

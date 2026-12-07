@@ -10,6 +10,28 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Previews 2/3 cannot be implemented behind wasm2c; zigbuild still needs the SDK (2026-12-07)
+
+A host implements the import names its guest declares.  The 0.749 engine is a
+core module whose import table names six `wasi_snapshot_preview1` functions; it
+cannot switch preview at run time, and previews 2/3 are component ABIs a core
+module reaches only by being fused from a component (or by running under a
+component runtime with a canonical-ABI implementation).  Preview 3's async
+primitives have no wasm2c lowering, and `fusedwasi` does not support 0.3 either.
+Implementing previews 0/2/3 here would add unreachable code, not compatibility;
+the import audit already turns a newly imported name into a self-naming stub.
+Details:
+[`docs/RUST-REWRITE.md`](RUST-REWRITE.md#wasi-previews-and-which-library-could-implement-them).
+
+`cargo-zigbuild --target universal2-apple-darwin` builds both macOS slices and
+combines them, but it still takes `SDKROOT` and needs the SDK for
+Metal/AppKit/CoreAudio framework stubs, so it does not replace osxcross for
+this host.  Ad-hoc signing with `rcodesign` runs on Linux and produces the
+signature shape `codesign -s -` does (Apple Silicon needs at least an ad-hoc
+signature to execute an arm64 binary), but it does not clear Gatekeeper;
+notarization still needs a Developer ID.  Details:
+[`docs/CROSS-COMPILE.md`](CROSS-COMPILE.md#zigbuild-universal2-and-ad-hoc-signing).
+
 ### WASI has previews 0-3; `fusedwasi` is a wasm2c-oriented C/Python host (2026-12-07)
 
 WASI's ratified milestones are 0.1 (Preview 1, `wasi_snapshot_preview1`, 45 flat

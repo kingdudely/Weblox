@@ -127,6 +127,29 @@ is `wasi-common`, and it replaces about 100 dependency-free lines with a
 filesystem/scheduler model of a process this host is not.  Revisit if the engine
 ever imports the path/fd/poll surface.
 
+### Why not implement previews 0, 2 and 3
+
+A host can only implement the import names its guest actually declares.  The
+WebClient is a core module compiled by wasm2c; its import table names six
+`wasi_snapshot_preview1` functions and nothing else (`docs/IMPORTS.md`).  Extra
+host functions are unreachable, and the guest cannot switch preview at run time:
+the ABI is fixed when the engine is built.
+
+Previews 2 and 3 are component ABIs.  A core module can import their lowered,
+flat form only if it was fused from a component (the route `fusedwasi`
+supports), or it can be a component run by a component runtime with a
+canonical-ABI implementation.  This host is neither; it links wasm2c output.
+Preview 3 adds async canonical-ABI primitives that the wasm2c ABI has no
+lowering for, and even `fusedwasi` does not support it.  "Implementing all
+previews" would mean replacing the execution model, not adding imports.
+
+Preview 0 (`wasi_unstable`) is the flat predecessor of 0.1 and is not in the
+engine's import table either.  The useful robustness is the existing import
+audit: a new engine pin that adds a name makes bindgen and
+`tools/gen_rust_stubs.py` produce a stub, and a fired stub names itself in the
+log.  Port the function when the engine asks for it; 39 unused functions are
+not compatibility.
+
 ### `fusedwasi`
 
 [`fusedwasi`](https://pypi.org/project/fusedwasi/) (PyPI 0.1.0b3, 2026-11-05,
