@@ -17,6 +17,13 @@ import re
 import sys
 from pathlib import Path
 
+IMPLEMENTED = {
+    "w2c_env_0x5Fgmtime_js",
+    "w2c_env_0x5Flocaltime_js",
+    "w2c_env_0x5Fmktime_js",
+    "w2c_env_0x5Ftzset_js",
+}
+
 RETURN_TYPES = {
     "void": None,
     "u32": "0",
@@ -41,8 +48,8 @@ def parse(header: Path):
     )
     funcs = []
     for ret, name, args in pattern.findall(text):
-        if name == "w2c_env_memory":
-            # Implemented by hand: it returns the live shared memory.
+        if name == "w2c_env_memory" or name in IMPLEMENTED:
+            # Implemented by hand in the host crate or a Rust module.
             continue
         params = []
         for raw in args.split(","):

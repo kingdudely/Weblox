@@ -615,41 +615,6 @@ pub unsafe extern "C" fn w2c_env_0x5Femscripten_thread_set_strongref(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Fgmtime_js(
-    _env: *mut core::ffi::c_void,
-    _a2: u64,
-    _a3: u32,
-) -> u32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Fgmtime_js");
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Flocaltime_js(
-    _env: *mut core::ffi::c_void,
-    _a2: u64,
-    _a3: u32,
-) -> u32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Flocaltime_js");
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Fmktime_js(_env: *mut core::ffi::c_void, _a2: u32) -> u64 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Fmktime_js");
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_0x5Fmsync_js(
     _env: *mut core::ffi::c_void,
     _a2: u32,
@@ -664,20 +629,6 @@ pub unsafe extern "C" fn w2c_env_0x5Fmsync_js(
         tracing::warn!("[stub] w2c_env_0x5Fmsync_js");
     }
     0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_0x5Ftzset_js(
-    _env: *mut core::ffi::c_void,
-    _a2: u32,
-    _a3: u32,
-    _a4: u32,
-    _a5: u32,
-) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if !FIRED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[stub] w2c_env_0x5Ftzset_js");
-    }
 }
 
 #[unsafe(no_mangle)]

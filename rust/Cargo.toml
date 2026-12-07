@@ -17,6 +17,7 @@ repository = "https://github.com/kingdudely/Weblox"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
+libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "30.0.2"

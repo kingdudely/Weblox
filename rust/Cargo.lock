@@ -1307,6 +1307,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "tracing",
  "tracing-subscriber",
  "weblox-engine",

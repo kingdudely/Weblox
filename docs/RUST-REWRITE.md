@@ -38,7 +38,8 @@ instead of an empty placeholder.  The binary currently builds without it.
 | `WC.h` ABI | `rust/crates/weblox-engine` (bindgen) | `g_mem`, `g_env`, `g_wasi`, `weblox_instance`, `wasm2c_WebClient_instantiate` |
 | `src/wasi.c` | `rust/crates/weblox-engine/src/wasi.rs` | 6 preview1 imports: clock, environ, `fd_pread`, `proc_exit`, `random_get` |
 | `src/atomics.c` | `rust/crates/weblox-engine/src/atomics.rs` | `wasm_rt_atomic_wait32/64`, `notify` (non-blocking fallback) |
-| `src/guest.h` import helpers | generated `rust/crates/weblox/src/imports.rs` | 342 `w2c_env_*` stubs; a fired stub names itself |
+| `src/time_js.c` | `rust/crates/weblox/src/time_js.rs` | `gmtime`, `localtime`, `mktime`, `tzset`; epoch test |
+| `src/guest.h` import helpers | generated `rust/crates/weblox/src/imports.rs` | 338 `w2c_env_*` stubs; a fired stub names itself |
 | `src/webtransport.c` datagram framing | `rust/crates/weblox-host/src/webtransport.rs` | prefix framing round-trip test |
 
 `weblox --self-test` now instantiates the real wasm2c archive from pure Rust:

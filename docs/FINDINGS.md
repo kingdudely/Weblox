@@ -16,8 +16,10 @@ Started `rust/`, a pure-Rust workspace (`weblox`, `weblox-host`,
 `weblox-engine`, `weblox-gpu`) that does not compile any C host module.
 Ported `src/guest.h`, `src/mem.c`, the `WC.h` ABI through bindgen, six WASI
 preview1 imports, the atomic wait/notify hooks, and WebTransport datagram
-framing. 342 `w2c_env_*` stubs are generated from `WC.h`; a fired stub names
-itself in the log.
+framing. Ported the four musl time imports (`gmtime`, `localtime`, `mktime`,
+`tzset`); the epoch conversion is unit-tested. The remaining 338 `w2c_env_*`
+definitions are generated stubs from `WC.h`; a fired stub names itself in the
+log.
 
 `weblox --self-test` now instantiates the real wasm2c archive from pure Rust:
 `UNIT_OK mem=4096`, `CPP_BEGIN`, `RT_INIT`, `MEM=4294967296`,
