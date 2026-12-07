@@ -118,6 +118,10 @@ of swap on the runner's 83 GB free disk before G2; it also overrides the
 generated `codegen-units = 1` / `lto = "thin"` profile for the later build.
 A larger runner is the other way out; the spike takes a `runner` input.
 
+With the 32 GB swapfile the runner survives.  Run `47857146931`, dispatched
+2026-12-07T15:41:27Z, was still in `cargo check` more than 16 minutes later.
+The check has not completed, so G2 stays open.
+
 ### G3
 
 `tools/gen_wasm2rs_host.py` reads the 331 required methods from the generated

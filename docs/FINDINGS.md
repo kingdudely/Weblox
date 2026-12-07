@@ -84,6 +84,10 @@ compiler diagnostic.  The trace is in the job log and `sizes.txt`.  The spike
 now creates 32 GB of swap on the runner's 83 GB free disk before G2, and takes
 a `runner` input for a larger label.
 
+With a 32 GB swapfile on the dedicated path `/swapfile-wasm2rs` the runner
+survives: run `47857146931` was still in `cargo check` more than 16 minutes
+after dispatch.  The check has not completed, so G2 is still open.
+
 G3 is constructors and one turn with an `Imports` impl.  The engine stays on
 wasm2c until G2 and G3 pass.  See [`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md).
 
