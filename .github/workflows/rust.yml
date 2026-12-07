@@ -110,8 +110,8 @@ jobs:
           cargo build --workspace --release --manifest-path rust/Cargo.toml
           rust/target/release/weblox --self-test
 
-      # No linux-arm64 engine archive is pinned yet, so only the host crates
-      # are built for that target (docs/CROSS-COMPILE.md).
+      # This workflow fetches only the original three engine archives, so
+      # linux-arm64 builds host crates only (docs/CROSS-COMPILE.md).
       - name: Build host crates (Linux arm64)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -163,7 +163,8 @@ jobs:
           rcodesign print-signature-info rust/target/aarch64-apple-darwin/release/weblox \
             | grep -q 'ADHOC'
 
-      # No macOS x64 engine archive is pinned; host crates only.
+      # This workflow fetches only the original three engine archives;
+      # macOS x64 builds host crates only.
       - name: Build host crates (macOS x64)
         run: |
           set -euo pipefail

@@ -9,10 +9,10 @@ Windows runner.  The workflow is `.github/workflows/rust.yml`.
 | Rust target | Toolchain on the Linux runner | Engine archive | Status |
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | native `cc` | `engine-linux-x64-static-o3.tar.zst` | built + self-tested |
-| `aarch64-unknown-linux-gnu` | `gcc-aarch64-linux-gnu` | `engine-linux-arm64-*` | host crates only, **no pin** |
+| `aarch64-unknown-linux-gnu` | `gcc-aarch64-linux-gnu` | `engine-linux-arm64-*` | host crates only; O0 pinned, not fetched |
 | `x86_64-pc-windows-msvc` | `cargo-xwin` (MSVC CRT + SDK) | `engine-windows-x64-static-o3.tar.zst` | built (archive fetched) |
 | `aarch64-apple-darwin` | `mbround18/setup-osxcross@v3` | `engine-macos-arm64-static-o3.tar.zst` | built (archive fetched) |
-| `x86_64-apple-darwin` | `mbround18/setup-osxcross@v3` | `engine-macos-x64-*` | host crates only, **no pin** |
+| `x86_64-apple-darwin` | `mbround18/setup-osxcross@v3` | `engine-macos-x64-*` | host crates only; O0/O3 pinned, not fetched |
 
 The engine archive is not rebuilt on every Rust run.  The workflow downloads
 the three pinned `engine-<platform>-static-o3.tar.zst` assets from the
@@ -23,18 +23,18 @@ the target's whole-archive flag (`--whole-archive`, `-force_load` or
 `/WHOLEARCHIVE`).  A local build without `WEBLOX_ENGINE_DIR` still looks in
 `build/engine`, which is what the CMake host build produces.
 
-The pinned archives are the ones in `deps/pins.env`:
+The workflow still fetches only the three original O3 archives:
 `ENGINE_LINUX_STATIC_O3_SHA256`, `ENGINE_WINDOWS_STATIC_O3_SHA256` and
-`ENGINE_MACOS_STATIC_O3_SHA256`.  Archive pins are selected per target in
-`CMakeLists.txt` (`LINUX`, `WINDOWS`, `MACOS`); `LINUX_ARM64`, `MACOS_X64`
-and `WINDOWS_ARM64` have no pin yet.  CMake fails the configure instead of
-silently picking the wrong slice; the Rust workflow skips the engine link for
-those targets and builds only the host crates.
+`ENGINE_MACOS_STATIC_O3_SHA256`.  Since 2026-12-07 `deps/pins.env` also pins
+`LINUX_ARM64` and `WINDOWS_ARM64` (O0 only; no O3 is published) and
+`MACOS_X64` (O0 and O3), so a CMake host build on those targets now selects an
+archive instead of failing configure.  `rust.yml` does not download them yet,
+and skips the engine link for those targets.
 
-**Consequence:** the cross-compile matrix can build and link only the targets
-whose engine archive exists.  Linux arm64, macOS x64 and Windows arm64 are
-"unknown" until `build-engine` publishes those archives.  Do not describe
-them as supported before that.
+**Consequence:** the Rust cross-compile matrix still links only the three
+original targets; the other three have archives now but no download step.
+`host-smoke` on those runners is the gate: it had been failing only because no
+pin existed.  Do not describe them as supported until it is green.
 
 ## macOS from Linux
 

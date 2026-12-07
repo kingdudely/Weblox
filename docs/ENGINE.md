@@ -359,18 +359,29 @@ and `windows-arm64` on `windows-11-arm`. The engine archive does not link
 Dawn, so a prebuilt leg needs no Dawn archive; `deps/pins.env` already carries
 `NATIVE_DAWN_*` hashes for all six targets for the host bundles.
 
+The two new arm64 legs did compile once the clang 22 suppression landed.
+`windows-arm64` had failed in `Compile engine objects` with clang **22.1.8**
+because the generated C passes `wasm_rt_shared_memory_t *` where a
+`wasm_rt_memory_t *` is expected; the workflow at that run's head (`0d15fef`)
+does not carry the `-Wno-incompatible-pointer-types` that `cc72b95` adds. With
+that fix, run `47752047862` (2026-12-07) compiled `linux-arm64` O0 in **11 m 55 s**
+and `windows-arm64` O0 in **8 m 57 s**, and published 142,841,947 B
+(`b2a9fc46…`) and 142,130,381 B (`b07e7a8f…`). The same run built `macos-x64`
+O0 in 15 m 57 s; its O3 came from run `47698657932` in 3 h 48 m 53 s. All four
+carry `WC.h` `5f58ea91…`.
+
 `CMakeLists.txt` now derives `WEBLOX_PLATFORM` from `CMAKE_SYSTEM_PROCESSOR`
 (`windows-arm64`, `macos-x64`, `linux-arm64`), so a native runner names its own
-bundle instead of the OS default. What is still missing is the engine pin
-family: `deps/pins.env` carries `ENGINE_<TARGET>_STATIC_<opt>_SHA256` and
-currently has only the original three targets. A host bundle on a new
-architecture therefore needs the archive from the new leg plus a pin per opt
-level; the Dawn side is ready, because `deps/pins.env` already carries all six
-`NATIVE_DAWN_*` hashes and `cmake/Dependencies.cmake` selects them from
-`CMAKE_SYSTEM_PROCESSOR`. The order of host cost is linux-arm64, then
-macos-x64, then windows-arm64, which additionally needs the ARM64 VC++ runtime
-path in the bundle. None of the three engine legs has produced a pinned
-archive yet.
+bundle instead of the OS default. `deps/pins.env` now pins all six targets:
+`macos-x64` at O0 and O3, the two arm64 targets at O0 only, because no O3
+archive exists for them and `auto` therefore falls back to O0 with a warning.
+The Dawn side is ready: `deps/pins.env` carries all six `NATIVE_DAWN_*` hashes
+and `cmake/Dependencies.cmake` selects them from `CMAKE_SYSTEM_PROCESSOR`. The
+order of host cost is linux-arm64, then macos-x64, then windows-arm64, which
+additionally needs the ARM64 VC++ runtime path in the bundle. What remains is
+`host-smoke` on the three new runners: it failed before the pins existed with
+"no O0..O3 engine archive is pinned", not on a host defect, so that gate is the
+next thing to run before those platforms are called supported.
 
 ## An opt-level escape for the one giant function
 

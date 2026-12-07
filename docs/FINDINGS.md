@@ -10,6 +10,23 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### All six engine targets have archives; the arm64 failure was clang 22 (2026-12-07)
+
+Run `47752047862` (main, `cc72b95`) compiled `linux-arm64` O0 in **11 m 55 s**
+and `windows-arm64` O0 in **8 m 57 s**, publishing 142,841,947 B
+(`b2a9fc46…`) and 142,130,381 B (`b07e7a8f…`). The earlier `windows-arm64`
+failure was clang **22.1.8** treating `-Wincompatible-pointer-types` as an
+error because the generated C passes `wasm_rt_shared_memory_t *` where
+`wasm_rt_memory_t *` is expected; the workflow at that run's head did not
+carry the suppression that `cc72b95` adds. No compiler diagnostic remains.
+
+`macos-x64` published O0 (129,499,979 B, `aeae3eed…`, 15 m 57 s) in the same
+run and O3 (95,174,991 B, `e8e16d16…`, 3 h 48 m 53 s) in run `47698657932`.
+All four archives carry `include/WC.h` `5f58ea91…`, and `deps/pins.env` now
+pins them. `host-smoke` had failed on these runners only with "no O0..O3
+engine archive is pinned"; that gate is the next thing to run, not a known host
+defect.
+
 ### macOS O3 fits 6 h, but only just; the runner is the cause (2026-12-07)
 
 Run `47599723403` (commit `c0be40e`) compiled the macOS arm64 O3 engine with

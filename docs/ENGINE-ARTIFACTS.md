@@ -62,8 +62,11 @@ Each platform builds on its own native runner with clang, not MSVC:
 | Runner | Platform | Output |
 | --- | --- | --- |
 | `ubuntu-24.04` | `linux-x64` | `libwebloxengine.a` |
+| `ubuntu-24.04-arm` | `linux-arm64` | `libwebloxengine.a` |
 | `macos-15` | `macos-arm64` | `libwebloxengine.a` |
+| `macos-15-intel` | `macos-x64` | `libwebloxengine.a` |
 | `windows-2022` | `windows-x64` | `webloxengine.lib` |
+| `windows-11-arm` | `windows-arm64` | `webloxengine.lib` |
 
 Runner images are pinned rather than `-latest`; the labels moved during 2026
 (README, "Runner images are pinned").
@@ -71,17 +74,27 @@ Runner images are pinned rather than `-latest`; the labels moved during 2026
 MSVC cannot parse the C11 `_Atomic` in the vendored WABT headers. `CC=clang` is
 forced on every platform, and `bash` is the shell on all runners.
 
-## Cross-platform gaps
+## Cross-platform status
 
-The current matrix is x64 Linux, arm64 macOS and x64 Windows. Missing:
+All six targets publish an archive, and `deps/pins.env` pins each one after a
+download and a `WC.h` check against `WC_H_SHA256`:
 
-- **Linux arm64** — `ubuntu-24.04-arm` runner; no asset today.
-- **macOS x64** — `macos-26-intel`; no asset today.
-- **Windows arm64** — not attempted.
+| Target | Published | Pinned | Note |
+| --- | --- | --- | --- |
+| `linux-x64` | O0, O3 | O0, O3 | |
+| `linux-arm64` | O0 | O0 | O3 not built |
+| `macos-arm64` | O0, O3 | O0, O3 | O3 4 h 23 m 45 s |
+| `macos-x64` | O0, O3 | O0, O3 | O3 3 h 48 m 53 s |
+| `windows-x64` | O0, O3 | O0, O3 | |
+| `windows-arm64` | O0 | O0 | O3 not built |
+
+The three newer targets were pinned on 2026-12-07. `host-smoke` on those
+runners is the remaining gate: it failed before the pins with "no O0..O3 engine
+archive is pinned for <platform>", not on a host defect. Do not claim support
+until that gate is green.
 
 Adding a leg means a new asset name, a new pin, and a new `CMAKE_SYSTEM_PROCESSOR`
-case in `CMakeLists.txt`. Do not claim support until an asset exists and
-`host-smoke` has run on that architecture.
+case in `CMakeLists.txt`.
 
 ## Release layout
 

@@ -152,11 +152,12 @@ stating with the current matrix rather than as a feeling.
 Today the **host** already cross-compiles from one `ubuntu-24.04` runner to
 five targets (`rust.yml`: `x86_64-unknown-linux-gnu`,
 `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`,
-`x86_64-apple-darwin`). What stops three of them from being shippable is not
-the host toolchain but the **engine archive**: `deps/pins.env` pins only
+`x86_64-apple-darwin`). Until 2026-12-07 what stopped three of them was the
+**engine archive**, not the host toolchain: `deps/pins.env` pinned only
 linux-x64, windows-x64 and macos-arm64, so linux-arm64, macos-x64 and
-windows-arm64 build host crates with no engine link. See
-[`CROSS-COMPILE.md`](CROSS-COMPILE.md#target-matrix).
+windows-arm64 built host crates with no engine link. All six now have a pinned
+archive (O0 only for the two arm64 targets), but `rust.yml` still fetches only
+the original three. See [`CROSS-COMPILE.md`](CROSS-COMPILE.md#target-matrix).
 
 With wasm2rs the engine is ordinary Rust source, so in principle the same
 `cargo build --target` covers it: no per-target C archive, no per-platform
@@ -169,10 +170,10 @@ Three measured caveats keep it from changing the engine decision today:
 - **It has not compiled for one target.** G2 fails on 16 GiB for linux-x64;
   a six-target matrix multiplies a build that does not yet finish once.
 - **wasm2c is not actually capped at three targets.** `build-engine.yml`
-  already has all six hosted legs (linux-x64, linux-arm64, macos-arm64,
-  macos-x64, windows-x64, windows-arm64). The missing pieces are a published,
-  pinned archive per target and a macOS compile with only 1 h 36 m under the 6 h
-  cap — a CI and pin task, not a compiler limitation.
+  already has all six hosted legs, and since 2026-12-07 `deps/pins.env` pins an
+  archive for each (O0 only for the two arm64 targets). The remaining macOS
+  constraint is 1 h 36 m of headroom under the 6 h cap — a CI cost, not a
+  compiler limitation.
 - **The host's hard cross-compile costs remain either way.** Metal, AppKit and
   CoreAudio still need the macOS SDK (`wgpu`, `winit`, `cpal`), and Windows
   MSVC still needs the CRT/SDK via `cargo-xwin`. wasm2rs removes the engine

@@ -194,6 +194,13 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- All six engine targets now have a published archive and a pin. The arm64
+  legs failed on clang 22.1.8 before `cc72b95` added
+  `-Wno-incompatible-pointer-types`, then compiled in 11 m 55 s (linux-arm64)
+  and 8 m 57 s (windows-arm64) and published O0; macos-x64 has O0 and O3
+  (3 h 48 m 53 s). All four `WC.h` files hash to `5f58ea91…`. `host-smoke` on
+  the three new runners is the remaining gate. See
+  [`docs/ENGINE.md`](docs/ENGINE.md#other-architectures) (2026-12-07).
 - The macOS O3 engine build now fits the 6 h cap with Homebrew LLVM 18.1.8, but
   only just: all 35 units in 4 h 23 m 45 s, `WC_0.c` 13,491 s. macOS x64 with
   the same clang takes 10,654 s for that unit while Linux takes 4,084 s, so the
