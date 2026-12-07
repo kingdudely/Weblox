@@ -36,7 +36,7 @@ instead of an empty placeholder.  The binary currently builds without it.
 | `src/guest.h` | `rust/crates/weblox-host/src/guest.rs` | bounds-checked `Memory`, `ptr`, `bytes`, `str` |
 | `src/mem.c` | `rust/crates/weblox-host/src/mem.rs` | base/size accessors |
 | `WC.h` ABI | `rust/crates/weblox-engine` (bindgen) | `g_mem`, `g_env`, `g_wasi`, `weblox_instance`, `wasm2c_WebClient_instantiate` |
-| `src/wasi.c` | `rust/crates/weblox-engine/src/wasi.rs` | 6 preview1 imports: clock, environ, `fd_pread`, `proc_exit`, `random_get` |
+| `src/wasi.c` | `rust/crates/weblox-engine/src/wasi.rs` | all six preview1 imports: `clock_time_get`, `environ_sizes_get`, `environ_get`, `fd_pread`, `proc_exit`, `random_get` (see below) |
 | `src/atomics.c` | `rust/crates/weblox-engine/src/atomics.rs` | `wasm_rt_atomic_wait32/64`, `notify` (non-blocking fallback) |
 | `src/time_js.c` | `rust/crates/weblox/src/time_js.rs` | `gmtime`, `localtime`, `mktime`, `tzset`; epoch test |
 | `src/guest.h` import helpers | generated `rust/crates/weblox/src/imports.rs` | 338 `w2c_env_*` stubs; a fired stub names itself |
@@ -55,6 +55,62 @@ SELFTEST datagram_prefix=ok
 
 That is the same 4 GiB shared-memory module the C host smoke test uses.  The
 engine is linked whole-archive, so every `wasm_rt_*` entry point survives.
+
+## WASI Preview 1, and which Rust library could implement it
+
+WASI 0.1 (Preview 1, `wasi_snapshot_preview1`) is the original stable WASI
+release: one flat import module of **45** POSIX/CloudABI-inspired functions,
+defined in WITX, taking raw 32-bit pointers into the caller's linear memory and
+returning a single `errno`.  It targets core modules, not components; Preview 2
+and 3 are the WIT/component-model line and share no ABI with it.
+
+The 0.749 WebClient imports **six** of the 45: `clock_time_get`,
+`environ_sizes_get`, `environ_get`, `fd_pread`, `proc_exit`, `random_get`.
+All six are hand-written in `weblox-engine/src/wasi.rs`.  The engine's file and
+network I/O uses the Emscripten `env` imports (`js_fetch_file`,
+`emscripten_start_fetch`), not WASI file descriptors.
+
+Rust implementations found in the survey:
+
+| Crate | What it is | Usable behind wasm2c? |
+| --- | --- | --- |
+| [`wasi-common`](https://docs.rs/wasi-common) | Wasmtime's legacy Preview 1 host implementation, documented as usable by other runtimes with the `wasmtime` feature off. Implements `WasiSnapshotPreview1` for `WasiCtx`; calls take `&mut wiggle::GuestMemory`, which can be built as `Unshared(&mut [u8])` or `Shared(&[UnsafeCell<u8>])` from our `g_mem`. | **Yes**, with work |
+| [`wasmtime-wasi`](https://docs.rs/wasmtime-wasi) (`p1`) | Wasmtime's current implementation. `p1::add_to_linker_sync` wants a `wasmtime::Linker`/`Store`; the implementation is tokio-based. | No |
+| [`wasmi_wasi`](https://docs.rs/wasmi_wasi) | Preview 1 for the `wasmi` interpreter; re-exports `wasi-common` and adds it to a wasmi `Linker`. Its `WasmiGuestMemory` is the reference implementation of wiggle's `GuestMemory` over a plain `&mut [u8]`. | No |
+| [`wasmer-wasi`](https://crates.io/crates/wasmer-wasi) | Preview 1 for Wasmer; adds to Wasmer's `ImportObject`. | No |
+| [`wasip1`](https://docs.rs/wasip1) | Raw guest-side bindings (`extern` declarations for a module that *is* WASI). Upstream development has ceased. | n/a — wrong side |
+| [`wiggle`](https://docs.rs/wiggle) | Generates typed host traits and guest-memory access from WITX. | Possible, but wasm2c already emitted typed signatures in `WC.h` |
+
+What adopting `wasi-common` would cost, measured from its manifest: nine
+non-optional direct dependencies (`wiggle`, `cap-std`, `cap-rand`,
+`wasmtime-environ`, `tracing`, `log`, `bitflags`, `async-trait`, `thiserror`)
+before its default `sync`/`trace_log` features add five more (`cap-fs-ext`,
+`cap-time-ext`, `fs-set-times`, `system-interface`, `io-lifetimes`).  The crate
+implements no `WasiDir` and only two pipe-backed `WasiFile` types, so a real
+filesystem backend is another dependency (`wasi-cap-std-sync`) or hand-written.
+Its hostcalls are `async fn`, so a synchronous caller needs an executor just to
+call `clock_time_get`.
+
+Two ABI details make the trait a poor fit even so.  Our memory is a 4 GiB
+*shared* wasm memory that engine worker threads write, so
+`GuestMemory::Unshared(&mut [u8])` would assert exclusive access the host does
+not have; only the `Shared(&[UnsafeCell<u8>])` variant is defensible, and the
+hostcall would still have to promise not to touch a region a worker is writing.
+And `WasiCtx` models a POSIX process — fd table, preopens, scheduler,
+`poll_oneoff` — none of which the six imports use (`fd_pread` returns zero
+bytes here).
+
+Decision: keep the six hand-written.  The only runtime-agnostic implementation
+is `wasi-common`, and it replaces about 100 dependency-free lines with a
+filesystem/scheduler model of a process this host is not.  Revisit if the engine
+ever imports the path/fd/poll surface.  The only standalone merged-module host
+found in the survey, [`fusedwasi`](https://pypi.org/project/fusedwasi/), is C
+headers plus a Python twin, not a Rust crate.
+
+Sources: [wasi.dev/releases/wasi-p1](https://wasi.dev/releases/wasi-p1)
+(45 functions, WITX, core modules), the `wasi-common` crate docs (non-wasmtime
+use, `WasiFile`/`WasiDir`), the `wiggle` docs (`GuestMemory` variants), and the
+`wasmi_wasi` / `wasmtime-wasi` docs (runtime-bound linkers).
 
 ## Current blocker
 

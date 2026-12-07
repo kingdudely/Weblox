@@ -10,6 +10,27 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### WASI Preview 1 is a flat 45-function module; only `wasi-common` is runtime-agnostic (2026-12-07)
+
+WASI 0.1 (`wasi_snapshot_preview1`) is a single flat module of 45
+POSIX/CloudABI-inspired functions, WITX-defined, raw 32-bit guest pointers, one
+`errno` return, core modules only.  The 0.749 engine imports six of the 45
+(`clock_time_get`, `environ_sizes_get`, `environ_get`, `fd_pread`, `proc_exit`,
+`random_get`), all hand-written in `weblox-engine/src/wasi.rs`.
+
+Of the Rust host implementations, `wasmtime-wasi` (p1), `wasmi_wasi` and
+`wasmer-wasi` are bound to their own runtime's linker/store; `wasip1` is
+raw *guest-side* bindings and frozen upstream.  `wasi-common` is the only one
+documented as usable by other runtimes (disable its default `wasmtime`
+feature): its hostcalls take `&mut wiggle::GuestMemory`, buildable from a plain
+byte slice.  It still costs nine non-optional dependencies plus a
+`WasiFile`/`WasiDir` backend, and its hostcalls are `async`, for six calls that
+need no fd table.  Our memory is a 4 GiB *shared* wasm memory written by worker
+threads, so the exclusive `Unshared` variant is not available.  Decision: keep
+the hand-written six; revisit only if the engine imports the path/fd/poll
+surface.  Details and the crate table:
+[`docs/RUST-REWRITE.md`](RUST-REWRITE.md#wasi-preview-1-and-which-rust-library-could-implement-it).
+
 ### Pure-Rust host instantiates the wasm2c engine (2026-12-07)
 
 Started `rust/`, a pure-Rust workspace (`weblox`, `weblox-host`,

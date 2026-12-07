@@ -198,6 +198,13 @@ here if it needs to be visible from the README).
   macOS/Windows runner. The real wasm2c engine now instantiates from pure
   Rust (`SMOKE_OK mem=4294967296`); constructors still need the thread/fiber
   port (2026-12-07).
+- WASI Preview 1 (`wasi_snapshot_preview1`) is a flat 45-function POSIX-style
+  module; the 0.749 engine imports six, all hand-written in Rust.  Of the Rust
+  implementations, only `wasi-common` is runtime-agnostic; `wasmtime-wasi`,
+  `wasmi_wasi` and `wasmer-wasi` need their own runtime, and `wasip1` is
+  guest-side only.  Keeping the six hand-written is recorded in
+  [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md#wasi-preview-1-and-which-rust-library-could-implement-it)
+  (2026-12-07).
 - Present drops are zero; `WEBLOX_PRESENT_MODE=immediate` fixes perceived
   input/camera lag. Audio is ported via SDL3 with a lock-free SPSC ring buffer
   (~85 ms latency, matching ScriptProcessorNode quantum) (2026-12-07).
