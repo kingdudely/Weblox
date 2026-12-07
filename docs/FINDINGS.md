@@ -10,6 +10,27 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### WASI has previews 0-3; `fusedwasi` is a wasm2c-oriented C/Python host (2026-12-07)
+
+WASI's ratified milestones are 0.1 (Preview 1, `wasi_snapshot_preview1`, 45 flat
+WITX functions, core modules, legacy/frozen), 0.2 (Preview 2, components and
+WIT, `wasi:cli`/`wasi:http`, stable since January 2024, superseded), and 0.3
+(Preview 3, components with native `async func`/`stream<T>`/`future<T>`,
+`wasi:io` removed, 0.3.0 ratified 2026-06-11, current).  Tools also name a
+Preview 0, `wasi_unstable`.  The 0.749 engine is a core module importing six 0.1
+functions, so 0.2/0.3 do not apply to it without rebuilding or fusing it as a
+component.
+
+`fusedwasi` (PyPI 0.1.0b3, 2026-11-05, MIT, alpha) is a header-only C host for
+core modules fused from components, with a Python twin, explicitly built for
+wasm2c.  It implements `wasi_snapshot_preview1`, `wasi_unstable` and the 200
+stable WASI 0.2 imports of the command world and `wasi:http`; 0.1 is implemented
+over 0.2 (one state, guest memory 0).  It has no engine, WIT parser or 0.3/async
+support.  Not adopted for the six imports; recorded as the fallback reference if
+the engine ever needs the wider preview1 surface, since pure Rust is a
+preference rather than a requirement.  Details:
+[`docs/RUST-REWRITE.md`](RUST-REWRITE.md#wasi-previews-and-which-library-could-implement-them).
+
 ### WASI Preview 1 is a flat 45-function module; only `wasi-common` is runtime-agnostic (2026-12-07)
 
 WASI 0.1 (`wasi_snapshot_preview1`) is a single flat module of 45
@@ -29,7 +50,7 @@ need no fd table.  Our memory is a 4 GiB *shared* wasm memory written by worker
 threads, so the exclusive `Unshared` variant is not available.  Decision: keep
 the hand-written six; revisit only if the engine imports the path/fd/poll
 surface.  Details and the crate table:
-[`docs/RUST-REWRITE.md`](RUST-REWRITE.md#wasi-preview-1-and-which-rust-library-could-implement-it).
+[`docs/RUST-REWRITE.md`](RUST-REWRITE.md#wasi-previews-and-which-library-could-implement-them).
 
 ### Pure-Rust host instantiates the wasm2c engine (2026-12-07)
 

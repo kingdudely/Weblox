@@ -7,9 +7,11 @@ Status: scaffold + first port landed on `host-rs-experimental`.  Branch only;
 ## Goal
 
 Replace the C host with a pure-Rust host, built and cross-compiled from one
-`ubuntu-24.04` runner.  "No keeping" means a module is ported by moving its
-behaviour into `rust/`, not by wrapping the C file.  The only C left in the
-process is the wasm2c engine archive, and that is temporary until
+`ubuntu-24.04` runner.  Pure Rust is the recommendation, not a hard gate: C is
+allowed where it is clearly the better tool for one job, and any such use is
+recorded here.  "No keeping" still means a module is ported by moving its
+behaviour into `rust/`, not by wrapping the C file.  The wasm2c engine archive
+is the one C component the process links today, temporary until
 [wasm2rs](https://github.com/hirosassa/wasm2rs) can replace it.
 
 ## Workspace
@@ -56,13 +58,33 @@ SELFTEST datagram_prefix=ok
 That is the same 4 GiB shared-memory module the C host smoke test uses.  The
 engine is linked whole-archive, so every `wasm_rt_*` entry point survives.
 
-## WASI Preview 1, and which Rust library could implement it
+## WASI previews, and which library could implement them
+
+WASI has three ratified milestone releases, plus an earlier snapshot that
+tooling still names Preview 0:
+
+| Release | Names in use | Shape | Status |
+| --- | --- | --- | --- |
+| pre-0.1 | Preview 0, `wasi_unstable` | flat core-module imports | never ratified; Wasmtime still ships a `p0` module |
+| 0.1 | Preview 1, `wasip1`, `wasi_snapshot_preview1` | flat core-module imports, **45** WITX functions | legacy, frozen |
+| 0.2 | Preview 2, `wasip2` | components, WIT worlds | stable since January 2024, superseded |
+| 0.3 | Preview 3, `wasip3` | components, WIT + native async | current; 0.3.0 ratified 2026-06-11 |
 
 WASI 0.1 (Preview 1, `wasi_snapshot_preview1`) is the original stable WASI
 release: one flat import module of **45** POSIX/CloudABI-inspired functions,
 defined in WITX, taking raw 32-bit pointers into the caller's linear memory and
-returning a single `errno`.  It targets core modules, not components; Preview 2
-and 3 are the WIT/component-model line and share no ABI with it.
+returning a single `errno`.  0.2 rebased the standard onto the Component Model
+and WIT (`wasi:cli/command` and `wasi:http/proxy` worlds, a `wasi:io` package of
+pollables and streams).  0.3 removes `wasi:io` and makes `async func`,
+`stream<T>` and `future<T>` canonical-ABI primitives; wasi.dev calls it the
+current release and Wasmtime 46+ runs it by default, while the `p3` module of
+`wasmtime-wasi` still documents its own support as "experimental, unstable and
+incomplete".
+
+The engine as shipped is a core module built against the 0.1 line.  0.2 and 0.3
+are component ABIs; using them would mean rebasing the engine on components, or
+fusing a component down to one core module whose `wasi:*` imports are flat (the
+route `fusedwasi` supports), not adding imports to this build.
 
 The 0.749 WebClient imports **six** of the 45: `clock_time_get`,
 `environ_sizes_get`, `environ_get`, `fd_pread`, `proc_exit`, `random_get`.
@@ -103,14 +125,36 @@ bytes here).
 Decision: keep the six hand-written.  The only runtime-agnostic implementation
 is `wasi-common`, and it replaces about 100 dependency-free lines with a
 filesystem/scheduler model of a process this host is not.  Revisit if the engine
-ever imports the path/fd/poll surface.  The only standalone merged-module host
-found in the survey, [`fusedwasi`](https://pypi.org/project/fusedwasi/), is C
-headers plus a Python twin, not a Rust crate.
+ever imports the path/fd/poll surface.
 
-Sources: [wasi.dev/releases/wasi-p1](https://wasi.dev/releases/wasi-p1)
-(45 functions, WITX, core modules), the `wasi-common` crate docs (non-wasmtime
-use, `WasiFile`/`WasiDir`), the `wiggle` docs (`GuestMemory` variants), and the
-`wasmi_wasi` / `wasmtime-wasi` docs (runtime-bound linkers).
+### `fusedwasi`
+
+[`fusedwasi`](https://pypi.org/project/fusedwasi/) (PyPI 0.1.0b3, 2026-11-05,
+MIT, classified alpha) is a header-only C host for WASI, with a Python twin,
+aimed at this shape of host: the headers are included into the glue of a module
+compiled by wasm2c.  It implements `wasi_snapshot_preview1` and `wasi_unstable`,
+plus the 200 stable WASI 0.2 imports of the command world and `wasi:http`; 0.1
+is implemented over 0.2, sharing one state and guest memory 0.  It has no
+engine, no WIT parser, and no 0.3/async support.
+
+It is not adopted: the six imports are about 100 dependency-free lines, and
+`fusedwasi` is C and Python, not Rust.  Pure Rust is the preference here rather
+than a requirement, so if the engine ever imports the wider preview1 surface
+(paths, fds, poll), `fusedwasi`'s C headers are the fallback that was actually
+written for wasm2c, and its 0.1 implementation is a reference for the semantics
+of the other 39 functions.
+
+Sources: [wasi.dev/releases](https://wasi.dev/releases) (0.1/0.2/0.3 status and
+release dates), [wasi.dev/releases/wasi-p1](https://wasi.dev/releases/wasi-p1)
+(45 functions, WITX, core modules), the
+[Component Model FAQ](https://component-model.bytecodealliance.org/reference/faq.html)
+(Preview 1/2/3 naming), the
+[WASI v0.3.0 release](https://github.com/WebAssembly/WASI/releases/tag/v0.3.0)
+(2026-06-11), the `wasmtime-wasi` docs (`p0`/`p1`/`p2`/`p3` modules), the
+`wasi-common` crate docs (non-wasmtime use, `WasiFile`/`WasiDir`), the `wiggle`
+docs (`GuestMemory` variants), the `wasmi_wasi` / `wasmtime-wasi` docs
+(runtime-bound linkers), and the
+[`fusedwasi` PyPI page](https://pypi.org/project/fusedwasi/).
 
 ## Current blocker
 
