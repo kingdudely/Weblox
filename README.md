@@ -201,5 +201,8 @@ here if it needs to be visible from the README).
 - slproweb removed the pinned OpenSSL 3.5.4 installer; 3.5.10 is served with a
   hash that disagrees with its published JSON (2026-12-07).
 - wasm2rs 0.7.0 cannot transpile the Roblox WebClient: unsupported
-  `I32x4MinS` (and MinU/MaxS/MaxU) SIMD ops. Engine stays on wasm2c; only the
-  host is a Rust-port candidate (2026-12-07).
+  `I32x4MinS` (and MinU/MaxS/MaxU) SIMD ops. Patch adding all 12 integer
+  min/max ops (I8x16/I16x8/I32x4 x Min/Max x S/U) submitted upstream as PR
+  https://github.com/hirosassa/wasm2rs/pull/493; transpile of the WebClient
+  wasm now succeeds. Engine stays on wasm2c until the PR lands and is
+  validated end-to-end (2026-12-07).

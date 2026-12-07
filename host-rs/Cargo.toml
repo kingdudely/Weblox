@@ -1,0 +1,21 @@
+[package]
+name = "weblox-host-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Experimental Rust host for Weblox (host-rs-experimental branch)."
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+bindgen = "0.71"
+cc = "1.2"
+pkg-config = "0.3"
+
+[lib]
+name = "weblox_host_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "weblox"
+path = "src/main.rs"

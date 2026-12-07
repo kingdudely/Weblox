@@ -10,6 +10,24 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### host-rs experimental branch: Rust host port scaffolding (2026-12-07)
+
+Created branch `host-rs-experimental`. A `host-rs/` Cargo crate wraps the
+existing C host: `build.rs` compiles the C modules (with Dawn/SDL3/OpenSSL/
+ngtcp2/nghttp3) via `cc`, renames `main` to `weblox_c_main`, links the
+prebuilt engine archive whole-archive, and Rust `main` delegates to
+`weblox_c_main`. `src/lib.rs` ports `src/guest.h` as a template module. The
+build now succeeds and `--self-test` passes (`SMOKE_OK`). The engine stays on
+wasm2c; only the host is a port candidate.
+
+### wasm2rs integer min/max ops contributed upstream (2026-12-07)
+
+wasm2rs 0.7.0 failed to transpile the Roblox WebClient on `I32x4MinS` (and
+MinU/MaxS/MaxU). Patch adding all 12 integer min/max ops (I8x16/I16x8/I32x4 x
+Min/Max x S/U) submitted as PR https://github.com/hirosassa/wasm2rs/pull/493;
+transpile of the WebClient wasm now succeeds. Full end-to-end compile of the
+2 GB generated crate is left to CI (too large for a laptop).
+
 ### Present drops are zero; `immediate` mode fixes perceived input/camera lag (2026-12-07)
 
 With the Clang-built Windows O3 host, full live settings and WebTransport, a
