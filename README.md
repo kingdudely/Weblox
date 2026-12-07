@@ -192,6 +192,14 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- The fibre stack switch does not need hand-written asm: `corosensei` 0.3.4
+  (MIT/Apache, `cfg-if` + `scopeguard`) covers x86_64 Linux/macOS/Windows and
+  aarch64 Linux/macOS, and maps one-to-one onto minicoro's four calls.  Its
+  `unwind` feature must stay off, and the trap buffer, shadow-stack copy-out
+  and continuation registry remain hand-written; `wasmtime-fiber` is the
+  fallback if Windows arm64 becomes a target.  See
+  [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md#stack-switching-which-crate-replaces-minicoro)
+  (2026-12-07).
 - Pure-Rust rewrite started in `rust/` (workspace: `weblox`, `weblox-host`,
   `weblox-engine`, `weblox-gpu`); CI on `ubuntu-24.04` cross-compiles Linux
   x64/arm64, Windows x64 MSVC and both macOS arches via osxcross, no

@@ -196,12 +196,86 @@ useful gate.
 
 The port order is fixed by dependencies, measured in C lines: `atomics.c`
 (464) -> `deferred.c` (546) -> `mailbox.c` (159) -> `fibers.c` (752) ->
-`thread.c` (300).  `fibers.c` cannot move first: it owns the runtime trap
-buffer/unwind capture that `atomics.c` parks and resumes, and `thread.c` needs
-the fibre registry to run a worker's start routine.  `fibers.c` also needs two
-things the current bindgen surface does not expose: `wasm_rt_jmp_buf` by value
-(for capture/restore) and a Rust stack-switch backend to replace minicoro.
-That is a multi-change project, not a single port.  The remaining modules
+`thread.c` (300).  `atomics.c` already has a Rust file, but only the
+non-blocking contract (mismatch or timeout, `notify` returns 0); the parking
+path it shares with `fibers.c` is what the fibre port unlocks.  `fibers.c`
+cannot move first: it owns the runtime trap buffer/unwind capture that
+`atomics.c` parks and resumes, and `thread.c` needs the fibre registry to run a
+worker's start routine.  `fibers.c` also needs two things the current bindgen
+surface does not expose: `wasm_rt_jmp_buf` by value (for capture/restore) and a
+stack-switch backend to replace minicoro.  `corosensei` supplies the second
+(see [Stack switching](#stack-switching-which-crate-replaces-minicoro)), so the
+remaining bindgen gap is the trap buffer.  That is still a multi-change
+project, not a single port.
+
+## Stack switching: which crate replaces minicoro
+
+`fibers.c` is not a coroutine library, it is the wasm-specific half of one:
+runtime capture/restore, guest shadow stacks, the continuation-key registry,
+park/resume and the host-stack guards.  It delegates only the machine-stack
+switch to C — `minicoro.h` 0.2.0, pinned by `MINICORO_SHA256`, four calls
+(`mco_create`, `mco_resume`, `mco_yield`, `mco_destroy`).
+
+That part has a pure-Rust replacement.  Surveyed 2026-12-07:
+
+| Crate | Version | License | Machine targets | Verdict |
+| --- | --- | --- | --- | --- |
+| [`corosensei`](https://docs.rs/corosensei) | 0.3.4, 2026-05-24 | MIT OR Apache-2.0 | x86_64: Linux/BSD, macOS, Windows; aarch64: Linux/BSD, macOS; ARM/RISC-V/LoongArch64/PowerPC64: Linux/BSD | **chosen** |
+| [`wasmtime-fiber`](https://docs.rs/wasmtime-fiber) | 34.0.2 (crates.io at survey time) | Apache-2.0 WITH LLVM-exception | x86_64 and aarch64 on Linux/macOS/Windows (Windows through OS fibers) | fallback |
+| [`context`](https://crates.io/crates/context) | 3.0.0, over 3 years old | MIT OR Apache-2.0 | Boost.Context C++/asm; x86_64 Linux/Windows/macOS, aarch64 Linux only | rejected |
+| [`may`](https://crates.io/crates/may) | 0.3.53, 2026-12-02 | MIT OR Apache-2.0 | own scheduler, timers, networking | rejected: wrong layer |
+| [`minicoro-sys`](https://crates.io/crates/minicoro-sys), [`tinycoro`](https://crates.io/crates/tinycoro) | 0.8.1 (2023), 0.1.2 (2025) | Apache-2.0 | bindings to the same C header | rejected: keeps the C |
+
+Why `corosensei`:
+
+- Its dependencies are `cfg-if` and `scopeguard`, with `libc`/`windows-sys`
+  pulled in by `default-stack`; `autocfg` is the only build dependency, and
+  the crate is 5K SLoC.  `wasmtime-fiber` needs `anyhow`, `rustix`, `libc`,
+  `windows-sys`, two wasmtime-internal crates pinned `=34.0.2`
+  (`wasmtime-asm-macros`, `wasmtime-versioned-export-macros`) and a `cc`
+  build script.
+- It covers every target this host ships today, including macOS aarch64.
+  Windows aarch64 is its one gap; no Windows arm64 engine archive is pinned,
+  so that blocks nothing.  `wasmtime-fiber` is the fallback if a Windows arm64
+  engine ever lands, because it uses Windows fibers there.
+- `DefaultStack::new(size)` reserves virtual memory with a guard page and
+  commits on demand, which is what the 128 MiB guest and 64 MiB root stacks
+  already assume.  `Coroutine` is `!Send`, matching the per-thread TLS
+  registry.
+
+The call surface maps one-to-one:
+
+| `fibers.c` | `corosensei` |
+| --- | --- |
+| `mco_desc` + `mco_create` | `Coroutine::with_stack(DefaultStack::new(bytes)?, f)` |
+| `mco_resume(co)` | `Coroutine::resume(key)` |
+| `mco_yield(co)` | `Yielder::suspend(code)` |
+| `mco_status` | `Coroutine::done()` |
+| `mco_destroy` | `force_reset()` then drop |
+| `mco_running` | the per-thread `g_ft.current` |
+
+Two rules for adopting it:
+
+1. **Turn `unwind` off.** It is a *default* feature.  The host abandons a fibre
+   whose wasm trapped: `wasm_rt_trap` longjmps to the saved buffer, so the
+   fibre's native stack is still live when it is reaped.  `force_unwind` would
+   unwind that stack through C frames; `force_reset` is documented as the
+   longjmp equivalent and leaks the Rust objects on it, exactly as destroying a
+   suspended minicoro coroutine leaks its stack.  Only a fibre that returned
+   normally takes the `CoroutineResult::Return` path.  Use
+   `default-features = false, features = ["default-stack"]`.
+2. **The library swaps stacks and nothing else.**  `weblox_runtime_capture` /
+   `restore` (the trap buffer by value, unwind target, exception tag/size/data,
+   depth counters), the guest shadow-stack copy-out on suspend, the
+   continuation-key registry, the park/resume queue and the
+   `on_host_stack`/`on_root` guards stay hand-written.  Those are the ~700
+   lines of `fibers.c` that are not `mco_*`.
+
+Nothing has been ported under this decision yet: the first measurement is
+`weblox --self-test --ctors`, which currently spins in the constructor's
+worker wait (see above) until the fibre chain runs.
+
+The remaining modules
 (`imports`, `vfs`/`fs`/`opfs`, `http`, `fetch`, `websocket`, `webtransport`,
 `window`, `gl`, `webgpu`, `web_audio`, `text_input`, `embind`, `prepare`) are
 about 15k C lines.
@@ -237,7 +311,8 @@ in the log; that is the next module to port.
 | QUIC/WebTransport | `quinn` + `rustls` | ngtcp2 + nghttp3 + OpenSSL |
 | WebSocket | `tungstenite` | `websocket.c` |
 | HTTP/fetch | `reqwest` (rustls) | libcurl, `http.c`, `fetch.c` |
-| Async runtime | `tokio` | parts of `fibers.c`, `thread.c` |
+| Fibers | `corosensei` 0.3.4, `default-features = false` | minicoro 0.2.0, the `mco_*` switch in `fibers.c` |
+| Async runtime | `tokio` | async I/O behind `http.c` / `fetch.c` |
 | JSON | `serde` + `serde_json` | yyjson |
 | CLI | `clap` | `main.c` argument parsing |
 | Logging | `tracing` + `tracing-subscriber` | `fprintf` |

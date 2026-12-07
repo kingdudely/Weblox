@@ -10,6 +10,46 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### `corosensei` replaces minicoro's stack switch; the wasm bookkeeping stays (2026-12-07)
+
+`fibers.c` (752 lines) delegates only the machine-stack switch to C: minicoro
+0.2.0, pinned by `MINICORO_SHA256`, four calls (`mco_create`, `mco_resume`,
+`mco_yield`, `mco_destroy`).  Everything else in that file is wasm-specific —
+trap buffer and unwind target capture, guest shadow-stack copy-out,
+continuation keys, park/resume, host-stack guards — so a coroutine crate
+replaces the switch, not the file.
+
+Surveyed on crates.io / docs.rs on 2026-12-07.  The four candidates differ in
+dependency weight and target list, not in API shape:
+
+| Crate | Version | License | Targets | Deps |
+| --- | --- | --- | --- | --- |
+| `corosensei` | 0.3.4, 2026-05-24 | MIT OR Apache-2.0 | x86_64 Linux/BSD, macOS, Windows; aarch64 Linux/BSD, macOS; ARM/RISC-V/LoongArch64/PowerPC64 Linux/BSD | `cfg-if`, `scopeguard`; `libc`/`windows-sys` via `default-stack`; `autocfg` build |
+| `wasmtime-fiber` | 34.0.2 | Apache-2.0 WITH LLVM-exception | x86_64 and aarch64 Linux/macOS/Windows, Windows through OS fibers | `anyhow`, `rustix`, `libc`, `windows-sys`, `wasmtime-asm-macros` and `wasmtime-versioned-export-macros` pinned `=34.0.2`, `cc` build |
+| `context` | 3.0.0, over 3 years old | MIT OR Apache-2.0 | Boost.Context C++/asm: x86_64 Linux/Windows/macOS, aarch64 Linux only | C++ Boost.Context sources |
+| `may` | 0.3.53, 2026-12-02 | MIT OR Apache-2.0 | own scheduler, timers and networking, built on `generator` | 17K SLoC, whole runtime |
+
+`corosensei` is chosen.  It is 5K SLoC, reports 1,060,004 downloads/month and
+631 dependent crates (lib.rs, 2026-05-24), and `Coroutine::resume`,
+`Yielder::suspend`, `done` and `force_reset` map one-to-one onto
+`mco_resume`, `mco_yield`, `mco_status` and `mco_destroy`.
+`DefaultStack::new(size)` mmaps a guard-paged reservation that commits on
+demand, matching the 128 MiB guest / 64 MiB root stacks.  Two measured
+properties drive adoption details: `unwind` is a **default** feature, so the
+crate must be taken with `default-features = false, features =
+["default-stack"]` (a trap longjmps out of a live fibre stack, and
+`force_unwind` would unwind that stack through C frames; `force_reset` is the
+longjmp-equivalent escape hatch), and aarch64 Windows is unsupported.
+
+`wasmtime-fiber` is the fallback only for Windows arm64: it covers it with OS
+fibers, but pulls two wasmtime-internal crates plus a `cc` build step.  Its
+`Fiber::resume` panics if the thread is already on a fibre, which is stricter
+than this host needs.  `context` is a stale C++ Boost.Context port; `may` is a
+whole scheduler with its own I/O.  `minicoro-sys` and `tinycoro` bind the same
+C header, so they keep the dependency rather than remove it.  The crate
+question is settled; no fibre code is ported yet, and `--self-test --ctors`
+still spins in the constructor's worker wait.
+
 ### The WASI surface is CI-guarded; rcodesign ad-hoc signs the macOS binary (2026-12-07)
 
 `tools/check_wasi_imports.py` reads `WC.h` from a pinned engine archive and
