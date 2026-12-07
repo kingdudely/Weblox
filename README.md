@@ -174,6 +174,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/ENGINE-ARTIFACTS.md`](docs/ENGINE-ARTIFACTS.md) | static-only decision, CI matrix, cross-platform gaps |
 | [`docs/REFERENCE-BUILDS.md`](docs/REFERENCE-BUILDS.md) | builder history and its non-obvious decisions |
 | [`docs/RUST-REWRITE.md`](docs/RUST-REWRITE.md) | pure-Rust rewrite: workspace, ported modules, crate choices, phases |
+| [`docs/RUST-VS-C.md`](docs/RUST-VS-C.md) | measured Rust-host vs C-host comparison, engine-path costs, the keep-going decision |
 | [`docs/CROSS-COMPILE.md`](docs/CROSS-COMPILE.md) | one `ubuntu-24.04` runner, all targets, osxcross/cargo-xwin requirements |
 | [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
 | [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the host package |
@@ -264,6 +265,21 @@ here if it needs to be visible from the README).
   packaging step now picks the newest VC redist directory (2026-12-07).
 - slproweb removed the pinned OpenSSL 3.5.4 installer; 3.5.10 is served with a
   hash that disagrees with its published JSON (2026-12-07).
+- Rust vs C, measured: the Rust host is 3,278 hand-written lines against
+  19,073 C lines, but it has ported only the guest/WASI/scheduler/fibre
+  surface — about 15k C lines (window, GL/WebGPU, HTTP, WebSocket, audio,
+  input, VFS/OPFS) remain, so the current ratio is parity, not a rewrite win.
+  The C ABI seam costs 4,095 generated lines plus a 53-line shim.  Decision:
+  keep Rust as the host and wasm2c as the engine.  See
+  [`docs/RUST-VS-C.md`](docs/RUST-VS-C.md) (2026-12-07).
+- `--split-dispatch` cannot split the 717k-line init function: measured on a
+  scratch fork copy, `func348` is 287,580 IR nodes at depth 62 and fails
+  `can_flatten` on wasm `try` regions (586 rejections; 9,286 `catch_unwind`
+  in `funcs_0.rs`), and only 31 of 156,294 generated functions are flattened.
+  The fix is a top-level statement splitter: 299,499 top-level statement lines
+  and a 9,218-line maximum run would give parts ~78x smaller.  See
+  [`docs/WASM2RS-SWITCH.md`](docs/WASM2RS-SWITCH.md#why-the-existing-split-flag-does-not-reach-func348)
+  (2026-12-07).
 - wasm2rs 0.7.0 cannot transpile the Roblox WebClient: unsupported
   `I32x4MinS` (and MinU/MaxS/MaxU) SIMD ops. The patch adding all 12 integer
   min/max ops is PR https://github.com/hirosassa/wasm2rs/pull/493, still open

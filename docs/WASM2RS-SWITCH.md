@@ -4,7 +4,8 @@ Status 2026-12-07: G1 (transpile) passes. G2 (compile the generated crate)
 fails on the free 16 GiB runner: the runner lost communication 54m2s into
 `cargo check` even with 32 GB of swap. G3 and G4 are blocked behind G2, so the
 switch is **blocked under the free-runner constraint**. **wasm2c remains the
-only validated engine.**
+only validated engine.** The measured host comparison and the decision are in
+[`RUST-VS-C.md`](RUST-VS-C.md).
 
 ## Why switch
 
@@ -38,7 +39,7 @@ release as soon as it contains the patch.
 | Gate | What it proves | State |
 | --- | --- | --- |
 | G1 | The pinned wasm transpiles | **measured, passes** |
-| G2 | The generated crate compiles | **failed on 16 GiB**; needs >48 GB or a generator change |
+| G2 | The generated crate compiles | **failed on 16 GiB**; needs a generator change, or a runner whose RAM requirement is unmeasured (16 GiB + 32 GB swap was not enough) |
 | G3 | Instantiate, run `__wasm_call_ctors`, run one `main_loop_iteration` | unmeasured; needs an `Imports` impl |
 | G4 | Turn time is acceptable against wasm2c | unmeasured |
 
@@ -151,6 +152,31 @@ cannot split one function.  A 16-functions-per-file transpile is worse: 24.9 s,
 crate is one rustc process, so there is no C-style translation-unit split to
 bound peak memory.
 
+#### Why the existing split flag does not reach `func348`
+
+Measured 2026-12-07 by instrumenting a scratch copy of the pinned fork (the
+clone in `build/wasm2rs-src`; both patched files were reverted and
+`WASM2RS_REV` is unchanged). `func348` is **287,580 IR nodes at depth 62**.
+The flatten gate in `src/codegen/func/calls.rs` is
+`depth > FLATTEN_DEPTH_THRESHOLD` (40) **and** `can_flatten`; `can_flatten`
+(`src/codegen/ir.rs`) rejects any `Node::Try` or a conditionless `if`.
+`func348` passes the depth test and **fails on `try`**: the probe counted 586
+`try` rejections in the module, and `funcs_0.rs` contains 9,286
+`catch_unwind` occurrences. Only 31 of 156,294 generated functions are
+flattened. `--split-dispatch` splits a flattened dispatch and nothing else, so
+it cannot touch a function that is never flattened.
+
+The viable generator fix is therefore a **top-level statement splitter**, not
+`--split-dispatch`: `func348` has 299,499 top-level statement lines and 5,533
+top-level labelled blocks, and the longest run between two top-level statements
+is 9,218 lines. Splitting there bounds each part to ~9.2k lines (~78x smaller).
+A branch can only target an enclosing block, and a top-level block opens and
+closes within one top-level statement, so no label crosses a part; `try`
+regions stay whole inside a part and keep their `catch_unwind` form. Locals
+(101) would move to a shared state struct and `return` to a control code. This
+is a generator feature, not a flag on the existing flattener, and it has not
+been implemented. See [`RUST-VS-C.md`](RUST-VS-C.md#4-how-to-fix-g2).
+
 A larger GitHub-hosted runner is the obvious way out, but larger runners are
 available only to organizations and enterprises on GitHub Team or Enterprise
 Cloud, are billed per minute even for public repositories, and need a credit
@@ -161,8 +187,9 @@ one today.
 
 G2 is therefore **blocked**, not merely unmeasured.  It needs either a
 wasm2rs generator change that splits the 717k-line init function into bounded
-units, or an organization runner with >48 GB.  Until then the wasm2c engine
-stays the shipping path.
+units, or a runner with more memory than 16 GiB RAM + 32 GB swap (the exact
+requirement has not been measured).  Until then the wasm2c engine stays the
+shipping path.
 
 ### G3
 
@@ -209,9 +236,10 @@ the host is to get past constructors; it is not part of this change.
 
 - **Compile resources.** 2.1 GB / 26.6M lines in one crate; G2 dies on 16 GiB
   (49 s without swap, 54 min with 32 GB of swap and then the runner is lost).
-  A 717k-line init function is the bulk of it and no current flag splits it.
-  A failure here means wait for wasm2rs's large-module story to improve, not
-  "try harder".
+  A 717k-line init function is the bulk of it and no current flag splits it:
+  it fails `can_flatten` on `try`, so the existing split-dispatch path never
+  sees it.  A failure here means wait for wasm2rs's large-module story to
+  improve, not "try harder".
 - **622 vs 342 imports.** Reconcile before writing the host.
 - **Trap model.** `Wasm2RsTrap` is typed; the fibre runtime's C trap buffer and
   `weblox_rt_try` do not exist in the generated crate. How a trap crosses a

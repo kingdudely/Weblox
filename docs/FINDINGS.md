@@ -10,6 +10,44 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Rust host vs C host, measured; the engine stays wasm2c (2026-12-07)
+
+The Rust host is **3,278 hand-written lines** (7,320 `.rs` lines minus the
+4,095-line generated `imports.rs`, plus a 53-line C shim) against 19,073 C
+lines in 50 files.  That is **parity, not a rewrite win**: only the guest
+memory, six WASI imports, atomics, time, WebTransport framing, fibres and the
+scheduler surface are ported; the window, GL/WebGPU, HTTP, WebSocket, audio,
+input, VFS/OPFS, embind and prepare modules are still C (about 15k lines).
+The Rust host instantiates the pinned wasm2c archive and passes `SMOKE_OK`,
+`CTORS_OK` and `TURN_OK`; it has no live join and no turn timing yet.  The
+wasm2c C ABI seam costs one 4,095-line generated file and a 53-line C file —
+not the main porting cost.  Decision: keep Rust as the host and wasm2c as the
+engine; switch the engine only when G2-G4 pass.  Details:
+[`RUST-VS-C.md`](RUST-VS-C.md).
+
+### `--split-dispatch` cannot split the 717k-line init function (2026-12-07)
+
+Instrumented a scratch copy of the pinned wasm2rs fork (both patched files
+reverted afterwards; `WASM2RS_REV` unchanged).  `func348` is **287,580 IR
+nodes at depth 62**.  The flatten gate is `depth > 40` **and** `can_flatten`,
+and `can_flatten` rejects `Node::Try` and conditionless `if`.  `func348`
+fails on **wasm `try`**: the probe counted 586 `try` rejections in the module
+and `funcs_0.rs` has 9,286 `catch_unwind` occurrences.  Only **31 of 156,294**
+generated functions are flattened, so the 31 `match pc` dispatches are the
+whole flattened set and `--split-dispatch=128` had nothing to touch.  This is
+why the flag was a no-op at 717,119 lines.
+
+The viable fix is a **top-level statement splitter**, not the existing flag:
+`func348` has 299,499 top-level statement lines, 5,533 top-level labelled
+blocks, and the longest run between consecutive top-level statements is 9,218
+lines.  Splitting there bounds a part to ~9.2k lines (~78x smaller); a branch
+can only target an enclosing block, which stays inside one top-level
+statement, so no label crosses a part, and `try` regions keep their
+`catch_unwind` form.  Locals (101) move to a shared state struct and `return`
+to a control code.  Not implemented.  The alternative, teaching the flattener
+`try`, is larger because flat dispatch has no `catch_unwind` lowering.  See
+[`WASM2RS-SWITCH.md`](WASM2RS-SWITCH.md#why-the-existing-split-flag-does-not-reach-func348).
+
 ### Constructors and one turn run in the Rust host (2026-12-07)
 
 Before this slice `--self-test --ctors` had no output and was killed by a 45 s
@@ -107,8 +145,9 @@ Cloud only, billed even for public repositories, with a card and spending
 limit (GitHub docs, checked 2026-12-07:
 https://docs.github.com/en/actions/reference/runners/larger-runners).  A
 personal public repository cannot reach one.  G2 is blocked: it needs a
-wasm2rs generator change that splits the init function, or an org runner with
->48 GB.  wasm2c stays the engine.
+wasm2rs generator change that splits the init function, or a runner with more
+memory than 16 GiB RAM + 32 GB swap (the exact requirement is unmeasured).
+wasm2c stays the engine.
 
 G3 is constructors and one turn with an `Imports` impl.  It has not run: it is
 gated behind G2's build, and G2 never completes, so no missing import has been
