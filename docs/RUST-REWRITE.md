@@ -19,8 +19,9 @@ rust/
   Cargo.toml                  workspace
   rust-toolchain.toml         stable + rustfmt + clippy
   crates/
-    weblox/                   binary: CLI, logging, startup
+    weblox/                   binary: CLI, logging, startup, generated imports
     weblox-host/              guest memory, import layer, host modules
+    weblox-engine/            wasm2c ABI (bindgen), runtime globals, instantiate
     weblox-gpu/               wgpu backend + emdawnwebgpu descriptor decoding
 ```
 
@@ -34,18 +35,48 @@ instead of an empty placeholder.  The binary currently builds without it.
 | --- | --- | --- |
 | `src/guest.h` | `rust/crates/weblox-host/src/guest.rs` | bounds-checked `Memory`, `ptr`, `bytes`, `str` |
 | `src/mem.c` | `rust/crates/weblox-host/src/mem.rs` | base/size accessors |
+| `WC.h` ABI | `rust/crates/weblox-engine` (bindgen) | `g_mem`, `g_env`, `g_wasi`, `weblox_instance`, `wasm2c_WebClient_instantiate` |
+| `src/wasi.c` | `rust/crates/weblox-engine/src/wasi.rs` | 6 preview1 imports: clock, environ, `fd_pread`, `proc_exit`, `random_get` |
+| `src/atomics.c` | `rust/crates/weblox-engine/src/atomics.rs` | `wasm_rt_atomic_wait32/64`, `notify` (non-blocking fallback) |
+| `src/guest.h` import helpers | generated `rust/crates/weblox/src/imports.rs` | 342 `w2c_env_*` stubs; a fired stub names itself |
+| `src/webtransport.c` datagram framing | `rust/crates/weblox-host/src/webtransport.rs` | prefix framing round-trip test |
 
-`weblox --self-test` prints `SMOKE_OK mem=4096` from the Rust memory view.
-It is a unit-level gate, not a replacement for the engine smoke test yet.
+`weblox --self-test` now instantiates the real wasm2c archive from pure Rust:
+
+```
+UNIT_OK mem=4096
+CPP_BEGIN
+RT_INIT
+MEM=4294967296
+SMOKE_OK mem=4294967296
+SELFTEST datagram_prefix=ok
+```
+
+That is the same 4 GiB shared-memory module the C host smoke test uses.  The
+engine is linked whole-archive, so every `wasm_rt_*` entry point survives.
+
+## Current blocker
+
+The next gate is `__wasm_call_ctors`.  `weblox --self-test --ctors` reaches the
+constructors and then spins in `w2c_WebClient_f966`, a guest-state wait loop
+(confirmed with gdb: `f966` calls `f987` calls back into `f966`, comparing a
+guest dword to `2`).  `src/thread.c`, `src/fibers.c` and the mailbox are still
+unported stubs, so the lock/worker the loop waits for never arrives.  Porting
+those modules is the next phase; calling the constructors before that is not a
+useful gate.
+
+A generated stub only logs `unimplemented import` and returns zero.  If the
+engine gets past the constructors with a stub that matters, the stub's name is
+in the log; that is the next module to port.
 
 ## Migration phases
 
 1. **Scaffold + cross-compile** (landed).  One Linux runner builds Linux x64,
    Linux arm64, Windows MSVC and both macOS arches.  See
    [`CROSS-COMPILE.md`](CROSS-COMPILE.md).
-2. **ABI layer.** Generate Rust `w2c_env_*` definitions from the pinned
-   `WC.h` and link the wasm2c archive behind an `engine` feature.  This is the
-   point where `--self-test` can run the real module.
+2. **ABI layer** (landed).  Generated the Rust `w2c_env_*` definitions from
+   the pinned `WC.h` and linked the wasm2c archive.  `--self-test` runs the
+   real module; constructors need the thread/fiber port (see above).
 3. **GPU.** Port the emdawnwebgpu descriptor decoding and the `webgpu.c`
    facade to `wgpu`.  `wasmerio/webgpu`'s generated lowering is the reference.
 4. **Networking.** `quinn` + `rustls` for WebTransport, `tungstenite` for
@@ -97,4 +128,6 @@ It is a unit-level gate, not a replacement for the engine smoke test yet.
   bounds checks cost up to ~48% on memory-heavy loops; `--unsafe-memory`
   removes them.  Benchmark on the engine before switching.
 - **macOS SDK licensing.**  See [`CROSS-COMPILE.md`](CROSS-COMPILE.md).  The
-  SDK is downloaded in CI, never committed.
+  SDK is downloaded in CI, never committed.  Zig can link a plain Rust binary
+  against its bundled `libSystem` stubs, but frameworks (`Metal`, `AppKit`,
+  `CoreAudio`) still need an SDK.

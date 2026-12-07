@@ -6,6 +6,7 @@
 
 pub mod guest;
 pub mod mem;
+pub mod webtransport;
 
 pub use guest::Memory;
 
@@ -29,6 +30,6 @@ pub fn self_test() -> anyhow::Result<()> {
     assert!(mem.ptr(4095, 2).is_none(), "an overrun must be rejected");
     assert!(mem.bytes(0, 1).is_some());
 
-    println!("SMOKE_OK mem={}", mem.size());
+    println!("UNIT_OK mem={}", mem.size());
     Ok(())
 }

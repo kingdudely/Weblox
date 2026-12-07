@@ -4,6 +4,7 @@ members = [
     "crates/weblox",
     "crates/weblox-host",
     "crates/weblox-gpu",
+    "crates/weblox-engine",
 ]
 
 [workspace.package]

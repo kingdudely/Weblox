@@ -45,7 +45,27 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+            clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            zstd curl
+
+      # The host links one engine archive per target.  They are the pinned
+      # prebuilt wasm2c archives from deps/pins.env, not rebuilt here.
+      - name: Fetch pinned engine archives
+        run: |
+          set -euo pipefail
+          . deps/pins.env
+          base="https://github.com/kingdudely/Weblox/releases/download/${WASM_VERSION}"
+          declare -A pins=(
+            [linux-x64]="$ENGINE_LINUX_STATIC_O3_SHA256"
+            [windows-x64]="$ENGINE_WINDOWS_STATIC_O3_SHA256"
+            [macos-arm64]="$ENGINE_MACOS_STATIC_O3_SHA256"
+          )
+          for platform in linux-x64 windows-x64 macos-arm64; do
+            curl -fsSL "${base}/engine-${platform}-static-o3.tar.zst" -o "/tmp/${platform}.tar.zst"
+            echo "${pins[$platform]}  /tmp/${platform}.tar.zst" | sha256sum -c -
+            mkdir -p "build/engine-${platform}"
+            tar --zstd -xf "/tmp/${platform}.tar.zst" -C "build/engine-${platform}"
+          done
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -65,21 +85,27 @@ jobs:
           osx-version: '13.3'
 
       - name: Build and self-test (native)
+        env:
+          WEBLOX_ENGINE_DIR: build/engine-linux-x64
         run: |
           set -euo pipefail
           cargo build --workspace --release --manifest-path rust/Cargo.toml
           rust/target/release/weblox --self-test
 
-      - name: Build (Linux arm64)
+      # No linux-arm64 engine archive is pinned yet, so only the host crates
+      # are built for that target (docs/CROSS-COMPILE.md).
+      - name: Build host crates (Linux arm64)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           set -euo pipefail
-          cargo build --workspace --release \
+          cargo build --release -p weblox-host -p weblox-gpu \
             --manifest-path rust/Cargo.toml \
             --target aarch64-unknown-linux-gnu
 
       - name: Build (Windows x64, MSVC)
+        env:
+          WEBLOX_ENGINE_DIR: build/engine-windows-x64
         run: |
           set -euo pipefail
           cargo xwin build --workspace --release \
@@ -87,23 +113,25 @@ jobs:
             --target x86_64-pc-windows-msvc
 
       - name: Build (macOS arm64)
+        env:
+          WEBLOX_ENGINE_DIR: build/engine-macos-arm64
         run: |
           set -euo pipefail
           cargo build --workspace --release \
             --manifest-path rust/Cargo.toml \
             --target aarch64-apple-darwin
 
-      - name: Build (macOS x64)
+      # No macOS x64 engine archive is pinned; host crates only.
+      - name: Build host crates (macOS x64)
         run: |
           set -euo pipefail
-          cargo build --workspace --release \
+          cargo build --release -p weblox-host -p weblox-gpu \
             --manifest-path rust/Cargo.toml \
             --target x86_64-apple-darwin
 
       - name: Verify artifacts
         run: |
           set -euo pipefail
-          file rust/target/aarch64-unknown-linux-gnu/release/weblox
+          file rust/target/release/weblox
           file rust/target/x86_64-pc-windows-msvc/release/weblox.exe
           file rust/target/aarch64-apple-darwin/release/weblox
-          file rust/target/x86_64-apple-darwin/release/weblox

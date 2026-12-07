@@ -9,17 +9,27 @@ Windows runner.  The workflow is `.github/workflows/rust.yml`.
 | Rust target | Toolchain on the Linux runner | Engine archive | Status |
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | native `cc` | `engine-linux-x64-static-o3.tar.zst` | built + self-tested |
-| `aarch64-unknown-linux-gnu` | `gcc-aarch64-linux-gnu` | `engine-linux-arm64-*` | **no pin** |
-| `x86_64-pc-windows-msvc` | `cargo-xwin` (MSVC CRT + SDK) | `engine-windows-x64-static-o3.tar.zst` | built |
-| `aarch64-apple-darwin` | `mbround18/setup-osxcross@v3` | `engine-macos-arm64-static-o3.tar.zst` | built |
-| `x86_64-apple-darwin` | `mbround18/setup-osxcross@v3` | `engine-macos-x64-*` | **no pin** |
+| `aarch64-unknown-linux-gnu` | `gcc-aarch64-linux-gnu` | `engine-linux-arm64-*` | host crates only, **no pin** |
+| `x86_64-pc-windows-msvc` | `cargo-xwin` (MSVC CRT + SDK) | `engine-windows-x64-static-o3.tar.zst` | built (archive fetched) |
+| `aarch64-apple-darwin` | `mbround18/setup-osxcross@v3` | `engine-macos-arm64-static-o3.tar.zst` | built (archive fetched) |
+| `x86_64-apple-darwin` | `mbround18/setup-osxcross@v3` | `engine-macos-x64-*` | host crates only, **no pin** |
+
+The engine archive is not rebuilt on every Rust run.  The workflow downloads
+the three pinned `engine-<platform>-static-o3.tar.zst` assets from the
+`WASM_VERSION` release, checks each against its `deps/pins.env` SHA-256, and
+extracts it to `build/engine-<platform>`.  Each cargo invocation points at that
+directory with `WEBLOX_ENGINE_DIR`; `rust/crates/weblox/build.rs` then chooses
+the target's whole-archive flag (`--whole-archive`, `-force_load` or
+`/WHOLEARCHIVE`).  A local build without `WEBLOX_ENGINE_DIR` still looks in
+`build/engine`, which is what the CMake host build produces.
 
 The pinned archives are the ones in `deps/pins.env`:
 `ENGINE_LINUX_STATIC_O3_SHA256`, `ENGINE_WINDOWS_STATIC_O3_SHA256` and
-`ENGINE_MACOS_STATIC_O3_SHA256`.  The addresses are selected per target in
+`ENGINE_MACOS_STATIC_O3_SHA256`.  Archive pins are selected per target in
 `CMakeLists.txt` (`LINUX`, `WINDOWS`, `MACOS`); `LINUX_ARM64`, `MACOS_X64`
-and `WINDOWS_ARM64` have no pin yet, so a target whose archive is missing
-fails the configure instead of silently picking the wrong slice.
+and `WINDOWS_ARM64` have no pin yet.  CMake fails the configure instead of
+silently picking the wrong slice; the Rust workflow skips the engine link for
+those targets and builds only the host crates.
 
 **Consequence:** the cross-compile matrix can build and link only the targets
 whose engine archive exists.  Linux arm64, macOS x64 and Windows arm64 are
@@ -27,6 +37,28 @@ whose engine archive exists.  Linux arm64, macOS x64 and Windows arm64 are
 them as supported before that.
 
 ## macOS from Linux
+
+### Why an SDK is needed at all
+
+Rustup ships a prebuilt `std` for `aarch64-apple-darwin` and
+`x86_64-apple-darwin`, so `cargo build --target ...` compiles Rust to Mach-O
+object files without any Apple SDK.  The SDK is needed at **link** time:
+
+- the linker resolves `libSystem` symbols through Apple's `.tbd` stubs, not a
+  regular `.so`;
+- `wgpu` links Metal, `winit` links AppKit, `cpal` links CoreAudio; each
+  `-framework` needs the SDK's framework stubs;
+- C headers from `WC.h`'s includes (and any `cc` build later) come from the
+  SDK's sysroot.
+
+There is no native Rust-only switch for this.  The closest thing is Zig:
+`zig cc`/`cargo-zigbuild` ships its own `libSystem.tbd` stubs and libc headers,
+so a plain Rust binary that links **no frameworks** can be cross-linked from
+Linux without an SDK.  That does not cover this host: `wgpu` (Metal), `winit`
+(AppKit) and `cpal` (CoreAudio) are framework consumers.  `cargo-zigbuild`
+also expects `SDKROOT` once frameworks are involved, exactly like osxcross.
+
+### The SDK source
 
 Apple does not ship the macOS SDK in a redistributable form.  The CI uses
 [`mbround18/setup-osxcross@v3`](https://github.com/mbround18/setup-osxcross),
@@ -50,6 +82,16 @@ action caches `osxcross/target` and the cargo registry.  Later runs reuse it.
 repackaged copy is common in CI but is not a licence Apple grants for
 redistribution.  This is a CI convenience, not a statement that the SDK can
 be vendored into the repository.  Do not commit the SDK or an SDK tarball.
+
+### Bring your own SDK
+
+`joseluisq/macosx-sdks` is only a mirror.  The supported alternative is to
+extract `MacOSX13.3.sdk` from Xcode or the Command Line Tools you are licensed
+to use, upload it as a private CI artifact, and point osxcross at that tarball
+instead of the action's default URL.  The workflow does not do that today; the
+SDK URL is an input to `setup-osxcross@v3`, so changing it is a workflow edit,
+not a code change.  A macOS runner is the third option and deliberately not
+used: the requirement is one Linux runner.
 
 ## Windows from Linux
 
@@ -76,28 +118,32 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 ## Reproduce the whole matrix
 
 ```sh
-# native
-cargo build --workspace --release --manifest-path rust/Cargo.toml
+# native (build/engine is the CMake engine directory)
+WEBLOX_ENGINE_DIR=build/engine \
+  cargo build --workspace --release --manifest-path rust/Cargo.toml
 rust/target/release/weblox --self-test
 
-# linux arm64
+# linux arm64 (no engine archive pinned: host crates only)
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-  cargo build --workspace --release --manifest-path rust/Cargo.toml \
-  --target aarch64-unknown-linux-gnu
+  cargo build --release -p weblox-host -p weblox-gpu \
+  --manifest-path rust/Cargo.toml --target aarch64-unknown-linux-gnu
 
 # windows
-cargo xwin build --workspace --release --manifest-path rust/Cargo.toml \
+WEBLOX_ENGINE_DIR=build/engine-windows-x64 \
+  cargo xwin build --workspace --release --manifest-path rust/Cargo.toml \
   --target x86_64-pc-windows-msvc
 
 # macOS: run the osxcross action first, then
-cargo build --workspace --release --manifest-path rust/Cargo.toml \
+WEBLOX_ENGINE_DIR=build/engine-macos-arm64 \
+  cargo build --workspace --release --manifest-path rust/Cargo.toml \
   --target aarch64-apple-darwin
 ```
 
 ## What this does not cover
 
 - **macOS x86_64 and Windows arm64 engine archives** are not pinned, so those
-  host targets cannot link the engine yet.
+  host targets cannot link the engine yet; Linux arm64 and macOS x64 also have
+  no archive, so the workflow builds only the host crates there.
 - **`wgpu` feature parity** is measured on Vulkan (Linux) only so far.  Metal
   and DX12 compile in CI; running them is a separate validation.
 - **`wasm2rs`** is not in this workflow.  The engine crate is still the

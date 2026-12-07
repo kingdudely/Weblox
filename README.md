@@ -193,10 +193,11 @@ findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
 - Pure-Rust rewrite started in `rust/` (workspace: `weblox`, `weblox-host`,
-  `weblox-gpu`); CI on `ubuntu-24.04` cross-compiles Linux x64/arm64,
-  Windows x64 MSVC and both macOS arches via osxcross, no macOS/Windows
-  runner. `guest.h` and `mem.c` are ported; `--self-test` prints
-  `SMOKE_OK` (2026-12-07).
+  `weblox-engine`, `weblox-gpu`); CI on `ubuntu-24.04` cross-compiles Linux
+  x64/arm64, Windows x64 MSVC and both macOS arches via osxcross, no
+  macOS/Windows runner. The real wasm2c engine now instantiates from pure
+  Rust (`SMOKE_OK mem=4294967296`); constructors still need the thread/fiber
+  port (2026-12-07).
 - Present drops are zero; `WEBLOX_PRESENT_MODE=immediate` fixes perceived
   input/camera lag. Audio is ported via SDL3 with a lock-free SPSC ring buffer
   (~85 ms latency, matching ScriptProcessorNode quantum) (2026-12-07).

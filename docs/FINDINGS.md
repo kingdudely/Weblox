@@ -10,23 +10,46 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
-### Pure-Rust rewrite scaffold + single-runner cross-compile (2026-12-07)
+### Pure-Rust host instantiates the wasm2c engine (2026-12-07)
 
-Started `rust/`, a pure-Rust workspace (`weblox`, `weblox-host`, `weblox-gpu`)
-that does not compile any C host module. Ported `src/guest.h` and `src/mem.c`;
-`weblox --self-test` prints `SMOKE_OK mem=4096` from the Rust memory view.
+Started `rust/`, a pure-Rust workspace (`weblox`, `weblox-host`,
+`weblox-engine`, `weblox-gpu`) that does not compile any C host module.
+Ported `src/guest.h`, `src/mem.c`, the `WC.h` ABI through bindgen, six WASI
+preview1 imports, the atomic wait/notify hooks, and WebTransport datagram
+framing. 342 `w2c_env_*` stubs are generated from `WC.h`; a fired stub names
+itself in the log.
+
+`weblox --self-test` now instantiates the real wasm2c archive from pure Rust:
+`UNIT_OK mem=4096`, `CPP_BEGIN`, `RT_INIT`, `MEM=4294967296`,
+`SMOKE_OK mem=4294967296`, exit 0. The module gets the same 4 GiB shared
+memory the C smoke test uses.
+
+`--ctors` is not a gate yet: `__wasm_call_ctors` reaches `w2c_WebClient_f966`
+and spins in a guest-state wait loop (gdb: `f966` calls `f987` which calls
+back into `f966`, comparing a guest dword to `2`). `src/thread.c`,
+`src/fibers.c` and the mailbox are unported, so the worker or lock it waits
+for never arrives. That is the next port phase.
 
 Added `.github/workflows/rust.yml`, which cross-compiles from one
 `ubuntu-24.04` runner to `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
 (`gcc-aarch64-linux-gnu`), `x86_64-pc-windows-msvc` (`cargo-xwin`) and both
 macOS arches (`mbround18/setup-osxcross@v3`, SDK 13.3 from
-`joseluisq/macosx-sdks`). The macOS SDK is proprietary and downloaded in CI,
-never committed; the action's first run compiles osxcross for ~9 minutes.
+`joseluisq/macosx-sdks`). It downloads the three pinned engine archives and
+verifies their `deps/pins.env` SHA-256 before linking. The macOS SDK is
+proprietary and downloaded in CI, never committed; the action's first run
+compiles osxcross for ~9 minutes.
+
+macOS SDK note: rustup ships Apple `std`, but linking needs Apple's
+`libSystem` stubs and any frameworks. Zig ships its own `libSystem.tbd` and
+libc headers, so a framework-free Rust binary can link from Linux without an
+SDK; this host is not framework-free (`wgpu`/Metal, `winit`/AppKit,
+`cpal`/CoreAudio), so osxcross plus an SDK remains necessary. See
+`docs/CROSS-COMPILE.md`.
 
 Constraint recorded: the engine archives are pinned only for `linux-x64`,
 `windows-x64` and `macos-arm64` in `deps/pins.env`; `linux-arm64`,
-`macos-x64` and `windows-arm64` have no archive yet and cannot link the
-engine. The host targets still build; see `docs/CROSS-COMPILE.md`.
+`macos-x64` and `windows-arm64` have no archive yet. Those targets build the
+host crates without the engine link; see `docs/CROSS-COMPILE.md`.
 
 ### host-rs experimental branch: Rust host port scaffolding (2026-12-07)
 
