@@ -195,6 +195,14 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- **Skipping the C frontend is worth 17.4% of the build, and the C route's
+  unoptimised floor is still 7.9x Wasmtime.** The whole linux-x64 build is
+  1,025 s at O0 against 5,893 s at O3, so a direct wasm→LLVM translator that
+  keeps O3 lands near 1 h 21 m, not 130 s; only not running LLVM's O3 pipeline
+  reaches 130 s, which is Cranelift. Beating wasm2c at *runtime* is a separate
+  axis worth single-digit microseconds per turn on the measured harness. See
+  [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#skipping-the-c-frontend-is-a-17-idea-and-the-floor-is-1025-s)
+  (2026-12-08).
 - **Cranelift's distance from LLVM is optimizer breadth, and `wasm2native` is
   still wasm2c.** LWN counts ~10 ISLE optimization groups against LLVM's 96
   passes; published gaps run from ~14% to 31.6x on one loop case, so "fork it

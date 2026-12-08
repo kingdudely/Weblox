@@ -10,6 +10,27 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Skipping the C frontend is 17.4%; the C route's floor is 7.9x Wasmtime (2026-12-08)
+
+"Translate wasm straight to native and drop the C frontend" is bounded by the
+measured O0/O3 split: the whole linux-x64 build is **1,025 s at `-O0` (17 m
+05 s)** against **5,893 s at `-O3` (1 h 38 m 13 s)**, so the frontend is at
+most **17.4%** of the O3 wall, and a direct wasm→LLVM translator that keeps O3
+lands near **4,868 s (1 h 21 m)**. The unoptimised C build is still **7.9x**
+Wasmtime's 130.4 s, so only not running LLVM's O3 pipeline reaches 130 s — that
+is Cranelift, the other end of the same dial.
+
+The frontend figure is not a total-saving bound: wasm2c's output carries
+94,443 `wrap_*` C-ABI thunks and lowers the wasm stack into C locals that a
+direct translator does not need, so its IR could be smaller. That is
+**unmeasured**; the way to measure it is `wasmer compile --llvm` on the pinned
+module, recording wall time and `engine_us_median`.
+
+The runtime axis is small on this harness: the engine phase is 70–72 us of a
+55 ms turn, and demoting the whole of `WC_0.c` to `-O0` — a much larger
+code-quality drop than any backend's ~14% — cost **4 us per turn** (+5.6%).
+Beating wasm2c at runtime therefore needs a rendered scene to be observable.
+
 ### Cranelift's gap is optimizer breadth; `wasm2native` is wasm2c (2026-12-08)
 
 LWN's 2024 comparison counts ~10 ISLE optimization groups in Cranelift versus

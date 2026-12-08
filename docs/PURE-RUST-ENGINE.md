@@ -179,7 +179,9 @@ on the 4-vCPU Linux runner clang takes 17 m 05 s at `-O0` and 1 h 38 m 13 s at
 could save at most 17 m 05 s of the `-O3` wall — **17.4%** — and a wasm→LLVM
 translator is not free either. The remaining 1 h 21 m is everything LLVM does
 at O3, which the LLVM route still runs. The measured O0/O3 split, not the
-source size, is what bounds this idea.
+source size, is what bounds this idea; the arithmetic and what it leaves
+unmeasured are in
+[the next section](#skipping-the-c-frontend-is-a-17-idea-and-the-floor-is-1025-s).
 
 A standalone `wasm2llvm` is not maintained: the repository under that name
 found on 2026-12-08 (`wildfluss/wasm2llvm`) was created in 2019, has 10 commits
@@ -201,6 +203,50 @@ goal, that tool already ships here: wasm2c + clang `-O3`, at 1 h 38 m. If "no C
 compiler in the build" is the goal, Wasmtime AOT delivers it at 130 s. The
 130 s is a CI cost paid once per client build; it is not runtime overhead, and
 the runtime question is the unmeasured turn cost, not an interpreter.
+
+### Skipping the C frontend is a 17% idea and the floor is 1,025 s
+
+The tempting reading of the 1 h 38 m build is "the C frontend is the slow part,
+so translate wasm straight to native". The measured rows say the frontend is
+the small term. All four are linux-x64 on the 4-vCPU runner, same module:
+
+| Step | Wall | Share of the `-O3` leg |
+| --- | --- | --- |
+| whole build at `-O3` (shipped) | 5,893 s (1 h 38 m 13 s) | 100% |
+| whole build at `-O0` — frontend and codegen, no O3 pass | 1,025 s (17 m 05 s) | 17.4% |
+| `WC_0.c` at `-O3`, the critical unit | 4,084 s | 69.3% of the leg's wall |
+| `__wasm_call_ctors` removed from the optimiser | −923 s, 22.6% of `WC_0.c` | 15.7% |
+
+Two consequences follow.
+
+**A direct translator that keeps O3 lands near 1 h 21 m.** Subtract the whole
+`-O0` build from the `-O3` build and **4,868 s** remain — everything LLVM does
+at O3, which a wasm→LLVM translator still runs. That is the ceiling on
+skipping the frontend, and Wasmer's LLVM backend is exactly this shape.
+
+**The frontend is not what separates 1 h 38 m from 130 s.** The *unoptimised*
+C build — the cheapest thing the wasm2c shape can do, with no O3 pass running
+at all — is 1,025 s, **7.9x** Wasmtime's 130.4 s. The 5.7x between O3 and O0
+is the optimiser, and only not running it reaches 130 s. That is Cranelift's
+trade, so "skip the frontend" cannot deliver fast compile *and* O3 code: those
+are the two ends of one dial.
+
+The 17.4% bounds the *frontend*, not necessarily the total saving. wasm2c's
+output carries 94,443 `wrap_*` C-ABI thunks and lowers the wasm stack into C
+locals; a direct translator needs neither, so its LLVM IR could be smaller and
+the O3 passes cheaper. That second-order effect is **unmeasured** and is the
+only way a direct translator beats this arithmetic. Measure it with
+`wasmer compile --llvm` on the pinned module, recording wall time and the
+`engine_us_median` it produces.
+
+**Beating wasm2c at runtime is a separate axis, and on this harness it is
+small.** The engine phase is 70–72 us of a 55 ms turn — 0.1%. A whole
+`WC_0.c` at `-O0`, a far larger code-quality drop than any backend's ~14%,
+cost **4 us per turn** (71 → 75 us, +5.6%). A better code generator can
+move single-digit microseconds here, under a 50,225 us vsync swap; the compile
+axis moves hours. That asymmetry is why the engine decision is compile-side,
+and why a faster-than-wasm2c backend would need a rendered scene to show a
+win.
 
 ### How far behind LLVM is Cranelift, really?
 
