@@ -289,6 +289,36 @@ indirect-call checks and the linear memory are wasm semantics. wasm2c emits
 them inline; a runtime emits them out of line. GLUE 5 removes them in its
 trusted mode; Weblox keeps them.
 
+## Decision
+
+**wasm2c stays the engine.** The three routes are not interchangeable, and only
+one of them has a runtime number on this module:
+
+| Route | Compile, linux-x64 | Runtime on this module | Blocking gate | Status |
+| --- | --- | --- | --- | --- |
+| wasm2c + clang `-O3` (ships) | 1 h 38 m 13 s all-O3; **43 m 59 s** with `WC_0.c` at O0 | **70–72 us** median per turn, measured | none — a pinned archive for all six targets, O3 for three | **ship** |
+| wasm2rs → rustc | never reached codegen | unmeasured, and not faster by construction: same wasm semantics at the same opt level | G2: one 717k-line function and no splitter (`WASM2RS-SWITCH.md`) | **frozen** |
+| direct wasm→native | Cranelift 130.4 s; the LLVM route unmeasured | Cranelift is ~14% behind LLVM upstream; Wasmtime turn cost unmeasured | `aarch64-pc-windows-msvc` panics `function too large`; 331 imports and a 4 GiB shared memory not yet brought up | **experiment only** |
+
+Two rules follow from the numbers, not from taste:
+
+- **wasm2rs is not a runtime play.** It emits Rust and leaves rustc/LLVM to
+  compile it, so the result is the same wasm semantics at the same opt level;
+  its prize is compile parallelism plus readable source, and that prize is
+  unreachable until a top-level statement splitter exists.
+- **"wasm2native" either means wasm2c or it means a runtime.** Both GitHub
+  projects under that name link a support library, and one of them is a wasm2c
+  variant; direct-to-machine-code means Cranelift (fast compile, ~14% behind
+  LLVM) or Wasmer's LLVM backend (BUSL-1.1, unmeasured). There is no third
+  thing that is native, O3-quality and runtime-free.
+
+**What is left to measure, and where.** The one unknown that could change the
+table is Wasmer's LLVM compile wall on the pinned module. It cannot run on this
+7.6 GiB laptop — the generated-C `-O3` compile peaks at 4.85 GB resident and
+`MemAvailable` here was **922 MiB** on 2026-12-08 — so it is an `ubuntu-24.04`
+runner job. Dispatching it needs the branch pushed, and nothing on
+`host-rs-experimental` has been pushed yet.
+
 ## 3. What that would change in this repository
 
 Replaced or deleted:

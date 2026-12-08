@@ -10,6 +10,28 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Engine decision: wasm2c ships, wasm2rs frozen, direct-to-native an experiment (2026-12-08)
+
+Only wasm2c has a runtime number on this module (**70–72 us** median per turn),
+a pinned archive for all six targets (O3 for three), and a build that fits a
+runner at **43 m 59 s** with `WC_0.c` at O0. wasm2rs never reaches codegen and
+would not be faster by construction — it hands the same wasm semantics to
+rustc/LLVM at the same opt level — so its prize is compile parallelism and
+readable source, gated on a splitter that does not exist. Direct-to-native is
+Cranelift (130.4 s, ~14% behind LLVM upstream) or Wasmer's LLVM backend
+(BUSL-1.1, unmeasured), and Cranelift's output already fails
+`aarch64-pc-windows-msvc` with `function too large` after 112 s.
+
+Two "wasm2native" projects exist and both link a support library; one is a
+wasm2c variant, so choosing that name does not skip the C and clang steps.
+
+The remaining unknown is Wasmer's LLVM compile wall. It is a runner job, not a
+laptop job: the C `-O3` compile peaks at 4.85 GB resident and this box had
+**922 MiB MemAvailable** on 2026-12-08, and the host-target `.cwasm` from the
+130.4 s run was never written to disk (only the four cross-target artifacts
+remain in `/tmp`). Dispatching needs a pushed branch. Details:
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#decision).
+
 ### Skipping the C frontend is 17.4%; the C route's floor is 7.9x Wasmtime (2026-12-08)
 
 "Translate wasm straight to native and drop the C frontend" is bounded by the
