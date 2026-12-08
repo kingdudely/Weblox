@@ -195,6 +195,15 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- **Cranelift's distance from LLVM is optimizer breadth, and `wasm2native` is
+  still wasm2c.** LWN counts ~10 ISLE optimization groups against LLVM's 96
+  passes; published gaps run from ~14% to 31.6x on one loop case, so "fork it
+  to O3" means porting passes, not changing a level. The `wasm2native`
+  projects are wasm2c variants that link a support library; Wasmer's
+  `create-exe` links a headless libwasmer. None removes the C/LLVM compile.
+  See
+  [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#how-far-behind-llvm-is-cranelift-really)
+  (2026-12-08).
 - **Cranelift's top level is 2, not 3, and Winch cannot compile this module.**
   `wasmtime compile -O help` lists `opt-level=0|1|2|s` with default `2`, and
   Cranelift's settings are `none`/`speed`/`speed_and_size` — so the 130.4 s

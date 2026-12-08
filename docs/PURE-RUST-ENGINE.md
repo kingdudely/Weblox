@@ -202,6 +202,47 @@ compiler in the build" is the goal, Wasmtime AOT delivers it at 130 s. The
 130 s is a CI cost paid once per client build; it is not runtime overhead, and
 the runtime question is the unmeasured turn cost, not an interpreter.
 
+### How far behind LLVM is Cranelift, really?
+
+Cranelift's speed is bought by having a much smaller optimizer. LWN's 2024
+comparison counts **ten sets of related ISLE optimizations** in Cranelift
+against **96 optimization passes** listed by LLVM (and 372 by GCC); the 2020
+paper it cites measured Cranelift an order of magnitude faster to compile but
+"approximately twice as slow on some benchmarks" (LWN, 2024-03-15). The gap is
+workload-shaped, not a constant: the Cranelift README's own comparison puts it
+~14% behind LLVM (WAVM) and ~2% behind V8's TurboFan, while Wasmtime issue
+#11330 (2025-07-27) reports a loop case that goes from 0.0079 s under Cranelift
+to 0.251 s after a source change that left the LLVM backend at 0.0185 s —
+**31.6x versus 1.3x**. A branch-heavy dispatch loop is exactly the shape where
+this can bite, and it is why "fork Cranelift until it is O3" means porting
+optimizer passes, not flipping a level. The turn cost on this module remains
+**unknown**; the 70-72 us number is wasm2c only.
+
+The ABI is the smaller term. Wasmtime's own call-overhead benchmark (PR #3883)
+measured **~25 ns host->wasm and ~3 ns wasm->host**; the 2023 trampoline rework
+reports "as little as 10 nanoseconds". At 331 imports those add up only if the
+engine makes thousands of calls per turn, which is **unknown**.
+
+### "wasm2native" is wasm2c with different packaging
+
+There is no compiler that removes the backend. `web-devkits/wasm2native`
+(Apache-2.0 with the LLVM exception, created 2024-07-12, 27 commits) compiles
+a module to a native object and links `libvmlib.a` or `libnosandbox.a`; its
+no-sandbox mode is a variant of **WABT's wasm2c**, so the C and clang steps are
+still there. `vshymanskyy/wasm2native` is wasm2c + WASI + libuv and is
+WASI-only. Wasmer's `create-exe`/`create-obj` link a headless `libwasmer`, so
+the output is standalone but still carries a runtime library. This repository's
+own prior-art survey reaches the same answer for the supported path: patched
+wasm2c, as GLUE 5 ships
+([`ENGINE-PRIOR-ART.md`](ENGINE-PRIOR-ART.md)). Its Cranelift-object row is the
+fork cost stated plainly: the host still supplies Wasmtime's `VMContext`, the
+import pointers, builtins, guarded memory, traps, GC and export trampolines.
+
+"Without any overhead" is not a state that exists: bounds checks, trap checks,
+indirect-call checks and the linear memory are wasm semantics. wasm2c emits
+them inline; a runtime emits them out of line. GLUE 5 removes them in its
+trusted mode; Weblox keeps them.
+
 ## 3. What that would change in this repository
 
 Replaced or deleted:

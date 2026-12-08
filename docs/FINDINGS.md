@@ -10,6 +10,26 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Cranelift's gap is optimizer breadth; `wasm2native` is wasm2c (2026-12-08)
+
+LWN's 2024 comparison counts ~10 ISLE optimization groups in Cranelift versus
+LLVM's 96 passes, and cites a 2020 paper measuring Cranelift an order of
+magnitude faster to compile but ~2x slower on some benchmarks. The gap is
+workload-shaped: the Cranelift README says ~14% behind LLVM (WAVM), while
+Wasmtime issue #11330 reports 31.6x on one loop case (0.251 s vs 0.0185 s for
+the LLVM backend). Porting O3 therefore means porting passes, not changing a
+level. Wasmtime's own call-overhead benchmark (PR #3883) measures ~25 ns
+host->wasm and ~3 ns wasm->host, so the ABI matters only if the engine makes
+thousands of import calls per turn (unknown).
+
+"wasm2native" is not a missing backend: `web-devkits/wasm2native` (Apache-2.0
+with LLVM exception, 2024, 27 commits) links a support library and its
+no-sandbox mode is a WABT wasm2c variant; `vshymanskyy/wasm2native` is
+WASI-only wasm2c; Wasmer's `create-exe` links a headless libwasmer. The
+repository's prior-art survey already records the Cranelift-object cost: the
+host still supplies VMContext, imports, traps and export trampolines. Details:
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#how-far-behind-llvm-is-cranelift-really).
+
 ### Cranelift's top level is 2, not 3; Winch stops on `function[348]` (2026-12-08)
 
 `wasmtime compile -O help` on 51.0.0 lists `opt-level=0|1|2|s`, default `2`.
