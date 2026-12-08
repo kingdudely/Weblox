@@ -198,9 +198,11 @@ here if it needs to be visible from the README).
 - **Decision: wasm2c ships, wasm2rs stays frozen, direct-to-native stays an
   experiment.** Only wasm2c has a runtime number here (70–72 µs per turn) and a
   pinned archive for all six targets; wasm2rs cannot reach codegen and would
-  not be faster by construction; direct-to-native is Cranelift (130 s, ~14%
-  behind LLVM) or Wasmer LLVM (BUSL-1.1, unmeasured), and Cranelift already
-  fails Windows arm64. The one open number needs a runner, not this laptop. See
+  not be faster by construction; direct-to-native should be measured with
+  Wasmer's LLVM backend, whose lever is per-function parallel compilation that
+  one C translation unit cannot use — Cranelift is only Wasmtime's default and
+  is already ~14% behind LLVM. The one open number needs a runner, not this
+  laptop. See
   [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#decision) (2026-12-08).
 - **Skipping the C frontend is worth 17.4% of the build, and the C route's
   unoptimised floor is still 7.9x Wasmtime.** The whole linux-x64 build is

@@ -186,10 +186,19 @@ unmeasured are in
 A standalone `wasm2llvm` is not maintained: the repository under that name
 found on 2026-12-08 (`wildfluss/wasm2llvm`) was created in 2019, has 10 commits
 and 5 stars. The shipping version of the idea is **Wasmer's LLVM backend**
-(`wasmer-compiler-llvm` 7.6.0, BUSL-1.1), which translates wasm to LLVM IR and
-runs LLVM's optimizer; Wasmer's own docs list LLVM as "slow compilation,
-excellent runtime performance". Its compile time on this module is **unknown** —
-measure `wasmer compile --llvm` before considering it. `wasm2asm` is not a
+(`wasmer-compiler-llvm` 7.6.0), which translates wasm to LLVM IR and runs
+LLVM's optimizer; Wasmer's own docs list LLVM as "slow compilation, excellent
+runtime performance". Its compile time on this module is **unknown**. The CLI
+flag is `wasmer run --llvm` (`-l`), with `--compiler-threads` and
+`--compiler-debug-dir`; there is no `wasmer compile` subcommand in the 7.x CLI
+docs, so an earlier note here that said `wasmer compile --llvm` was wrong.
+
+**Licence, checked 2026-12-08.** The wasmer repository `LICENSE` is MIT, and
+every published version up to 5.0.3 declares `MIT` on crates.io. **7.6.0
+declares `non-standard`** in its crates.io metadata, so the licence of the
+current release is unresolved rather than known-good: read the crate's own
+licence text before depending on it. An earlier note in this file called it
+BUSL-1.1, which the metadata does not support. `wasm2asm` is not a
 shortcut either: assembly text still needs an assembler, and that is what
 Cranelift and Winch already are; current Binaryen builds `wasm2js`, not a
 native-assembly backend.
@@ -203,6 +212,39 @@ goal, that tool already ships here: wasm2c + clang `-O3`, at 1 h 38 m. If "no C
 compiler in the build" is the goal, Wasmtime AOT delivers it at 130 s. The
 130 s is a CI cost paid once per client build; it is not runtime overhead, and
 the runtime question is the unmeasured turn cost, not an interpreter.
+
+### The direct route's lever is parallel function compilation
+
+The 17.4% above bounds the *frontend*. It does not bound `wasm2llvm2native`
+against `wasm2c2llvm2native`, because the two routes differ in something larger
+than parsing: **which work is allowed to use the other cores.**
+
+- `wasm2c` emits C, and clang compiles **one translation unit on one thread**.
+  `WC_0.c` is 3,563,508 lines holding ~154k functions and 94,443 `wrap_*`
+  thunks, and it alone takes **4,084 s** of the 5,893 s linux-x64 leg — **69% of
+  the wall in a unit that no vCPU count can divide.** This is why the runner
+  table shows the leg one-unit-bound, and why demoting that TU at O0 takes the
+  leg to 43 m 59 s.
+- `wasmer-compiler-llvm` maps `par_bridge()` over `function_body_inputs` and
+  carries a `num_threads` setting, exposed as `--compiler-threads`. Its LLVM
+  config has four levels — `None`, `Less`, `Default`, `Aggressive` — so
+  `Aggressive` is the O3 equivalent. Functions compile independently, so four
+  cores divide work the C route serialises.
+
+Wasmer's own 1.0 announcement measured that lever on `clang.wasm`: the LLVM
+backend went **1,140 s → 117 s (9x)** once "all our compilers compile functions
+in parallel" (`blog.wasmer.io`, 2021-01-05). That is their module and machine,
+not this one, but it is the right experiment and the mechanism is still in the
+source (`lib/compiler-llvm/src/compiler.rs`, `par_bridge` over
+`function_body_inputs`, read 2026-12-08). At four cores the 4,084 s unit becomes
+roughly 1,000 s of wall, the order of the entire `-O0` build — which is how the
+direct route could beat 1 h 21 m by more than the frontend is worth.
+
+Two things can stop it before timing matters. The module needs **GC types** —
+that is what stopped Winch at `function[348]` — and Wasmer's coverage of GC and
+function-references was **not checked** here; a compile either reports it in
+seconds or does not. And the artifact is a `.wasmu` loaded by `libwasmer`, so
+this route keeps a runtime, unlike wasm2c's static archive.
 
 ### Skipping the C frontend is a 17% idea and the floor is 1,025 s
 
@@ -298,7 +340,8 @@ one of them has a runtime number on this module:
 | --- | --- | --- | --- | --- |
 | wasm2c + clang `-O3` (ships) | 1 h 38 m 13 s all-O3; **43 m 59 s** with `WC_0.c` at O0 | **70–72 us** median per turn, measured | none — a pinned archive for all six targets, O3 for three | **ship** |
 | wasm2rs → rustc | never reached codegen | unmeasured, and not faster by construction: same wasm semantics at the same opt level | G2: one 717k-line function and no splitter (`WASM2RS-SWITCH.md`) | **frozen** |
-| direct wasm→native | Cranelift 130.4 s; the LLVM route unmeasured | Cranelift is ~14% behind LLVM upstream; Wasmtime turn cost unmeasured | `aarch64-pc-windows-msvc` panics `function too large`; 331 imports and a 4 GiB shared memory not yet brought up | **experiment only** |
+| direct wasm→LLVM→native (Wasmer) | unmeasured; per-function parallel compilation, which one C TU cannot use | same LLVM O3 as wasm2c, plausibly ≥ it; unmeasured | GC/function-references coverage unknown; keeps `libwasmer`; licence unresolved | **the candidate to measure** |
+| Wasmtime AOT (Cranelift), the measured reference | 130.4 s | ~14% behind LLVM upstream | `aarch64-pc-windows-msvc` panics `function too large`; 331 imports and a 4 GiB shared memory not yet brought up | reference only |
 
 Two rules follow from the numbers, not from taste:
 
@@ -309,7 +352,8 @@ Two rules follow from the numbers, not from taste:
 - **"wasm2native" either means wasm2c or it means a runtime.** Both GitHub
   projects under that name link a support library, and one of them is a wasm2c
   variant; direct-to-machine-code means Cranelift (fast compile, ~14% behind
-  LLVM) or Wasmer's LLVM backend (BUSL-1.1, unmeasured). There is no third
+  LLVM) or Wasmer's LLVM backend (licence unresolved: 7.6.0 declares
+  `non-standard`, the repo is MIT). There is no third
   thing that is native, O3-quality and runtime-free.
 
 **What is left to measure, and where.** The one unknown that could change the

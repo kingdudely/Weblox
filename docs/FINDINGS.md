@@ -10,6 +10,33 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### The direct route's lever is parallel function compilation, not the frontend (2026-12-08)
+
+`wasm2llvm2native` and `wasm2c2llvm2native` reach the same optimizer, so the
+frontend bound (17.4%) is not what separates them. What separates them is which
+work can use the other cores: clang compiles **one translation unit on one
+thread**, and `WC_0.c` — 3,563,508 lines, ~154k functions, 94,443 `wrap_*`
+thunks — accounts for **4,084 s** of the 5,893 s linux-x64 leg, **69% of the
+wall in an indivisible unit**. `wasmer-compiler-llvm` instead maps
+`par_bridge()` over `function_body_inputs` with a `num_threads` setting
+(`--compiler-threads`), and its LLVM config exposes
+`None`/`Less`/`Default`/`Aggressive`, so O3-equivalent per-function compilation
+spreads across cores. Wasmer measured that lever on `clang.wasm` in 2021: LLVM
+backend **1,140 s -> 117 s (9x)** when functions went parallel (their module,
+their machine).
+
+Unmeasured here, and two things can stop it first: the module needs GC types
+(what stopped Winch at `function[348]`) and Wasmer's coverage there is unknown;
+and the output is a `.wasmu` plus `libwasmer`, so a runtime remains.
+
+**Licence correction.** The earlier entry in this file said
+`wasmer-compiler-llvm` 7.6.0 is BUSL-1.1. Checked 2026-12-08, that is not what
+the metadata says: the wasmer repository `LICENSE` is MIT, versions up to 5.0.3
+declare `MIT` on crates.io, and **7.6.0 declares `non-standard`**. Treat the
+current release's licence as unresolved and read the crate's own text. Also
+corrected: the CLI has no `wasmer compile` subcommand; the flag is
+`wasmer run --llvm`.
+
 ### Engine decision: wasm2c ships, wasm2rs frozen, direct-to-native an experiment (2026-12-08)
 
 Only wasm2c has a runtime number on this module (**70–72 us** median per turn),
@@ -19,7 +46,8 @@ would not be faster by construction — it hands the same wasm semantics to
 rustc/LLVM at the same opt level — so its prize is compile parallelism and
 readable source, gated on a splitter that does not exist. Direct-to-native is
 Cranelift (130.4 s, ~14% behind LLVM upstream) or Wasmer's LLVM backend
-(BUSL-1.1, unmeasured), and Cranelift's output already fails
+(unmeasured; per-function parallel compilation, licence unresolved), and
+Cranelift's output already fails
 `aarch64-pc-windows-msvc` with `function too large` after 112 s.
 
 Two "wasm2native" projects exist and both link a support library; one is a
@@ -94,7 +122,8 @@ A wasm→LLVM front end cannot make O3 cheap: the C frontend is a subset of the
 17 m 05 s `-O0` build, so at most 17.4% of the 1 h 38 m 13 s `-O3` build is
 parsing 2,409,937,745 B of C. `wildfluss/wasm2llvm` is a 2019, 10-commit
 repository; the shipping LLVM route is Wasmer's LLVM backend
-(`wasmer-compiler-llvm` 7.6.0, BUSL-1.1, "slow compilation"), unmeasured on
+(`wasmer-compiler-llvm` 7.6.0, "slow compilation", licence unresolved),
+unmeasured on
 this module. Details:
 [`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#why-it-is-130-s-and-why-there-is-no-o3-to-turn-on).
 
