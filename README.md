@@ -195,6 +195,18 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- **Cranelift's top level is 2, not 3, and Winch cannot compile this module.**
+  `wasmtime compile -O help` lists `opt-level=0|1|2|s` with default `2`, and
+  Cranelift's settings are `none`/`speed`/`speed_and_size` — so the 130.4 s
+  AOT compile was already at the ceiling and "make it O3" has no target.
+  Winch, the single-pass baseline compiler, reaches `function[348]` in 7.4 s
+  and stops on GC types, which need function-references it does not support.
+  A wasm→LLVM front end can save at most the `-O0` parse time — 17.4% of the
+  1 h 38 m 13 s `-O3` C build — because the rest is LLVM's optimizer.
+  Wasmer's LLVM backend is the shipping version of that idea and is unmeasured
+  here. See
+  [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#why-it-is-130-s-and-why-there-is-no-o3-to-turn-on)
+  (2026-12-08).
 - **No existing tool gets wasm2rs past G2, but a pure-Rust engine already runs
   this module.** `--split-dispatch` only splits a *flattened* dispatch and
   `func348` is never flattened, so 0.7.0 cannot divide it; `davnavr/wasm2rs`,

@@ -10,6 +10,31 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Cranelift's top level is 2, not 3; Winch stops on `function[348]` (2026-12-08)
+
+`wasmtime compile -O help` on 51.0.0 lists `opt-level=0|1|2|s`, default `2`.
+Cranelift's API has `none`, `speed` and `speed_and_size`; `2` is `speed`, so
+the 130.4 s AOT measurement was already at the highest level and there is no
+O3 to enable. Upstream's `cranelift/README.md` puts its codegen ~2% behind V8
+TurboFan and ~14% behind LLVM (WAVM) at roughly an order of magnitude less
+compile time.
+
+Winch, the single-pass baseline compiler, cannot take this module in 51.0.0.
+With the CLI defaults it rejects `exnref` (`exception refs not supported`);
+with `-W exceptions=y -W threads=y -W simd=y` it reaches
+`wasm[0]::function[348]` in **7.4 s** and fails on `Unsupported feature:
+support for GC types disabled at configuration time`; enabling GC needs
+function-references, which that compiler configuration rejects. The
+fast-compile end of the dial stops on the same function as G2.
+
+A wasm→LLVM front end cannot make O3 cheap: the C frontend is a subset of the
+17 m 05 s `-O0` build, so at most 17.4% of the 1 h 38 m 13 s `-O3` build is
+parsing 2,409,937,745 B of C. `wildfluss/wasm2llvm` is a 2019, 10-commit
+repository; the shipping LLVM route is Wasmer's LLVM backend
+(`wasmer-compiler-llvm` 7.6.0, BUSL-1.1, "slow compilation"), unmeasured on
+this module. Details:
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#why-it-is-130-s-and-why-there-is-no-o3-to-turn-on).
+
 ### Nothing already transpiles this module to Rust; Wasmtime AOT does compile it (2026-12-07)
 
 Surveyed every tool that emits Rust from wasm. None gets past G2, and the

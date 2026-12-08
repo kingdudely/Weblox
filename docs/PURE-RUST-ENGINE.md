@@ -1,10 +1,10 @@
 # A pure-Rust engine: what already exists
 
-Status 2026-12-07. This file answers one question: **is there an existing tool
+Status 2026-12-08. This file answers one question: **is there an existing tool
 that already does G2 for us** — that is, gets the pinned `WebClient.wasm` into a
 native program without a C compiler — and what would a pure-Rust engine cost.
-Every number here was measured in this repository unless marked **unknown**,
-with the way to measure it named.
+Every number here was measured in this repository unless it names another
+source or is marked **unknown**, with the way to measure it named.
 
 Two different asks get confused under "pure Rust", so they are separated below:
 
@@ -139,6 +139,69 @@ and without warning". A control module written with legacy `try`/`catch` was
 rejected by the same default configuration; one written with `try_table` was
 accepted.
 
+### Why it is 130 s, and why there is no O3 to turn on
+
+`wasmtime compile -O help` on 51.0.0 (run 2026-12-08) prints:
+
+```
+-O opt-level=0|1|2|s -- Optimization level of generated code (0-2, s; default: 2)
+```
+
+Cranelift's settings are `none`, `speed` and `speed_and_size`; `2` is `speed`,
+the default. **The 130.4 s row above was already measured at the top of the
+ladder — there is no `3` to ask for.** Cranelift is an optimizing compiler
+built for compile speed: it compiles function by function and in parallel
+across functions (`-C parallel-compilation`, default on), uses a bounded
+egraph mid-end and a register allocator written for speed. Upstream's own
+comparison measures its generated code ~2% behind V8's TurboFan and ~14%
+behind LLVM (WAVM), at roughly an order of magnitude less compile time
+(`cranelift/README.md`, read 2026-12-08). The 130 s is that trade, not a
+disabled optimizer.
+
+Winch is the same dial turned the other way — one pass over the bytecode,
+machine code emitted per opcode, no optimization — and it cannot take this
+module in 51.0.0. Measured 2026-12-08:
+
+| Invocation | Result |
+| --- | --- |
+| `-C compiler=winch`, CLI defaults | parse error: `exception refs not supported without the exception handling feature` (offset 0x5b), 0.2 s |
+| add `-W exceptions=y` | parse error: `threads must be enabled for shared memories` (offset 0x239e), 0.2 s |
+| add `-W threads=y -W simd=y` | reaches `wasm[0]::function[348]` in **7.4 s**, then `Unsupported feature: support for GC types disabled at configuration time` |
+| add `-W gc=y -W function-references=y` | config error: `the wasm_function_references feature is not supported on this compiler configuration` |
+
+So the single-pass compiler stops on the same `function[348]` that blocks G2:
+the function needs GC types, and this compiler configuration has no
+function-references support. Winch is not a fast fallback for this module.
+
+**What a wasm→LLVM front end could save.** The generated C is 2,409,937,745 B;
+on the 4-vCPU Linux runner clang takes 17 m 05 s at `-O0` and 1 h 38 m 13 s at
+`-O3`. The C frontend is a subset of the `-O0` build, so removing it entirely
+could save at most 17 m 05 s of the `-O3` wall — **17.4%** — and a wasm→LLVM
+translator is not free either. The remaining 1 h 21 m is everything LLVM does
+at O3, which the LLVM route still runs. The measured O0/O3 split, not the
+source size, is what bounds this idea.
+
+A standalone `wasm2llvm` is not maintained: the repository under that name
+found on 2026-12-08 (`wildfluss/wasm2llvm`) was created in 2019, has 10 commits
+and 5 stars. The shipping version of the idea is **Wasmer's LLVM backend**
+(`wasmer-compiler-llvm` 7.6.0, BUSL-1.1), which translates wasm to LLVM IR and
+runs LLVM's optimizer; Wasmer's own docs list LLVM as "slow compilation,
+excellent runtime performance". Its compile time on this module is **unknown** —
+measure `wasmer compile --llvm` before considering it. `wasm2asm` is not a
+shortcut either: assembly text still needs an assembler, and that is what
+Cranelift and Winch already are; current Binaryen builds `wasm2js`, not a
+native-assembly backend.
+
+**A fork does not remove the trade.** Emitting a plain object file instead of a
+`.cwasm` would have to supply what the runtime supplies — the 4 GiB shared
+memory, the 331 import trampolines, traps and bounds checks — and would still
+emit Cranelift code, not LLVM code. That is a large project to arrive at
+wasm2c's shape with worse code generation. If "native code, no runtime" is the
+goal, that tool already ships here: wasm2c + clang `-O3`, at 1 h 38 m. If "no C
+compiler in the build" is the goal, Wasmtime AOT delivers it at 130 s. The
+130 s is a CI cost paid once per client build; it is not runtime overhead, and
+the runtime question is the unmeasured turn cost, not an interpreter.
+
 ## 3. What that would change in this repository
 
 Replaced or deleted:
@@ -172,9 +235,12 @@ stay ours either way.
   `Config.target = "aarch64-apple-darwin"` and compiling **segfaulted** (exit
   139, no message). Use the Rust crate or CLI with `all-arch`; do not conclude
   anything about the engine from the wheel.
-- **Turn cost.** wasm2c measures 70-72 us median per turn. Cranelift at O3 is
-  not clang at O3; the gap is **unknown** and is the G4-equivalent gate. Measure
-  it with the same harness before changing the engine.
+- **Turn cost.** wasm2c measures 70-72 us median per turn. Cranelift has no O3
+  tier: its highest level is `opt-level=2` (`speed`), which is what the 130.4 s
+  measurement already used, and upstream measures that generated code ~14%
+  behind LLVM's. The gap on this workload is **unknown** and is the
+  G4-equivalent gate. Measure it with the same harness before changing the
+  engine.
 - **Instantiation.** 331 host imports and a 4 GiB *shared* memory have not been
   brought up under Wasmtime. Shared memories are reserved eagerly, so the
   reservation size on a 16 GiB runner is **unknown**.
