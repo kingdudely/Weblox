@@ -19,6 +19,11 @@ works today for five of the six shipping targets — measured here, on this
 machine — and fails on `aarch64-pc-windows-msvc` for the same
 single-huge-function reason that blocks G2.**
 
+Since 2026-12-08 the direct route also has a compile number, and it changes the
+shape of the problem: **9 m 50 s at full O3, 10.0x faster than wasm2c + clang
+at `-O3`** (§2, measured on a 4-vCPU runner). What is left for it is runtime
+and licence, not compile time — see [Decision](#decision).
+
 ## 1. Nothing already transpiles this module to compilable Rust
 
 Checked 2026-12-07 against the project sources and docs. "Handles this module"
@@ -188,17 +193,21 @@ found on 2026-12-08 (`wildfluss/wasm2llvm`) was created in 2019, has 10 commits
 and 5 stars. The shipping version of the idea is **Wasmer's LLVM backend**
 (`wasmer-compiler-llvm` 7.6.0), which translates wasm to LLVM IR and runs
 LLVM's optimizer; Wasmer's own docs list LLVM as "slow compilation, excellent
-runtime performance". Its compile time on this module is **unknown**. The CLI
-flag is `wasmer run --llvm` (`-l`), with `--compiler-threads` and
+runtime performance". Its compile time on this module is **measured: 589.8 s at Aggressive**
+(9 m 50 s, 4 threads, 3,118 MiB), in
+[the section below](#the-direct-routes-lever-is-parallel-function-compilation).
+The CLI flag is `wasmer run --llvm` (`-l`), with `--compiler-threads` and
 `--compiler-debug-dir`; there is no `wasmer compile` subcommand in the 7.x CLI
 docs, so an earlier note here that said `wasmer compile --llvm` was wrong.
 
-**Licence, checked 2026-12-08.** The wasmer repository `LICENSE` is MIT, and
-every published version up to 5.0.3 declares `MIT` on crates.io. **7.6.0
-declares `non-standard`** in its crates.io metadata, so the licence of the
-current release is unresolved rather than known-good: read the crate's own
-licence text before depending on it. An earlier note in this file called it
-BUSL-1.1, which the metadata does not support. `wasm2asm` is not a
+**Licence, checked 2026-12-08.** The wasmer repository root `LICENSE` is MIT,
+but the crate's own README says **BUSL-1.1** and links
+`lib/compiler-llvm/LICENSE`; crates.io reports 7.6.0 as `non-standard` and
+versions up to 5.0.3 as `MIT`. So the shipping LLVM backend is
+source-available, not OSI open source, and production use needs a licence
+decision. (This file has now said MIT and BUSL-1.1 in turn; the crate README
+and its linked licence file are the authority, and they say BUSL-1.1.)
+`wasm2asm` is not a
 shortcut either: assembly text still needs an assembler, and that is what
 Cranelift and Winch already are; current Binaryen builds `wasm2js`, not a
 native-assembly backend.
@@ -234,17 +243,29 @@ than parsing: **which work is allowed to use the other cores.**
 Wasmer's own 1.0 announcement measured that lever on `clang.wasm`: the LLVM
 backend went **1,140 s → 117 s (9x)** once "all our compilers compile functions
 in parallel" (`blog.wasmer.io`, 2021-01-05). That is their module and machine,
-not this one, but it is the right experiment and the mechanism is still in the
-source (`lib/compiler-llvm/src/compiler.rs`, `par_bridge` over
-`function_body_inputs`, read 2026-12-08). At four cores the 4,084 s unit becomes
-roughly 1,000 s of wall, the order of the entire `-O0` build — which is how the
-direct route could beat 1 h 21 m by more than the frontend is worth.
+not this one, but the mechanism is still in the source and it now has a number
+here.
 
-Two things can stop it before timing matters. The module needs **GC types** —
-that is what stopped Winch at `function[348]` — and Wasmer's coverage of GC and
-function-references was **not checked** here; a compile either reports it in
-seconds or does not. And the artifact is a `.wasmu` loaded by `libwasmer`, so
-this route keeps a runtime, unlike wasm2c's static archive.
+**Measured 2026-12-08** on `ubuntu-24.04` (4 vCPU / 16 GiB), run `48121335562`
+in `github.com/kingdudely/workflow-tests`, compiling the pinned module with
+`LLVMOptLevel::Aggressive` and nothing instantiated:
+
+| | wall | threads | peak RSS |
+| --- | --- | --- | --- |
+| `wasmer-compiler-llvm` 7.6, Aggressive | **589.8 s (9 m 50 s)** | 4 (389% CPU) | 3,118 MiB |
+
+User time 2,297.5 s in 589.8 s of wall is **3.9x** parallel speedup. Against
+the same runner class: **10.0x faster than the 5,893 s all-O3 C build**, 4.5x
+faster than the 2,639 s `WC_0.c`-at-O0 build, and 4.5x slower than Cranelift's
+130.4 s. The prebuilt CLI (`wasmer run --llvm --compiler-threads 4`, run
+`48114180959`) took 16 m 48 s and failed at instantiation on the first import —
+after codegen, so it also proves the module compiles.
+
+The GC-types risk did not materialise: the LLVM backend enables exceptions,
+relaxed SIMD, wide arithmetic and tail calls, and the 1.2 M-line
+`__wasm_call_ctors` compiles. What remains is that the artifact is a `.wasmu`
+loaded by `libwasmer`, so this route keeps a runtime unlike wasm2c's static
+archive — and the licence is BUSL-1.1.
 
 ### Skipping the C frontend is a 17% idea and the floor is 1,025 s
 
@@ -333,14 +354,15 @@ trusted mode; Weblox keeps them.
 
 ## Decision
 
-**wasm2c stays the engine.** The three routes are not interchangeable, and only
-one of them has a runtime number on this module:
+**wasm2c still ships, but it is no longer the fastest route to LLVM-quality
+code for this module.** Only one route has a *runtime* number; on compile time
+the direct route now wins by an order of magnitude:
 
 | Route | Compile, linux-x64 | Runtime on this module | Blocking gate | Status |
 | --- | --- | --- | --- | --- |
 | wasm2c + clang `-O3` (ships) | 1 h 38 m 13 s all-O3; **43 m 59 s** with `WC_0.c` at O0 | **70–72 us** median per turn, measured | none — a pinned archive for all six targets, O3 for three | **ship** |
 | wasm2rs → rustc | never reached codegen | unmeasured, and not faster by construction: same wasm semantics at the same opt level | G2: one 717k-line function and no splitter (`WASM2RS-SWITCH.md`) | **frozen** |
-| direct wasm→LLVM→native (Wasmer) | unmeasured; per-function parallel compilation, which one C TU cannot use | same LLVM O3 as wasm2c, plausibly ≥ it; unmeasured | GC/function-references coverage unknown; keeps `libwasmer`; licence unresolved | **the candidate to measure** |
+| direct wasm→LLVM→native (Wasmer) | **589.8 s at Aggressive**, 4 threads, 3,118 MiB (run `48121335562`) | LLVM O3 from SSA, no C-ABI thunks; plausibly ≥ wasm2c, **unmeasured** | runtime gate not run; keeps `libwasmer`; licence **BUSL-1.1** | **leading candidate** |
 | Wasmtime AOT (Cranelift), the measured reference | 130.4 s | ~14% behind LLVM upstream | `aarch64-pc-windows-msvc` panics `function too large`; 331 imports and a 4 GiB shared memory not yet brought up | reference only |
 
 Two rules follow from the numbers, not from taste:
@@ -356,12 +378,21 @@ Two rules follow from the numbers, not from taste:
   `non-standard`, the repo is MIT). There is no third
   thing that is native, O3-quality and runtime-free.
 
-**What is left to measure, and where.** The one unknown that could change the
-table is Wasmer's LLVM compile wall on the pinned module. It cannot run on this
-7.6 GiB laptop — the generated-C `-O3` compile peaks at 4.85 GB resident and
-`MemAvailable` here was **922 MiB** on 2026-12-08 — so it is an `ubuntu-24.04`
-runner job. Dispatching it needs the branch pushed, and nothing on
-`host-rs-experimental` has been pushed yet.
+**What is left, and where.** Two gates, neither of which the runner probe
+answers.
+
+1. **Turn cost.** Compile-only was measured; `engine_us_median` under Wasmer
+   with the 331 imports and the 4 GiB shared memory is not. It needs the same
+   `WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60` harness, and it is the only
+   thing that can move this route above or below wasm2c's 70–72 us.
+2. **Licence.** BUSL-1.1 is source-available, not OSI open source. Shipping it
+   needs a commercial licence, a self-built wasm→LLVM translator (inkwell and
+   `llvm-sys` are MIT/Apache), or a decision to keep wasm2c.
+
+Neither can run on this 7.6 GiB laptop — the C `-O3` compile peaks at 4.85 GB
+resident and `MemAvailable` here was **922 MiB** on 2026-12-08 — so both are
+runner jobs. The compile probe lives in `kingdudely/workflow-tests` so it does
+not need a push here.
 
 ## 3. What that would change in this repository
 
@@ -436,3 +467,14 @@ cargo install wasmtime-cli --version 51.0.0 --features all-arch --root /tmp/wtcl
 
 The module is the pinned one: 104,059,139 B, SHA-256 `89741c54…` (`WASM_SHA256`
 in `deps/pins.env`).
+
+The direct-route probe lives outside this repository, in
+`github.com/kingdudely/workflow-tests` (`.github/workflows/wasm2llvm-probe.yml`
+and `probe/llvm-probe`): run `48121335562` is the 589.8 s harness measurement
+and run `48114180959` the 16 m 48 s CLI one. It needs **LLVM 23** — wasmer 7.6
+depends on inkwell 0.11 with `llvm23-1-prefer-static` — installed from
+`apt.llvm.org/noble`, whose `llvm-svn.asc` is 404 as of 2026-12-08, so the
+workflow uses `[trusted=yes]`. In 7.6 the knobs are builder methods
+(`opt_level`, `num_threads(NonZero<usize>)`), the fields are private, and the
+engine is built with `wasmer_compiler::EngineBuilder` (`wasmer::EngineBuilder`
+is not re-exported).

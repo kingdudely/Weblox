@@ -10,6 +10,54 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm2native compiles the module in 9 m 50 s at full O3 (2026-12-08)
+
+Measured on `ubuntu-24.04` (4 vCPU / 16 GiB) in
+`github.com/kingdudely/workflow-tests` — run `48121335562`,
+`.github/workflows/wasm2llvm-probe.yml` plus `probe/llvm-probe` — compiling the
+pinned 104,059,139 B `WebClient.wasm` (`89741c54…`) through Wasmer's LLVM
+backend with no C and no Rust source in between:
+
+| Route | wall | threads | peak RSS |
+| --- | --- | --- | --- |
+| `wasmer-compiler-llvm` 7.6, `LLVMOptLevel::Aggressive` | **589.8 s (9 m 50 s)** | 4 (389% CPU) | 3,118 MiB |
+| wasm2c + clang `-O3` (shipped) | 5,893 s (1 h 38 m 13 s) | 4 | — |
+| wasm2c, `WC_0.c` at O0 | 2,639 s (43 m 59 s) | 4 | — |
+| Wasmtime AOT (Cranelift) | 130.4 s | parallel | 4,327 MiB |
+
+`Module::new` returns `Ok`, so nothing was instantiated and the 331 imports play
+no part. User time was 2,297.5 s in 589.8 s of wall, a **3.9x** parallel
+speedup: the per-function `par_bridge` path doing the work. Against the same
+class of runner that makes it **10.0x faster than wasm2c + clang at `-O3`**,
+**4.5x faster than the `WC_0.c`-at-O0 config**, and 4.5x slower than Cranelift.
+It is the first route that is both LLVM-quality and faster than every wasm2c
+configuration.
+
+An independent run of the prebuilt CLI (`wasmer run --llvm
+--compiler-threads 4`, run `48114180959`) compiled the same module in
+**16 m 48 s** (3,881 s user, 389% CPU, 3.0 GiB peak) and failed at instantiation
+on the first import, `env`.`js_fetch_file`: unknown import. That failure is
+*after* codegen, so it independently proves the module compiles. It is slower
+than the harness because it serialises the artifact and writes 628,964 debug
+files when `--compiler-debug-dir` is set.
+
+The GC-types risk did not materialise. The LLVM backend's
+`supported_features_for_target` enables exceptions, relaxed SIMD, wide
+arithmetic and tail calls, and the 1.2 M-line `__wasm_call_ctors` compiles.
+
+**Licence, corrected twice — the second correction is the right one.** The
+wasmer repository root is MIT, but the crate's own README says **BUSL-1.1** and
+links `lib/compiler-llvm/LICENSE`; crates.io reports 7.6.0 as `non-standard`
+and versions up to 5.0.3 as `MIT`. The shipping LLVM backend is therefore
+source-available, not OSI open source, and production use needs a licence
+decision. A self-built wasm→LLVM translator would not inherit that (inkwell and
+`llvm-sys` are MIT/Apache, LLVM is Apache-2.0-with-LLVM-exception), but it is a
+compiler project.
+
+Runtime is still **unmeasured**: this is compile-only. It should be at least
+wasm2c's — both end in LLVM `-O3`, and the direct path starts from SSA with no
+C-ABI thunks — but the turn cost is the gate that has not been run.
+
 ### The direct route's lever is parallel function compilation, not the frontend (2026-12-08)
 
 `wasm2llvm2native` and `wasm2c2llvm2native` reach the same optimizer, so the

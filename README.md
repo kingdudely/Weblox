@@ -195,14 +195,14 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
-- **Decision: wasm2c ships, wasm2rs stays frozen, direct-to-native stays an
-  experiment.** Only wasm2c has a runtime number here (70–72 µs per turn) and a
-  pinned archive for all six targets; wasm2rs cannot reach codegen and would
-  not be faster by construction; direct-to-native should be measured with
-  Wasmer's LLVM backend, whose lever is per-function parallel compilation that
-  one C translation unit cannot use — Cranelift is only Wasmtime's default and
-  is already ~14% behind LLVM. The one open number needs a runner, not this
-  laptop. See
+- **wasm2llvm2native at full O3 compiles this module in 9 m 50 s — 10x faster
+  than the C route at the same `-O3`.** Measured on a 4-vCPU `ubuntu-24.04`
+  runner (`wasmer-compiler-llvm` 7.6, `LLVMOptLevel::Aggressive`): 589.8 s,
+  3,118 MiB, 389% CPU, against 5,893 s for wasm2c + clang `-O3` and 2,639 s for
+  the `WC_0.c`-at-O0 config. The lever is per-function parallel compilation,
+  which one C translation unit cannot use. The module compiles — GC types and
+  all — so the remaining gates are turn cost (unmeasured) and the BUSL-1.1
+  licence. See
   [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#decision) (2026-12-08).
 - **Skipping the C frontend is worth 17.4% of the build, and the C route's
   unoptimised floor is still 7.9x Wasmtime.** The whole linux-x64 build is
