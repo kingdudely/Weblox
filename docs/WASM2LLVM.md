@@ -1,0 +1,280 @@
+# wasm2llvm: an engine that links like a normal object
+
+Status 2026-12-09, branch `host-rs-experimental`. **Milestone 0 is
+implemented**: `tools/wasm2llvm` (this repo) contains the census +
+signature-manifest tool described below; LLVM emission is not built
+yet. This file records the plan, the source locations and the
+measured facts that bound it, so the work can start without repeating the
+survey. Numbers are measured in this repository unless marked *estimate* or
+**unknown**, and each unknown names how to measure it.
+
+**Decision (2026-12-09): we write our own translator instead of forking
+Wasmer's.** `tools/wasm2llvm` is a standalone Rust crate in this repo
+(binary named `wasm2llvm`), built on `wasmparser` + inkwell + rayon.
+Wasmer/WAMR/WAVM/Wasker/MLIR are references and test oracles, not build
+inputs. Target shape is stricter than the original step list below:
+pure wasm signatures, no vmctx/instance pointer anywhere, static
+globals/table/tags, host-exported memory base symbol, imports as direct
+`extern "C"` symbols (existing `w2c_env_*` names for `env.*`).
+
+The goal: `WebClient.wasm` becomes native code that links into this host as an
+ordinary object, with the 348 imports resolved by the linker as `extern "C"`
+symbols — no import table, no lookup, no Wasmer object in the final link. The
+module-state pointer stays; see [Keep the vmctx](#keep-the-vmctx).
+
+## What the stock backend actually emits
+
+Measured 2026-12-09 on the pinned module: CI run `48302358201`,
+`.github/workflows/wasm2llvm-gate.yml` in `kingdudely/workflow-tests`,
+`wasmer-compiler-llvm` 7.6, `LLVMOptLevel::Aggressive`, 4 threads,
+`experimental_artifact(true)`, nothing instantiated.
+
+| | value |
+| --- | --- |
+| wall | **672.5 s** |
+| peak RSS | **6,346 MiB** |
+| artifact | **339,004,872 B** `ELF 64-bit LSB shared object` (`DYN`), static-pie |
+| undefined dynamic symbols | **11** |
+| wasm import names among them | **none** |
+| `DT_NEEDED` | none |
+
+So the plan of record — "one relocatable `.o`, 348 plain `extern "C"` imports,
+the linker catches a missing one" — is not what the backend produces. Every
+function takes a `vmctx*` first argument, and an imported call is lowered in
+`lib/compiler-llvm/src/translator/intrinsics.rs`, `imported_func()` (from line
+1909):
+
+```rust
+let offset = offsets.vmctx_vmfunction_import(function_index);
+let vmfunction_import_ptr = gep(ctx_ptr_value, offset);            // vmctx + offset
+let body_ptr   = load(struct_gep(vmfunction_import_ptr, body));     // load 1
+let vmctx_ptr  = load(struct_gep(vmfunction_import_ptr, vmctx));    // load 2
+let include_m0 = load(struct_gep(vmfunction_import_ptr, include_m0_param));
+```
+
+Five IR operations to reach a function pointer, then an indirect call. No
+symbol named after the import is ever created — which is why a 10-line probe
+module importing `env.log` has no `log` symbol in its image.
+
+## The seam
+
+The patch is smaller than "rewrite the ABI layer". Three places:
+
+| Where | What it decides | Change |
+| --- | --- | --- |
+| `lib/compiler-llvm/src/translator/intrinsics.rs`, `imported_func()` | how an imported function is reached | declare `module.add_function(mangled_name, wasm_sig, External)` and drop the GEP + two loads |
+| `lib/compiler-llvm/src/abi.rs`, `func_type_to_llvm(..., Some(offsets), func_type, m0)` | the signature | for imports, the wasm signature verbatim: no `vmctx`, no `m0` |
+| `FunctionCache` (same file) | per-import cached values | `vmctx` and `imported_include_m0_param` become dead for imports |
+
+Everything else is reused untouched: memory lowering, tables, SIMD, EH
+structure, the LLVM pass pipeline. `lib/compiler/src/engine/resolver.rs`
+(which builds `VMFunctionImport` at instantiation) simply leaves the path for a
+static build.
+
+**`m0` is already handled.** `lib/compiler-llvm/src/config.rs:147` sets
+`enable_m0: true` by default, documented as "passes pointer to the first memory
+as a hidden first argument" (`config.rs:435`). `code.rs:2226` records the
+exception that matters here: m0 is omitted when the target is a host function
+or a function in another module. So imports do not need a fourth change; the
+m0 parameter is already not passed to them. (An earlier note claimed 6.0.1
+defaults it off. Not re-checked here — **unverified**.)
+
+## Keep the vmctx
+
+The plan said "no vmctx". That is the wrong target and it is what makes the
+fork look like a rewrite: `vmctx` is the module instance state — linear memory
+base, globals, table, tags. Something must point at those, and wasm2c pays for
+its equivalent too (`wasm_rt_memory_t`, a globals array, the table).
+
+What has to go is the **import indirection**: the part that costs the linker
+check, the 348 slots and the null-slot segfaults. Keep the pointer, drop the
+slots. One register held live per function is the entire cost.
+
+So the target shape is: native code + one module-state pointer + imports as
+direct `extern "C"` symbols.
+
+## The runtime ladder
+
+Each rung trades recoverability, not correctness. Line counts for L0 are
+measured on the pinned runtime; L1–L3 are *estimates* from the plan, not
+measurements.
+
+| Rung | Shape | Size | Source |
+| --- | --- | --- | --- |
+| **L0** generic | WABT runtime + generated import trampolines | **1,618 lines** (666 `.c`) | measured, `deps/wabt/` |
+| **L1** thin, dynamic | `mmap` + import table filled by lookup | ~100–150 *estimate* | — |
+| **L2** thin + static link | imports are link-time symbols | ~20–40 *estimate* | — |
+| **L3** + baked data segments, fatal traps | the `mmap` and nothing else | ~10–20 *estimate* | — |
+| **L4** | impossible | — | someone must map the memory and supply the imports |
+
+L0 measured 2026-12-09 from `deps/wabt/` (WABT 1.0.42): `wasm-rt-impl.c` 422,
+`wasm-rt-mem-impl.c` 171, `wasm-rt-exceptions-impl.c` 73 — 666 lines of `.c` —
+plus `wasm-rt.h` 744, `wasm-rt-exceptions.h` 140, `wasm-rt-impl.h` 68, for
+1,618 lines total. An earlier verbal figure of 1,234 lines is not reproducible
+from this pin and is superseded by these counts.
+
+The floor is L3, and it is not new code: the host already maps the memory and
+already implements every import. Two caveats at the low rungs, both real:
+
+- the wasm stack shares the host's stack, so it needs a guard;
+- the engine creates pthreads workers, so each thread needs its own setup. How
+  much of the engine is actually multi-threaded per-turn is **unknown**; it is
+  the one thing that could push the line count back up.
+
+## The 11 undefined symbols
+
+Ten live in `wasmer-vm` (`lib/vm/`); the eleventh is the standard C++
+personality. Checked in the 7.6.0 tree on 2026-12-09.
+
+| Symbol | Defined in | What a thin host needs |
+| --- | --- | --- |
+| `wasmer_vm_raise_trap` | `lib/vm/src/libcalls.rs` | `abort()` with a message; wasm2c uses `setjmp`/`longjmp` |
+| `wasmer_vm_memory32_copy` | same | `memcpy` within the mapping |
+| `wasmer_vm_memory32_init` | same | `memcpy` from the data image |
+| `wasmer_vm_imported_memory32_fill` | same | `memset` |
+| `wasmer_vm_data_drop` | same | no-op once segments are copied, or drop the image |
+| `wasmer_vm_alloc_exception` | same | allocate the exnref payload |
+| `wasmer_vm_exception_into_exnref` | same | wrap it |
+| `wasmer_vm_read_exnref` | same | tag/payload accessors |
+| `wasmer_vm_throw` | same | start the unwind |
+| `wasmer_eh_personality2` | `lib/vm/src/libcalls/eh/gcc.rs` | the personality routine |
+| `__gxx_personality_v0` | libstdc++ / libc++abi | link the C++ runtime, or reimplement |
+
+Five are `memcpy`/`memset`/`abort`. Six are exception handling, and the module
+carries two tags, so they are not a dead corner — this is the largest single
+risk in the whole plan, larger than the import rewrite.
+
+## What the pinned module actually contains (census, measured)
+
+Measured 2026-12-09 with `tools/wasm2llvm census` on the pinned module
+(104,059,139 B, sha256 `89741c54…`), streaming parse, single thread:
+**19.9 s** wall on the dev laptop (release build). Reproduce:
+`cargo run --release --manifest-path tools/wasm2llvm/Cargo.toml -- census <WebClient.wasm>`
+(CI: `.github/workflows/wasm2llvm-census.yml`, artifact `census.txt`).
+
+| census fact | value |
+| --- | --- |
+| type entries (all func types) | 904 |
+| imports | 349 = 348 func + 1 memory (`env.memory`) |
+| defined functions / code bodies | 156,294 |
+| tables / defined globals / tags / exports | 1 / 15 / 2 / 86 |
+| elem segments / data segments (data_count) | 1 / 3,682 |
+| start function index | 351 |
+| total declared locals (expanded) | 636,487 |
+| total operators | **41,961,153** |
+| distinct operator variants used | **418** |
+
+Category findings that scope the translator (counts are occurrences):
+
+- **EH is hot, not a corner:** `TryTable` 357,414, `ThrowRef` 228,160,
+  `Throw` 4. The two declared tags are exercised constantly, so the
+  landing-pad/personal­ity design is on the critical path.
+- **SIMD:** 204 distinct v128 operators, 699,952 sites
+  (`V128Store` 171,946, `V128Const` 116,162, `V128Load` 101,650,
+  `I8x16Shuffle` 31,089 …). Relaxed-SIMD operators: **none**.
+- **Atomics:** 33 distinct, 163,907 sites, dominated by
+  `I32AtomicRmwAdd` (112,223). `MemoryAtomicWait32` 2, `MemoryAtomicNotify` 3.
+- **Absent (do not build):** `MemoryGrow` (0; only `MemorySize` 3),
+  table get/set/grow/size/fill/copy/init, `RefFunc`/`RefNull`/`RefIsNull`,
+  return-call operators, relaxed SIMD. `CallIndirect` 245,535 uses the
+  single funcref table populated by the one elem segment.
+- Bulk memory: `MemoryCopy` 22,160, `MemoryFill` 19,406,
+  `MemoryInit` 3,683, `DataDrop` 3,681.
+- Scalar loads/stores dominate: `I32Load` 2,495,384, `I32Store` 1,411,546,
+  `I64Load` 301,041, `I64Store` 497,634 (full histogram in the census output).
+
+## Work order
+
+Each step has a gate; none of them needs this 7.6 GiB laptop, because the
+translator demands a runner.
+
+0. **Shim over the stock artifact.** No fork. Fill 348 `VMFunctionImport`
+   slots, implement the 10 libcalls, run the turn harness. *Gate:* the artifact
+   instantiates and produces `engine_us_median` against wasm2c's measured
+   **70–72 µs**. This step is not throwaway — the fork needs the same 10
+   libcalls — and it answers the only question that can kill the direction:
+   whether LLVM codegen is meaningfully faster per turn at all.
+   Measured downstream compile effect of a targeted wasm-opt pre-pass
+   on the stock Wasmer compile (workflow-tests run `48323527160`,
+   2026-12-09): targeted 30.6 s + 527.281 s = ~558 s vs stock 696.681 s,
+   artifact 338,833,352 B vs 339,004,872 B. The O2 preset loses
+   end-to-end (78.8 s + 665.123 s). Adopt targeted passes only; re-measure
+   against our own translator at milestone 10.
+1. **Import lowering.** `imported_func()` → direct declaration. *Gate:*
+   `llvm-nm --undefined-only` lists the 348 host names and no
+   `vmfunction_import_ptr` remains.
+2. **Relocatable output.** The stock path links `-shared -Bsymbolic` with Wild.
+   A fork either emits per-function objects for the host to link, or runs
+   `ld.lld -r` over them. *Gate:* one `.o` links into a test host with no
+   Wasmer object. The per-function object count is **unknown** — the image
+   exports 157,548 symbols; count the files the gate writes with
+   `--compiler-debug-dir`.
+3. **Vendor the libcalls** from `lib/vm` into a small file of our own. *Gate:*
+   no `wasmer_*` symbol and no `DT_NEEDED` beyond libc in the final link.
+4. **Licence posture.** See below. Not a technical gate.
+
+## Levers, and which already exist in wasm2c
+
+- **Static link** (new). Imports become link-time symbols; the linker replaces
+  the 348-slot table as the completeness check.
+- **Direct calls** (new). One `call` instead of two loads and an indirect call.
+- **Constant memory base** (partial). `m0` already passes memory 0's pointer as
+  a hidden argument for engine→engine calls.
+- **LTO across the boundary** (already available). `w2c_env_*` is a direct call
+  too, so clang `-flto` can inline a host function into wasm2c's code today.
+  What wasm2c cannot drop is the 94,443 `wrap_*` thunks and the C-locals stack
+  lowering *inside* the engine — that is not a boundary property.
+- **Guard-page bounds** (unverified). The host owns the mapping, so a 4 GiB
+  reservation with a `PROT_NONE` tail is ours to choose; whether the backend's
+  emitted accesses assume that policy or their own checks is **unknown** and
+  must be read out of the memory translation before relying on it.
+
+## Licence facts
+
+Recorded, not decided. The owner parked licence questions on 2026-12-09:
+implement first, decide distribution later.
+
+| Piece | Licence |
+| --- | --- |
+| `wasmer-compiler-llvm` (the translator) | BUSL-1.1 (`license-file = LICENSE`) — **Change Date: four years from publication; Change License: MPL 2.0** |
+| `wasmer-vm` (10 of the 11 symbols) | `MIT OR Apache-2.0 WITH LLVM-exception` |
+| `__gxx_personality_v0` | not Wasmer's: libstdc++ / libc++abi |
+| Wasmer repo root `LICENSE` | MIT |
+
+So the runtime half is permissively licensed and can be vendored now; only the
+translator is time-boxed, and it expires into MPL-2.0 rather than staying
+closed. Distributing an artifact built by it, or shipping the fork, is the part
+that needs a decision.
+
+## What is still unknown
+
+| Question | How to measure |
+| --- | --- |
+| turn cost under LLVM codegen | `WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60` with the 348 slots filled; compare `engine_us_median` to 70–72 µs |
+| exception correctness under the shim | run a path that throws; two tags are declared |
+| per-function object count, and whether `ld.lld -r` accepts them | count files from `--compiler-debug-dir`; try the link |
+| whether the debug dir emits linkable IR | inspect the extensions and linkage of what it writes (format not recorded) |
+| size of the `.o`/archive vs the 339 MB `DYN` | measure after step 2 |
+| guard-page assumption of the emitted memory accesses | read the memory translation, then test one out-of-bounds access |
+| `m0` default in 6.0.1 | not needed for 7.6; unverified |
+
+## Non-goals
+
+- No interpreter, no JIT at runtime, no dynamic loader — that is the whole point.
+- No rewriting of `lib/compiler-llvm`'s memory, table, SIMD or EH lowering.
+- No new wasm front end. LLVM cannot read `.wasm`; the translator is Wasmer's.
+- No second engine mode in the host until step 0 shows a turn-cost win. wasm2c
+  keeps shipping meanwhile.
+
+## Reproducing the inputs
+
+The gate workflow and its probe live outside this repository, in
+`github.com/kingdudely/workflow-tests`
+(`.github/workflows/wasm2llvm-gate.yml`, `probe/llvm-probe`), run
+`48302358201`. It needs LLVM 23 (`inkwell` 0.11, `llvm23-1-prefer-static`) from
+`apt.llvm.org`; see [`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#5-reproducing).
+
+The module is pinned: 104,059,139 B, SHA-256 `89741c54…` (`WASM_SHA256` in
+`deps/pins.env`). Its imported memory, decoded from section 2 on 2026-12-09:
+`env.memory`, flags `0x03`, **memory32** (`memory64` flag clear), minimum 4,096
+pages (256 MiB), maximum 65,536 pages (4 GiB), shared.

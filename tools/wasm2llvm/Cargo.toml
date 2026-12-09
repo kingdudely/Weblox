@@ -1,0 +1,20 @@
+[package]
+name = "wasm2llvm"
+version = "0.1.0"
+edition = "2021"
+description = "Direct WebAssembly to LLVM translator for Weblox (no vmctx, imports as link-time symbols)"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/kingdudely/Weblox"
+
+# Standalone package on purpose: it is NOT part of the rust/ host
+# workspace, so host builds never inherit the inkwell/LLVM dependency.
+# CI builds this tool once per engine-build job (see docs/WASM2LLVM.md).
+
+[dependencies]
+wasmparser = "0.264"
+
+[dev-dependencies]
+wat = "1.264"
+
+[profile.release]
+opt-level = 2

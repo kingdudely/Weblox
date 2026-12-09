@@ -252,6 +252,18 @@ versions up to 5.0.3 as `MIT`. So the shipping LLVM backend is
 source-available, not OSI open source, and production use needs a licence
 decision. (This file has now said MIT and BUSL-1.1 in turn; the crate README
 and its linked licence file are the authority, and they say BUSL-1.1.)
+
+**The split, checked in the `v7.6.0` tree on 2026-12-09.** BUSL covers the
+compiler only. `wasmer-compiler-llvm/Cargo.toml` names `license-file = LICENSE`,
+whose terms are **Change Date: four years from publication, Change License:
+MPL 2.0**. `wasmer-vm` — which defines ten of the eleven runtime calls the
+native artifact leaves undefined, in `lib/vm/src/libcalls.rs` and
+`libcalls/eh/gcc.rs` — declares `MIT OR Apache-2.0 WITH LLVM-exception`; the
+eleventh, `__gxx_personality_v0`, is libstdc++/libc++abi, not Wasmer's. So the
+runtime half may be vendored today and the compiler is time-boxed rather than
+permanently closed. Licence questions are **parked by decision, 2026-12-09**:
+implement first, decide distribution later.
+
 `wasm2asm` is not a
 shortcut either: assembly text still needs an assembler, and that is what
 Cranelift and Winch already are; current Binaryen builds `wasm2js`, not a
@@ -370,7 +382,11 @@ are the two ends of one dial.
 The 17.4% bounds the *frontend*, not necessarily the total saving. wasm2c's
 output carries 94,443 `wrap_*` C-ABI thunks and lowers the wasm stack into C
 locals; a direct translator needs neither, so its LLVM IR could be smaller and
-the O3 passes cheaper. That second-order effect is **unmeasured** and is the
+the O3 passes cheaper. Link-time inlining across the boundary is not exclusive
+to it either: `w2c_env_*` is a direct call, so clang `-flto` can already inline
+a host function into wasm2c's code today. What wasm2c cannot drop is the
+94,443 `wrap_*` thunks and the C-locals stack lowering *inside* the engine;
+that is an engine property, not a boundary property. That second-order effect is **unmeasured** and is the
 only way a direct translator beats this arithmetic. Measure it with
 `wasmer compile --llvm` on the pinned module, recording wall time and the
 `engine_us_median` it produces.
@@ -486,6 +502,15 @@ The last point matters for the decision: 9 m 50 s is the number for
 *compiling*, not for an artifact a host can link. The runtime-free shape still
 does not exist for this module.
 
+It is closer than the artifact suggests, though. The import indirection is one
+function, `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`
+(from line 1909): a GEP into `vmctx`, two loads of `VMFunctionImport { body,
+vmctx }`, then an indirect call. Replacing it with a declared `extern "C"`
+symbol — plus the matching signature in `abi.rs` — makes the 348 imports
+link-time symbols again, and the other 11 symbols already live in `wasmer-vm`
+under a permissive licence. The plan, its gates and its open unknowns are in
+[`WASM2LLVM.md`](WASM2LLVM.md).
+
 ## Decision
 
 **wasm2c still ships, but it is no longer the fastest route to LLVM-quality
@@ -496,7 +521,7 @@ the direct route now wins by an order of magnitude:
 | --- | --- | --- | --- | --- |
 | wasm2c + clang `-O3` (ships) | 1 h 38 m 13 s all-O3; **43 m 59 s** with `WC_0.c` at O0 | **70–72 us** median per turn, measured | none — a pinned archive for all six targets, O3 for three | **ship** |
 | wasm2rs → rustc | never reached codegen | unmeasured, and not faster by construction: same wasm semantics at the same opt level | G2: one 717k-line function and no splitter (`WASM2RS-SWITCH.md`) | **frozen** |
-| direct wasm→LLVM→native (Wasmer) | **672.5 s** to a native artifact (11 m 13 s), 6,346 MiB, 4 threads (run `48302358201`); 589.8 s compile-only (run `48121335562`) | LLVM O3 from SSA; plausibly ≥ wasm2c, **unmeasured** | **output is a 339 MB `DYN` image with 11 undefined Wasmer runtime calls and imports in a vmctx table**; six of the 11 are its EH ABI; licence **BUSL-1.1** | **not a drop-in object** |
+| direct wasm→LLVM→native (Wasmer) | **672.5 s** to a native artifact (11 m 13 s), 6,346 MiB, 4 threads (run `48302358201`); 589.8 s compile-only (run `48121335562`) | LLVM O3 from SSA; plausibly ≥ wasm2c, **unmeasured** | **output is a 339 MB `DYN` image with 11 undefined Wasmer runtime calls and imports in a vmctx table**; six of the 11 are its EH ABI; the compiler is **BUSL-1.1**, `wasmer-vm` is MIT/Apache-2.0 | **not a drop-in object** |
 | Wasmtime AOT (Cranelift), the measured reference | 130.4 s | ~14% behind LLVM upstream | `aarch64-pc-windows-msvc` panics `function too large`; 331 imports and a 4 GiB shared memory not yet brought up | reference only |
 
 Two rules follow from the numbers, not from taste:
@@ -508,8 +533,8 @@ Two rules follow from the numbers, not from taste:
 - **"wasm2native" either means wasm2c or it means a runtime.** Both GitHub
   projects under that name link a support library, and one of them is a wasm2c
   variant; direct-to-machine-code means Cranelift (fast compile, ~14% behind
-  LLVM) or Wasmer's LLVM backend (licence unresolved: 7.6.0 declares
-  `non-standard`, the repo is MIT). There is no *turnkey* third thing that is
+  LLVM) or Wasmer's LLVM backend (7.6.0's compiler is BUSL-1.1, its runtime
+  MIT/Apache-2.0; parked, not resolved). There is no *turnkey* third thing that is
   native, O3-quality and runtime-free — but the shape is not impossible, it is
   unpackaged: WAVM already emits the native object, and `wasc` shows the ~50
   lines of C that stand in for the runtime. What does not exist is a tool that
@@ -521,14 +546,18 @@ answers.
 1. **Host ABI.** The native artifact needs 11 runtime calls (six of them
    Wasmer's exception ABI) and a `VMContext` with 348 function slots at
    Wasmer's offsets. Until that shim runs, the direct route compiles but does
-   not instantiate.
+   not instantiate. Removing the table instead of filling it is the plan in
+   [`WASM2LLVM.md`](WASM2LLVM.md).
 2. **Turn cost.** Compile-only was measured; `engine_us_median` under Wasmer
    with the 331 imports and the 4 GiB shared memory is not. It needs the same
    `WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60` harness, and it is the only
    thing that can move this route above or below wasm2c's 70–72 us.
-3. **Licence.** BUSL-1.1 is source-available, not OSI open source. Shipping it
-   needs a commercial licence, a self-built wasm→LLVM translator (inkwell and
-   `llvm-sys` are MIT/Apache), or a decision to keep wasm2c.
+3. **Licence.** BUSL-1.1 applies to the compiler only (`Change Date: four
+years from publication, Change License: MPL 2.0`); `wasmer-vm`, which defines
+ten of the eleven runtime calls, is `MIT OR Apache-2.0 WITH LLVM-exception`,
+and the eleventh is libstdc++/libc++abi. Distributing an artifact built by the
+BUSL compiler, or the fork itself, is the part that needs a decision — parked
+by the owner on 2026-12-09, so it does not gate implementation.
 
 Neither can run on this 7.6 GiB laptop — the C `-O3` compile peaks at 4.85 GB
 resident and `MemAvailable` here was **922 MiB** on 2026-12-08 — so both are

@@ -125,4 +125,6 @@ See [`docs/ENGINE-PRIOR-ART.md`](../../docs/ENGINE-PRIOR-ART.md).  In short:
 `w2c2` lacks exception handling, Wastrel lacks SIMD, and Wasmtime/Wasmer/WAMR
 are runtimes with their own VMContext ABI.  Patched wasm2c + a hand-written
 host is the only production path found that keeps a direct C ABI for this
-module; GLUE 5 ships the same architecture for GTA V.
+module; GLUE 5 ships the same architecture for GTA V.  Removing the import
+table from the Wasmer route is a one-function change in its translator rather
+than a new project — see [`docs/WASM2LLVM.md`](../../docs/WASM2LLVM.md).

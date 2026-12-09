@@ -102,8 +102,13 @@ deep; lowering this traps in ordinary gameplay.
 
 ## Memory
 
-The module declares a shared memory with a hard 2 GiB reservation made before
-any engine logic runs. Consequences:
+The module **imports** its memory. Decoded from section 2 of the pin on
+2026-12-09: `env.memory`, flags `0x03` (shared, with a maximum), **memory32**,
+minimum 4,096 pages (256 MiB), maximum 65,536 pages (4 GiB). The host's
+instantiate reports `SMOKE_OK mem=4294967296`, i.e. the 4 GiB maximum is what
+it reserves; the wasm's own minimum is 256 MiB. (This paragraph previously said
+"a hard 2 GiB reservation", which matches neither the declaration nor the
+print.) Consequences:
 
 - one engine instance per process — a second `instantiate` fails to allocate
 - `wasm_rt_allocate_memory_shared` must be called with the module's declared

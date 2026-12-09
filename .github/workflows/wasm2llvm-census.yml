@@ -1,0 +1,65 @@
+name: wasm2llvm-census
+
+# Milestone 0 gate for tools/wasm2llvm: unit tests on every relevant push,
+# plus a full census of the pinned module (streaming parse, ~20 s single
+# thread) whose output is uploaded for diffing across client updates.
+# No LLVM builds here by design — that arrives with the emission
+# milestones and gets its own workflow (see docs/WASM2LLVM.md).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [host-rs-experimental]
+    paths:
+      - 'tools/wasm2llvm/**'
+      - '.github/workflows/wasm2llvm-census.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasm2llvm-census-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  census:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --manifest-path tools/wasm2llvm/Cargo.toml
+
+      - name: Fetch pinned module
+        shell: bash
+        run: |
+          set -euo pipefail
+          . deps/pins.env
+          url="https://setup.rbxcdn.com/webclient/${WASM_VERSION}/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
+          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
+          echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
+          test "$got" = "$WASM_SHA256"
+
+      - name: Census + manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path tools/wasm2llvm/Cargo.toml
+          bin=tools/wasm2llvm/target/release/wasm2llvm
+          /usr/bin/time -v "$bin" census "$RUNNER_TEMP/WebClient.wasm" > census.txt
+          "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
+          head -25 census.txt
+          wc -l census.txt manifest.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm2llvm-census-${{ github.run_id }}
+          path: |
+            census.txt
+            manifest.txt
+          retention-days: 90

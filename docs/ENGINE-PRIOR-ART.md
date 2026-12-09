@@ -7,7 +7,9 @@
 The question was whether something already exists that turns the Roblox
 WebClient wasm into native code with a **direct C ABI**, no VMContext and no
 embedded runtime, and supports the features this module uses (exception
-handling, threads, SIMD, bulk memory, memory64).
+handling, threads, SIMD, bulk memory; the memory is **memory32**, decoded from
+section 2 on 2026-12-09 — an earlier version of this line said memory64, which
+was wrong).
 
 **Short answer: no standalone tool does.**  The production path that does exist
 is **patched wasm2c plus a hand-written host**.  GLUE 5 — GTA V's WebAssembly

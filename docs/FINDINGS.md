@@ -10,6 +10,94 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Our wasm2llvm census: 42M operators, EH is hot, and targeted wasm-opt cuts the Wasmer compile 24% (2026-12-09)
+
+Measured with the new in-tree translator scaffold `tools/wasm2llvm`
+(wasmparser 0.264, streaming census) and in
+`kingdudely/workflow-tests` runs `48323023718` / `48323527160`
+(`ubuntu-24.04`, pinned module sha256 `89741c54...`):
+
+- **Census (19.9 s single-thread, release, dev laptop):** 904 types (all
+  func), 349 imports (348 func + `env.memory`), 156,294 defined
+  functions, 1 table, 15 defined globals, 2 tags, 86 exports,
+  3,682 data segments, 636,487 expanded locals, **41,961,153 operators,
+  418 distinct variants**.
+- **EH dominates structure:** `TryTable` 357,414, `ThrowRef` 228,160,
+  `Throw` 4. SIMD: 204 distinct v128 ops / 699,952 sites. Atomics:
+  33 distinct / 163,907 sites (`I32AtomicRmwAdd` 112,223).
+  **Absent:** relaxed SIMD, `MemoryGrow` (0), table get/set/grow,
+  `RefFunc`, return-call ops. `CallIndirect` 245,535 on the single table.
+- **Targeted wasm-opt pre-pass wins downstream** (Wasmer LLVM
+  Aggressive, run `48323527160`): targeted passes 30.6 s + compile
+  **527.281 s** vs stock 696.681 s; artifact 338,833,352 B vs
+  339,004,872 B. The O2 preset loses end-to-end (78.8 s + 665.123 s)
+  and grows the wasm (+893,441 B); targeted shrinks it (−72,822 B,
+  37.99 s / 1,950 MiB in the standalone wasm-opt job). Adopt targeted
+  passes only. (Turn-time effect unmeasured.)
+- **apt Binaryen v108 cannot parse this module** (`Bad type form -1`
+  on EH tag types, run `48323023718`); the bake-off pins Binaryen
+  `version_134.a` tarballs with sha256 sidecars. Local Debian
+  wasm-opt 120 parses it.
+- **Wasmer cross-targets:** windows-msvc (both arches) panics in 2.3 s,
+  `UnsupportedTarget("Unsupported binary format: Coff")`
+  (wasmer-compiler-llvm 7.6.0 `compiler.rs:353`). arm64-linux and both
+  Darwin targets **complete LLVM codegen** in 621–790 s and then fail
+  only in Wasmer's final Wild shared-image link — the step our fork
+  deletes by emitting relocatable objects.
+- **WasmEdge 0.18.1** fails in 0.07 s parsing the shared-memory import
+  (`Parse Module failed. Error code: 285`, at memory-type/import
+  section). **Wasker v0.2.5** (built from source, LLVM 22) fails in
+  0.05 s: `TypeSection: Type::ArrayType unimplemented` — an artifact
+  of its older wasmparser, since the census shows all 904 types are
+  func types. Neither is a drop-in.
+- Stock Wasmer compile reproduced byte-identically across runs
+  (339,004,872 B artifact, 157,548 defined dynamic symbols, same 11
+  undefined) — the backend is deterministic for this input/triple.
+
+Decision recorded in [`WASM2LLVM.md`](WASM2LLVM.md): build our own
+translator at `tools/wasm2llvm` (wasmparser + inkwell + rayon) instead
+of forking Wasmer; existing translators are references/oracles.
+
+### The Wasmer import boundary is one function, and its runtime is MIT (2026-12-09)
+
+Read in the `v7.6.0` tree, not inferred:
+
+- **The seam.** `imported_func()` in
+  `lib/compiler-llvm/src/translator/intrinsics.rs` (from line 1909) does
+  `gep(vmctx, offsets.vmctx_vmfunction_import(i))`, loads `body` and `vmctx`
+  from `VMFunctionImport`, and calls indirectly. Making imports link-time
+  symbols means replacing that one function plus the signature decision in
+  `abi.rs::func_type_to_llvm` — not rewriting the ABI layer. Memory, table,
+  SIMD and EH lowering are untouched.
+- **`m0` is on by default** (`lib/compiler-llvm/src/config.rs:147`,
+  `enable_m0: true`): memory 0's pointer is a hidden first argument. It is
+  already omitted for host-function targets (`code.rs:2226`), so import
+  lowering does not have to remove it.
+- **The 11 runtime calls are permissively licensed.** Ten are defined in
+  `lib/vm/src/libcalls.rs` (and `libcalls/eh/gcc.rs`); `wasmer-vm` declares
+  `MIT OR Apache-2.0 WITH LLVM-exception`. The eleventh, `__gxx_personality_v0`,
+  is libstdc++/libc++abi. Only `wasmer-compiler-llvm` is BUSL-1.1, with
+  **Change Date: four years from publication, Change License: MPL 2.0**. So the
+  runtime half can be vendored today and the compiler is time-boxed, not closed.
+  Licence questions are parked by decision (2026-12-09), not resolved.
+- **Five of the 11 are trivial**: `raise_trap` (abort), `memory32_copy`/
+  `_init` (memcpy), `imported_memory32_fill` (memset), `data_drop` (no-op). The
+  other six are the exception ABI, and the module declares two tags — that is
+  the largest risk in the plan, larger than the import rewrite.
+- **The module's memory is memory32**, decoded from section 2 on 2026-12-09:
+  `env.memory`, flags `0x03`, `memory64` clear, shared, min 4,096 pages
+  (256 MiB), max 65,536 pages (4 GiB). `docs/ENGINE-PRIOR-ART.md` listed
+  memory64 as a required feature; that was wrong and is corrected there. The
+  `wasmer_vm_memory32_*` libcall names agree with the section, not with that
+  line.
+- **L0 is 1,618 lines**, measured from the pinned WABT runtime: 666 lines of
+  `.c` (`wasm-rt-impl.c` 422, `wasm-rt-mem-impl.c` 171,
+  `wasm-rt-exceptions-impl.c` 73) plus 952 lines of header. The plan's own
+  ladder (L1 ~100–150, L2 ~20–40, L3 ~10–20) is estimate, not measurement.
+
+Nothing here is implemented. The plan and its gates are in
+[`WASM2LLVM.md`](WASM2LLVM.md).
+
 ### Wasmer's native artifact is a 339 MB shared image with vmctx imports (2026-12-09)
 
 Measured on `ubuntu-24.04` (4 vCPU / 16 GiB) in

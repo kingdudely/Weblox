@@ -179,6 +179,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/CROSS-COMPILE.md`](docs/CROSS-COMPILE.md) | one `ubuntu-24.04` runner, all targets, osxcross/cargo-xwin requirements |
 | [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
 | [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md) | what already transpiles wasm to Rust, and the measured Wasmtime AOT alternative |
+| [`docs/WASM2LLVM.md`](docs/WASM2LLVM.md) | the direct-call engine plan: the source seam, the runtime ladder, the 11 libcalls, the open unknowns |
 | [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the host package |
 | [`docs/ORACLE.md`](docs/ORACLE.md) | Chrome as the only oracle: procedure, outputs, rules of evidence |
 | [`docs/IDEAS.md`](docs/IDEAS.md) | open ideas: embedding the asset list, host backlog, deferred engine work, what is reusable from `pluto-roblox` |
@@ -195,6 +196,26 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- **Our own wasm2llvm census is in-tree, and targeted wasm-opt cuts the
+  downstream compile 24%.** `tools/wasm2llvm` (wasmparser census +
+  manifest, milestone 0) measured the pinned module at 41,961,153
+  operators / 418 distinct (`TryTable` 357k, SIMD 204 distinct, no
+  relaxed-SIMD/MemoryGrow/table ops). In workflow-tests run
+  `48323527160` the targeted Binaryen pre-pass made Wasmer's compile
+  527.281 s vs 696.681 s stock; Wasmer cross-compile works for
+  ELF/Mach-O codegen but panics on COFF. We build our own translator
+  (inkwell, pure signatures, direct symbols) instead of forking — see
+  [`tools/wasm2llvm/README.md`](tools/wasm2llvm/README.md) (2026-12-09).
+- **The direct-call engine is a patch, not a rewrite — and it may not be worth
+  it.** The Wasmer import boundary is one function,
+  `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which
+  GEPs `vmctx`, loads `{body, vmctx}` and calls indirectly; replacing it with a
+  declared `extern "C"` symbol is the whole fork. Ten of the 11 undefined
+  runtime calls live in `wasmer-vm` (MIT OR Apache-2.0 WITH LLVM-exception),
+  and the compiler's BUSL-1.1 changes to MPL-2.0 four years after publication.
+  The gate that still decides everything is turn cost against wasm2c's measured
+  70–72 µs; wasm2c keeps shipping until it is beaten. See
+  [`docs/WASM2LLVM.md`](docs/WASM2LLVM.md) (2026-12-09).
 - **Wasmer's "native artifact" is a 339 MB shared image, not a linkable `.o` —
   and the 348 imports are not symbols.** Measured 2026-12-09 on the pinned
   module (run `48302358201`): 672.5 s, 6,346 MiB, `ELF ... shared object` of
