@@ -76,12 +76,18 @@ jobs:
           # 162k-entry table initializer, 8.8 MB of data blobs) is
           # tens of MB and proves nothing the object does not.
           # Fixture IR is covered by the unit tests above.
-          /usr/bin/time -v "$bin" emit "$RUNNER_TEMP/WebClient.wasm" skeleton.o > emit-stats.txt 2> emit-time.txt
+          rc=0
+          /usr/bin/time -v "$bin" emit "$RUNNER_TEMP/WebClient.wasm" skeleton.o > emit-stats.txt 2> emit-time.txt || rc=$?
           cat emit-stats.txt
+          grep -E "Elapsed|Maximum resident" emit-time.txt || true
+          if [ "$rc" -ne 0 ]; then
+            echo "emit failed rc=$rc; stderr tail:"
+            tail -80 emit-time.txt
+            exit "$rc"
+          fi
           # Milestone 2: at least some real bodies must translate
           # (the exact count is recorded per run in FINDINGS.md).
           grep -E "^defined_funcs_translated [1-9]" emit-stats.txt
-          grep -E "Elapsed|Maximum resident" emit-time.txt
           "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
           nm -u skeleton.o | awk '{print $NF}' | sort -u > undef.txt
           nm --defined-only skeleton.o | awk '{print $NF}' | sort -u > defined.txt
