@@ -300,7 +300,10 @@ bulk operators (`memory.size/grow/copy/fill/init`, `data.drop`)
 translate on memory 0, for both memory32 and memory64 index
 types (the address is zero-extended to i64 for the pointer
 arithmetic; sub-word stores truncate, float accesses load/store
-the float type directly).
+the float type directly). Pinned-module gate numbers (counts,
+timings, the translate-error growth to 90, object/RSS cost of
+the explicit guards) are in [`FINDINGS.md`](FINDINGS.md),
+milestone-3 entry, CI run `48357803862`.
 
 Host contract, fixed by the linked-object fixtures:
 

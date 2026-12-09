@@ -10,6 +10,50 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 3: 76,131 bodies translate; explicit guards cost 29.48 s / 3.9 GiB RSS / 117.7 MB object (2026-12-09)
+
+Measured in Weblox CI run `48357803862` (`.github/workflows/
+wasm2llvm-emit.yml` `llvm19-gate`, `ubuntu-24.04`, pinned module
+sha256 `89741c54...`; both jobs green, LLVM 23 fixtures included):
+
+- **Emission: 29.48 s wall, 3,931,420 KiB peak RSS, object
+  117,715,960 B** (opt level 0; milestone-2 was 7.89 s /
+  826,044 KiB / 29,003,848 B). The per-access guard blocks
+  (len load + two compares + branch per load/store/bulk op)
+  roughly quadruple the object and quintuple the RSS — the
+  measured cost of explicit checks, and the reason guard-page
+  elision is milestone-9 work, not a footnote.
+- **Bodies: 76,131 translated (48.7%), 80,163 stubbed**
+  (milestone 2: 35,192 / 121,102). First-unsupported is now
+  dominated by `TryTable` 30,400 functions, `CallIndirect`
+  17,882, atomics (`I32AtomicRmwAdd` 9,914, …) and SIMD
+  (`V128Load` 4,840, `V128Const` 4,370, …) — milestones 4–6, 8.
+- **`translate-error` rose 2 → 90.** Bodies previously stubbed
+  at their first memory op now translate far enough to reach a
+  latent translator bug pattern: stderr logged 53 fallbacks
+  (39 plain "operand stack underflow", 6 "expected i32/i64
+  operand", the rest `pop_n`/peek underflows) plus the first 3
+  LLVM-verify failures (logging is capped at 3); the remaining
+  ~34 of the 90 are unlogged verify fallbacks. Patterns still
+  unidentified — this is now the top translator-correctness
+  open item (the milestone-2 pair, funcs 151141/137999, is in
+  the same families).
+- Undefined symbols: **359 = 348 imports + `memcpy, memmove,
+  memset` (bulk intrinsics) + `ceil, ceilf, floor, floorf,
+  rint, rintf, trunc, truncf`** (the symmetric `rint/truncf`
+  now appear too). `weblox_memory_grow` is *not* undefined:
+  the pinned module has zero `memory.grow` sites, so the unused
+  declaration emits no relocation (the gate allows it anyway;
+  the stub host defines it).
+- Local measurements behind the design (2026-12-09): a bare
+  `unreachable` trap block at O0 falls through padding and
+  segfaults (exit 139); the `llvm.trap` block dies with SIGILL
+  (exit 132) on an out-of-bounds load. MCJIT ignores
+  `add_global_mapping` for *defined* globals (baked at finalize
+  time; `memory.size` read the JIT's own zero), which is why
+  the memory fixtures link a real object against a C driver
+  implementing the host base/len contract instead of JIT-ing.
+
 ### wasm2llvm milestone 2: 35,192 of 156,294 pinned bodies translate for real; emit 7.89 s (2026-12-09)
 
 Measured in Weblox CI run `48346733754` (`.github/workflows/
