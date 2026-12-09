@@ -1010,7 +1010,7 @@ pub fn emit_skeleton_file(
         .filter(|d| matches!(d.kind, DataSegKind::Active { .. }))
         .count();
     let mut out = String::new();
-    out.push_str("module weblox (milestone-4 bodies)\n");
+    out.push_str("module weblox (milestone-6 bodies)\n");
     out.push_str(&format!("triple {triple_ref}\n"));
     out.push_str(&format!("imports_func {func_imports}\n"));
     out.push_str(&format!("defined_funcs_translated {}\n", stats.translated));

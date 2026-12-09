@@ -219,6 +219,8 @@ here if it needs to be visible from the README).
   translate (+11,290), zero translate-errors (run `48364745168`).
   Milestone 5 added the full regular SIMD set: 96,374 bodies
   translate (+8,863), zero translate-errors (run `48367979798`).
+  Milestone 6 added the full atomics set: 105,400 bodies
+  translate (+9,026), zero translate-errors (run `48376150603`); only EH stubs remain.
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

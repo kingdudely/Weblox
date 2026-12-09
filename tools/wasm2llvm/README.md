@@ -1,11 +1,11 @@
 # tools/wasm2llvm
 
 Our own direct WebAssembly → LLVM translator for Weblox. Status:
-**milestones 0–5 implemented 2026-12-09**: census/manifest, the
+**milestones 0–6 implemented 2026-12-09**: census/manifest, the
 inkwell skeleton emitter, numeric/control body translation,
 checked memory/bulk-memory translation, tables +
-`call_indirect`, and the full regular SIMD set (bodies with
-still-unsupported operators keep counted stubs).
+`call_indirect`, the full regular SIMD set, and atomics
+(bodies with still-unsupported operators keep counted stubs).
 Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
 `docs/FINDINGS.md` for measured numbers. This file is the entry point
 for humans and other AIs starting here.
@@ -130,7 +130,17 @@ build). Reproduce with
     sites pinned). Pinned gate: 96,374 translated (+8,863),
     zero `translate-error`, emit 233.10 s / object
     286,041,472 B — see FINDINGS. 50 fixture tests.
-6. Atomics. 7. Tail calls.
+6. **Atomics (done).** The full threads set: atomic
+    load/store/RMW/cmpxchg at every width as LLVM `seq_cst`
+    atomics behind bounds + natural-alignment guards
+    (unaligned traps, as in V8/wasm2c), `atomic.fence`, and
+    wait/notify forwarded to host `weblox_mem_atomic_*`
+    functions (always-u64 checked address; wait traps
+    in-engine on non-shared memory). Pinned gate: 105,400
+    translated (+9,026), zero `translate-error`, emit
+    668.00 s / object 326,795,296 B — see FINDINGS. 54
+    fixture tests.
+7. Tail calls.
 8. EH (`try_table`/`throw` → native landing pads; DWARF first, COFF
    later — stock Wasmer panics on COFF, measured).
 9. Full module at full O3, six triples from Ubuntu, symbol manifests.

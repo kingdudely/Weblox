@@ -1,12 +1,12 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–5 are
+Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–6 are
 implemented**: `tools/wasm2llvm` (this repo) contains the census +
 signature-manifest tool, the inkwell skeleton emitter,
 numeric/control body translation, checked memory/bulk-memory
-translation, tables + `call_indirect`, and the regular SIMD
-set described below (bodies using still-unsupported operators
-keep counted trapping stubs).
+translation, tables + `call_indirect`, the regular SIMD set,
+and atomics described below (bodies using still-unsupported
+operators keep counted trapping stubs).
 This file records the plan, the source locations and the
 measured facts that bound it, so the work can start without repeating the
 survey. Numbers are measured in this repository unless marked *estimate* or
@@ -266,10 +266,10 @@ direct `call` (multi-result struct results extracted), `br_table`,
 body (or import) instead of trapping.
 
 Unsupported-operator policy: a pre-scan (`first_unsupported_op`)
-runs before any emission; a body containing one (atomics → 6,
-EH → 8; memory ops landed in milestone 3, tables/
-`call_indirect` in milestone 4, and SIMD in milestone 5, all
-below)
+runs before any emission; a body containing one (EH → 8;
+memory ops landed in milestone 3, tables/`call_indirect` in
+milestone 4, SIMD in milestone 5, and atomics in milestone 6,
+all below)
 keeps its trapping stub and is counted in the emit stats as
 `stubbed_unsupported <op> <count>` (first unsupported op per
 function). A mid-translation error deletes partial blocks and
@@ -355,10 +355,10 @@ host ABI the real host will use. 35 fixture tests total under
 unaligned + sign extension, size/grow forwarding, fill/copy
 overlap, init/drop/active lengths, memory64, bounds-check IR).
 
-Still unsupported in this area: atomic loads/stores/RMWs
-(milestone 6), multi-memory and GC-array memarg targets
-(stubbed by name via the pre-scan's memory-index guard).
-SIMD memory ops landed in milestone 5 (below).
+Still unsupported in this area: multi-memory and GC-array
+memarg targets (stubbed by name via the pre-scan's
+memory-index guard). SIMD memory ops landed in milestone 5
+(below) and atomics in milestone 6 (below).
 
 ## Milestone 4 tables + call_indirect (implemented 2026-12-09)
 
@@ -466,6 +466,71 @@ the baseline triple). The stub histogram is now `TryTable`
 37,636, then atomics, then `Throw` 3. 50 fixture tests
 under llvm19 (5 new SIMD tests, incl. a linked-object
 memory test with an out-of-bounds v128 trap).
+
+## Milestone 6 atomics (implemented 2026-12-09)
+
+The full threads-proposal memory set translates (`do_atomic`
+in `src/body.rs`, wired into the operator loop next to
+`do_simd`; the pre-scan's supported list and memory-index
+guard grew in lockstep): atomic loads/stores and RMW
+add/sub/and/or/xor/xchg/cmpxchg at every width (i32: full,
+8U, 16U; i64: full, 8U, 16U, 32U), `memory.atomic.notify`,
+`memory.atomic.wait32/wait64`, and `atomic.fence`. GC, table
+and global atomic operators stay unsupported (no sites in
+the pinned module).
+
+Lowering choices, oracle-measured 2026-12-09 (wasm2c probe
+output + Node 20/V8 behaviour; details in FINDINGS):
+
+- **Ordering is `seq_cst` everywhere** — wasm2c's shared
+  helpers are C11 default-ordering (seq_cst) atomics and
+  its fence is `memory_order_seq_cst`.
+- **Bounds guard, then alignment guard**: the milestone-3
+  range check plus a natural-alignment check
+  (`eff & (size-1) == 0`, else the same `llvm.trap` block).
+  Unaligned atomics trap in V8 and wasm2c; regular loads
+  have no such check. Atomic load/store claim the natural
+  alignment to the optimizer (sound post-guard);
+  atomicrmw/cmpxchg take the pointee type's ABI alignment
+  because the LLVM C API exposes no alignment operand for
+  them.
+- **Widths**: operands truncate to the access width,
+  results zero-extend to i32/i64. `cmpxchg` returns field 0
+  of LLVM's result struct (the previous value on both
+  outcomes — Node-verified; wasm2c's non-shared helper
+  returning the expected operand is an upstream bug we did
+  not copy).
+- **Wait/notify go to the host**:
+  `weblox_mem_atomic_notify(u64, i32) -> i32` and
+  `weblox_mem_atomic_wait32(u64, i32, i64) -> i32` /
+  `..._wait64(u64, i64, i64) -> i32` returning 0 woken /
+  1 not-equal / 2 timed-out, timeout a signed nanosecond
+  count (negative = infinite). The address is always u64:
+  the engine has bounds/alignment-checked it against its
+  own memory first, so the host functions take a plain
+  guest offset into `weblox_memory_base` and own the
+  parking semantics (fibre park on the main thread, block
+  on workers — the existing host `atomics.c` logic, to be
+  re-pointed at this ABI when the real host integrates).
+  Wait on a non-shared memory traps in-engine after the
+  guards (Node: it traps even when the value differs) and
+  never reaches the host; notify on non-shared memory
+  reaches the host and returns 0 there.
+- **Atomics on non-shared memory** lower to real LLVM
+  atomics (V8 permits them; alignment still traps), rather
+  than wasm2c's plain-memcpy flavour for that case.
+
+Pinned-module gate (CI run `48376150603`, both jobs green):
+105,400 translated (+9,026), zero `translate-error` / verify
+failures, no atomic stub lines (asserted in the workflow),
+emit 668.00 s / 10,472,164 KiB RSS / object 326,795,296 B,
+undefined 361 (+ notify/wait32 host symbols; wait64 has 0
+sites in this build so declares without a relocation). The
+stub histogram is now only `TryTable` 50,890 + `Throw` 4 —
+EH (milestone 8) is the last stub cause. 54 fixture tests
+under llvm19 (4 new: linked RMW/cmpxchg incl. sub-word
+wrap and return-old, linked wait/notify, 6 linked trap
+cases, IR seq_cst/guard assertions).
 
 ## Work order
 

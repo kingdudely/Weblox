@@ -10,6 +10,91 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 6: full atomics set; 105,400 bodies translate; emit 668 s / 10.5 GiB RSS / 326.8 MB object (2026-12-09)
+
+Measured in Weblox CI run `48376150603` (both jobs green;
+pinned module sha256 `89741c54...`):
+
+- **Bodies: 105,400 translated (67.4%), 50,894 stubbed** —
+  exactly +9,026 over milestone 5 (96,374). The stub histogram
+  is now only `TryTable` 50,890 + `Throw` 4, i.e. EH is the
+  sole remaining stub cause (milestone 8). Zero
+  `translate-error` fallbacks and zero per-function verify
+  failures. The workflow asserts no atomic operator stubs a
+  body.
+- **Emission: 668.00 s wall, 10,472,164 KiB peak RSS, object
+  326,795,296 B** (opt level 0; milestone 5 was 233.10 s /
+  9,086,256 KiB / 286,041,472 B). Atomics again roughly
+  tripled emit time while adding only ~14% object size —
+  the per-site cost driver is presumably the extra
+  alignment-guard block pair on top of the milestone-3
+  bounds guard at 163,907 atomic sites plus sub-word
+  atomicrmw/cmpxchg legalization at O0 (split not isolated;
+  milestone 9's guard-page work removes the guards, not
+  this accounting). Undefined symbols **361** (+2 over
+  milestone 5): `weblox_mem_atomic_notify` and
+  `weblox_mem_atomic_wait32` are referenced by the pinned
+  module's 3 notify / 2 wait32 sites; `..._wait64` has zero
+  sites in this build, so its declaration emits no
+  relocation (as predicted). Defined symbols 340,807;
+  link gate PASS against the generated stub host.
+- Ordering and trap semantics were oracle-measured
+  2026-12-09 before coding: wasm2c 1.0.36 output for a probe
+  module uses C11 `atomic_load`/`atomic_store`/fetch-*/
+  `atomic_compare_exchange_strong` (all `seq_cst`) and a
+  bounds-then-alignment check order for shared memory, and
+  `memory_order_seq_cst` for `atomic_fence` — we emit LLVM
+  `seq_cst` throughout. Node 20 (V8) confirmed: unaligned
+  atomic accesses trap; wait32 returns 2 on timeout with
+  matching value and 1 when the value differs (even with an
+  infinite timeout); notify checks 4 bytes bounds + 4-byte
+  alignment and returns the woken count; wait64 checks
+  8/8; wait on a non-shared memory traps even when the
+  value differs; notify on non-shared returns 0; and a
+  failed cmpxchg returns the previous memory value (field 0
+  of LLVM's cmpxchg result), not the expected operand.
+  Local wasm2c aborts (SIGABRT) on wait/notify probes, so
+  Node was the wait/notify oracle. One upstream wasm2c
+  quirk not copied: its non-shared cmpxchg helper returns
+  the expected operand on failure.
+- Host contract (new): `weblox_mem_atomic_notify(u64 addr,
+  i32 count) -> i32`, `weblox_mem_atomic_wait32(u64, i32,
+  i64 timeout_ns) -> i32`, `..._wait64(u64, i64, i64) ->
+  i32` (0 woken / 1 not-equal / 2 timed-out; negative
+  timeout = infinite). The address is always u64 because
+  the engine has already checked it against its own memory
+  (bounds + alignment guards run first, in-engine). Wait
+  on non-shared memory traps in-engine and never reaches
+  the host. Atomic accesses on non-shared memory lower to
+  real LLVM atomics (V8 allows them; alignment still
+  traps). The generated stub host defines all three as
+  link-gate stubs (notify wakes nobody, wait always
+  returns 2); the linked-test driver implements the
+  non-blocking wait outcomes (1/2 by current word) and
+  never parks.
+- Implementation shape: `do_atomic` dispatch beside
+  `do_simd`, one parameterized lowerer per shape
+  (load/store/rmw/cmpxchg × result/access widths) over
+  inkwell `build_atomicrmw`/`build_cmpxchg` — the LLVM C
+  API has no alignment operand for those two instructions,
+  so they take the type's ABI alignment, sound because the
+  alignment guard trapped on every other path; atomic
+  load/store additionally claim the natural alignment
+  explicitly. `atomic.fence` (0 sites pinned) maps its
+  ordering operand to an LLVM fence.
+- 54 fixture tests under llvm19 (4 new: linked
+  load/store/RMW at i32/i64 incl. sub-word add wrap with
+  untouched neighbours, cmpxchg success/failure
+  return-old at 8/16/32 bits and store truncation; linked
+  wait32/wait64/notify incl. memarg offset and
+  infinite-timeout not-equal; 6 linked trap cases —
+  unaligned load, unaligned i64 RMW, OOB store, unaligned
+  wait, non-shared wait, notify crossing the end; IR
+  assertions for seq_cst atomic load/store/rmw/cmpxchg/
+  fence plus both guard blocks); clippy `-D warnings`
+  clean on both feature sets. `rustfmt` was run on
+  `body.rs` only, as at milestone 5.
+
 ### wasm2llvm milestone 5: full regular SIMD set; 96,374 bodies translate; emit 233 s / 9.1 GiB RSS / 286.0 MB object (2026-12-09)
 
 Measured in Weblox CI run `48367979798` (both jobs green;
