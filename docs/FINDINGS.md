@@ -10,6 +10,39 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 1: full-module skeleton object in 2.96 s, undefined symbols exactly the 348 imports (2026-12-09)
+
+Measured in Weblox CI run `48340253321` (`.github/workflows/
+wasm2llvm-emit.yml`, `ubuntu-24.04`, pinned module sha256
+`89741c54...`; first gate run `48339116216` had the same llvm19
+numbers and failed only the llvm23 job on missing libPolly):
+
+- **Plan parse (local, release, dev laptop): 2.3 s** for the pinned
+  module, bodies skipped. Table: initial 162,735 funcref, one active
+  elem segment with 162,734 items. **Data: all 3,682 segments
+  passive (8,844,392 B total), zero active** — so the pinned
+  skeleton needs no `memcpy` and its undefined set is pure imports.
+- **Skeleton emission (CI, LLVM 19, opt level 0): 2.96 s wall,
+  711,664 KiB peak RSS, object 27,101,216 B**, 160,083 defined
+  symbols (156,294 stubs + wrappers/globals/table/blobs).
+  `nm -u` lists **exactly 348 symbols**: the manifest import set,
+  nothing else. The object links against the generated stub host.
+  (Skeleton scope: bodies are `unreachable` stubs; this measures
+  header/init emission, not codegen of real bodies.)
+- Fixture tests (12) pass under **both** inkwell features on the
+  same source: `llvm19-1-prefer-dynamic` locally/in the gate and
+  `llvm23-1-prefer-dynamic` in CI. `llvm23-1-prefer-static` fails
+  to link without libPolly packaged (`could not find native static
+  library Polly`, run `48339116216`) — static linking of the
+  shipped translator stays an open packaging decision.
+- ABI facts fixed by the fixtures: `weblox_memory_base` must be a
+  *definition* (verifier: "Alias must point to a definition" for
+  the exported-memory alias over an external declaration), so the
+  engine object defines it null and the host assigns its mapping.
+  Multi-result signatures lower to an LLVM struct return.
+  inkwell 0.11 has no alias constructor; `LLVMAddAlias2` via its
+  `llvm_sys` re-export works identically on LLVM 19 and 23.
+
 ### Our wasm2llvm census: 42M operators, EH is hot, and targeted wasm-opt cuts the Wasmer compile 24% (2026-12-09)
 
 Measured with the new in-tree translator scaffold `tools/wasm2llvm`
