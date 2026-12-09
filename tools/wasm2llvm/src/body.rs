@@ -1,5 +1,6 @@
-//! Milestone-2 function-body translation: numeric operators and
-//! structured control flow over inkwell.
+//! Milestone-2/3 function-body translation: numeric operators,
+//! structured control flow, checked scalar memory accesses, and
+//! bulk-memory operators over inkwell.
 //!
 //! Shape (see `docs/WASM2LLVM.md`): one explicit frame stack per
 //! function. `Block`/`If` merges collect `(predecessor, values)`
@@ -23,10 +24,21 @@
 //! partial blocks and falls back to the stub as well, so one bad
 //! body can never poison the whole module build.
 //!
-//! Known milestone-2 semantic gaps (documented, gated): trapping
-//! float->int conversions and integer div/rem by zero lower to the
+//! Milestone-3 memory (see `docs/WASM2LLVM.md`): scalar
+//! loads/stores and `memory.size/grow/copy/fill/init` +
+//! `data.drop` on memory 0. Every access is range-checked against
+//! `weblox_memory_len` (bytes) with a branch to an `llvm.trap`
+//! block; bulk operators check all ranges before any copy.
+//! Access alignment is set to 1 (wasm permits unaligned accesses
+//! regardless of the memarg hint). `memory.grow` forwards to the
+//! host's `weblox_memory_grow`. Guard-page elision of the checks
+//! is milestone-9 optimizer work.
+//!
+//! Known semantic gaps (documented, gated): trapping float->int
+//! conversions and integer div/rem by zero still lower to the
 //! LLVM instructions whose overflow/zero behaviour is poison, not
-//! a trap; explicit trap checks arrive with the memory/guard work.
+//! a trap (explicit checks are future work); atomic and SIMD
+//! memory operators remain unsupported (milestones 6/5).
 
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
@@ -39,7 +51,7 @@ use inkwell::values::{
     PointerValue, ValueKind,
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
-use wasmparser::{BlockType, FunctionBody, Operator, ValType};
+use wasmparser::{BlockType, FunctionBody, MemArg, MemArgTarget, Operator, ValType};
 
 use crate::emit::llvm_type;
 use crate::plan::{Plan, Sig};
@@ -62,11 +74,49 @@ pub fn op_variant_name(op: &Operator) -> String {
 
 /// First unsupported operator in a body, if any. Kept in lockstep
 /// with the operator match in `FuncTx::run` — this list *is* the
-/// milestone-2 supported set.
+/// currently supported set (milestones 2–3).
 pub fn first_unsupported_op(body: &FunctionBody) -> Option<String> {
     let mut ops = body.get_operators_reader().ok()?;
     while !ops.eof() {
         let op = ops.read().ok()?;
+        // Memory operators support memory 0 only (the plan rejects
+        // multi-memory modules anyway); anything else stubs.
+        let mem_ok = match &op {
+            Operator::I32Load { memarg }
+            | Operator::I64Load { memarg }
+            | Operator::F32Load { memarg }
+            | Operator::F64Load { memarg }
+            | Operator::I32Load8S { memarg }
+            | Operator::I32Load8U { memarg }
+            | Operator::I32Load16S { memarg }
+            | Operator::I32Load16U { memarg }
+            | Operator::I64Load8S { memarg }
+            | Operator::I64Load8U { memarg }
+            | Operator::I64Load16S { memarg }
+            | Operator::I64Load16U { memarg }
+            | Operator::I64Load32S { memarg }
+            | Operator::I64Load32U { memarg }
+            | Operator::I32Store { memarg }
+            | Operator::I64Store { memarg }
+            | Operator::F32Store { memarg }
+            | Operator::F64Store { memarg }
+            | Operator::I32Store8 { memarg }
+            | Operator::I32Store16 { memarg }
+            | Operator::I64Store8 { memarg }
+            | Operator::I64Store16 { memarg }
+            | Operator::I64Store32 { memarg } => {
+                matches!(memarg.target, MemArgTarget::Memory(0))
+            }
+            Operator::MemorySize { mem }
+            | Operator::MemoryGrow { mem }
+            | Operator::MemoryFill { mem } => *mem == 0,
+            Operator::MemoryCopy { dst_mem, src_mem } => *dst_mem == 0 && *src_mem == 0,
+            Operator::MemoryInit { mem, .. } => *mem == 0,
+            _ => true,
+        };
+        if !mem_ok {
+            return Some(op_variant_name(&op));
+        }
         let supported = matches!(
             op,
             Operator::Unreachable
@@ -92,6 +142,36 @@ pub fn first_unsupported_op(body: &FunctionBody) -> Option<String> {
                 | Operator::RefNull { .. }
                 | Operator::RefFunc { .. }
                 | Operator::RefIsNull
+                // memory (milestone 3): scalar loads/stores + bulk
+                | Operator::I32Load { .. }
+                | Operator::I64Load { .. }
+                | Operator::F32Load { .. }
+                | Operator::F64Load { .. }
+                | Operator::I32Load8S { .. }
+                | Operator::I32Load8U { .. }
+                | Operator::I32Load16S { .. }
+                | Operator::I32Load16U { .. }
+                | Operator::I64Load8S { .. }
+                | Operator::I64Load8U { .. }
+                | Operator::I64Load16S { .. }
+                | Operator::I64Load16U { .. }
+                | Operator::I64Load32S { .. }
+                | Operator::I64Load32U { .. }
+                | Operator::I32Store { .. }
+                | Operator::I64Store { .. }
+                | Operator::F32Store { .. }
+                | Operator::F64Store { .. }
+                | Operator::I32Store8 { .. }
+                | Operator::I32Store16 { .. }
+                | Operator::I64Store8 { .. }
+                | Operator::I64Store16 { .. }
+                | Operator::I64Store32 { .. }
+                | Operator::MemorySize { .. }
+                | Operator::MemoryGrow { .. }
+                | Operator::MemoryInit { .. }
+                | Operator::DataDrop { .. }
+                | Operator::MemoryCopy { .. }
+                | Operator::MemoryFill { .. }
                 | Operator::I32Const { .. }
                 | Operator::I64Const { .. }
                 | Operator::F32Const { .. }
@@ -321,6 +401,19 @@ enum FloatUnary {
     Sqrt,
 }
 
+/// Engine memory state handed to body translation: the
+/// host-assigned base/len variables, the host grow function, and
+/// the per-segment data table (lengths array + blob pointers).
+/// All `None`/empty when the module declares no memory.
+#[derive(Clone)]
+pub struct MemoryCtx<'ctx> {
+    pub base: Option<GlobalValue<'ctx>>,
+    pub len: Option<GlobalValue<'ctx>>,
+    pub grow: Option<FunctionValue<'ctx>>,
+    pub data_len: Option<GlobalValue<'ctx>>,
+    pub data_ptrs: Vec<PointerValue<'ctx>>,
+}
+
 struct FuncTx<'ctx, 'a> {
     ctx: &'ctx Context,
     module: &'a Module<'ctx>,
@@ -330,6 +423,7 @@ struct FuncTx<'ctx, 'a> {
     plan: &'a Plan,
     funcs: &'a [FunctionValue<'ctx>],
     globals: &'a [GlobalValue<'ctx>],
+    mem: MemoryCtx<'ctx>,
     locals: Vec<PointerValue<'ctx>>,
     local_tys: Vec<ValType>,
     stack: Vec<BasicValueEnum<'ctx>>,
@@ -1201,6 +1295,296 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         Ok(())
     }
 
+    // ----- milestone 3: memory -----
+
+    fn addr_to_i64(&mut self, v: IntValue<'ctx>) -> TxResult<IntValue<'ctx>> {
+        Ok(match v.get_type().get_bit_width() {
+            32 => Self::map(self.builder.build_int_z_extend(v, self.ctx.i64_type(), ""))?,
+            64 => v,
+            other => return Err(format!("address operand i{other}")),
+        })
+    }
+
+    fn pop_addr_i64(&mut self) -> TxResult<IntValue<'ctx>> {
+        let v = self.pop_int()?;
+        self.addr_to_i64(v)
+    }
+
+    fn mem_len_bytes(&mut self) -> TxResult<IntValue<'ctx>> {
+        let g = self.mem.len.ok_or_else(|| "memory op without memory".to_string())?;
+        let v = Self::map(
+            self.builder
+                .build_load(self.ctx.i64_type(), g.as_pointer_value(), "mem.len"),
+        )?;
+        match v {
+            BasicValueEnum::IntValue(i) => Ok(i),
+            _ => Err("mem len load not int".to_string()),
+        }
+    }
+
+    /// Branch-and-trap range check: `eff .. eff+len` must lie
+    /// within `limit`. Overflow-free form: `len <= limit &&
+    /// eff <= limit - len` (the subtraction wraps when len >
+    /// limit, but the first conjunct is then false). Continues
+    /// positioned in the ok block; the trap block calls
+    /// `llvm.trap` then `unreachable`.
+    fn guard_range_limit(
+        &mut self,
+        eff: IntValue<'ctx>,
+        len: IntValue<'ctx>,
+        limit: IntValue<'ctx>,
+    ) -> TxResult<()> {
+        let len_le = Self::map(
+            self.builder.build_int_compare(IntPredicate::ULE, len, limit, ""),
+        )?;
+        let remain = Self::map(self.builder.build_int_sub(limit, len, ""))?;
+        let eff_le = Self::map(
+            self.builder.build_int_compare(IntPredicate::ULE, eff, remain, ""),
+        )?;
+        let ok = Self::map(self.builder.build_and(len_le, eff_le, ""))?;
+        let ok_bb = self.append_bb("mem.ok");
+        let trap_bb = self.append_bb("mem.trap");
+        Self::map(self.builder.build_conditional_branch(ok, ok_bb, trap_bb))?;
+        self.position(trap_bb);
+        // llvm.trap, not bare unreachable: measured locally, an
+        // unreachable-only block falls through padding at O0 and
+        // segfaults at a random address instead of trapping.
+        let trap = Intrinsic::find("llvm.trap")
+            .ok_or_else(|| "unknown intrinsic llvm.trap".to_string())?;
+        let decl = trap
+            .get_declaration(self.module, &[])
+            .ok_or_else(|| "cannot declare llvm.trap".to_string())?;
+        Self::map(self.builder.build_call(decl, &[], ""))?;
+        Self::map(self.builder.build_unreachable())?;
+        self.position(ok_bb);
+        Ok(())
+    }
+
+    fn guard_range(&mut self, eff: IntValue<'ctx>, len: IntValue<'ctx>) -> TxResult<()> {
+        let limit = self.mem_len_bytes()?;
+        self.guard_range_limit(eff, len, limit)
+    }
+
+    fn mem_ptr(&mut self, eff: IntValue<'ctx>) -> TxResult<PointerValue<'ctx>> {
+        let base_g = self
+            .mem
+            .base
+            .ok_or_else(|| "memory op without memory".to_string())?;
+        let loaded = Self::map(self.builder.build_load(
+            self.ctx.ptr_type(addr0()),
+            base_g.as_pointer_value(),
+            "mem.base",
+        ))?;
+        let base = loaded.into_pointer_value();
+        let ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i8_type(), base, &[eff], "mem.ptr")
+        };
+        Self::map(ptr)
+    }
+
+    fn effective_addr(&mut self, memarg: &MemArg) -> TxResult<IntValue<'ctx>> {
+        let addr = self.pop_addr_i64()?;
+        if memarg.offset == 0 {
+            return Ok(addr);
+        }
+        Self::map(self.builder.build_int_add(
+            addr,
+            self.ctx.i64_type().const_int(memarg.offset, false),
+            "",
+        ))
+    }
+
+    fn do_load(
+        &mut self,
+        memarg: &MemArg,
+        dest: &ValType,
+        bytes: u64,
+        sign: Option<bool>,
+    ) -> TxResult<()> {
+        let access_ty: BasicTypeEnum<'ctx> = match (dest, bytes) {
+            (ValType::F32, 4) => self.ctx.f32_type().into(),
+            (ValType::F64, 8) => self.ctx.f64_type().into(),
+            (_, 1) => self.ctx.i8_type().into(),
+            (_, 2) => self.ctx.i16_type().into(),
+            (_, 4) => self.ctx.i32_type().into(),
+            (_, 8) => self.ctx.i64_type().into(),
+            _ => return Err(format!("load dest {dest:?} width {bytes}")),
+        };
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range(eff, self.ctx.i64_type().const_int(bytes, false))?;
+        let ptr = self.mem_ptr(eff)?;
+        let loaded = Self::map(self.builder.build_load(access_ty, ptr, "mem.load"))?;
+        // Wasm accesses may be unaligned whatever the memarg hint.
+        loaded
+            .as_instruction_value()
+            .ok_or_else(|| "load is not an instruction".to_string())?
+            .set_alignment(1)
+            .map_err(|e| e.to_string())?;
+        match sign {
+            None => self.push(loaded),
+            Some(signed) => {
+                let dest_ty = match self.ty(dest) {
+                    BasicTypeEnum::IntType(t) => t,
+                    _ => return Err("sign-extending load of non-int".to_string()),
+                };
+                let small = match loaded {
+                    BasicValueEnum::IntValue(v) => v,
+                    _ => return Err("small load not int".to_string()),
+                };
+                let out = if signed {
+                    Self::map(self.builder.build_int_s_extend(small, dest_ty, ""))?
+                } else {
+                    Self::map(self.builder.build_int_z_extend(small, dest_ty, ""))?
+                };
+                self.push(out.as_basic_value_enum());
+            }
+        }
+        Ok(())
+    }
+
+    fn do_store(&mut self, memarg: &MemArg, bytes: u64) -> TxResult<()> {
+        let value = self.pop_val()?;
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range(eff, self.ctx.i64_type().const_int(bytes, false))?;
+        let ptr = self.mem_ptr(eff)?;
+        let stored = match value {
+            BasicValueEnum::IntValue(v) if (v.get_type().get_bit_width() as u64) > bytes * 8 => {
+                let t = match bytes {
+                    1 => self.ctx.i8_type(),
+                    2 => self.ctx.i16_type(),
+                    4 => self.ctx.i32_type(),
+                    _ => return Err(format!("store width {bytes}")),
+                };
+                Self::map(self.builder.build_int_truncate(v, t, ""))?.as_basic_value_enum()
+            }
+            other => other,
+        };
+        let instr = Self::map(self.builder.build_store(ptr, stored))?;
+        instr.set_alignment(1).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn do_memory_size(&mut self) -> TxResult<()> {
+        let memory = self
+            .plan
+            .memory
+            .as_ref()
+            .ok_or_else(|| "memory.size without memory".to_string())?;
+        let len = self.mem_len_bytes()?;
+        let pages = Self::map(self.builder.build_right_shift(
+            len,
+            self.ctx.i64_type().const_int(16, false),
+            false,
+            "",
+        ))?;
+        if memory.ty.memory64 {
+            self.push(pages.as_basic_value_enum());
+        } else {
+            let out = Self::map(
+                self.builder
+                    .build_int_truncate(pages, self.ctx.i32_type(), ""),
+            )?;
+            self.push(out.as_basic_value_enum());
+        }
+        Ok(())
+    }
+
+    fn do_memory_grow(&mut self) -> TxResult<()> {
+        let grow = self
+            .mem
+            .grow
+            .ok_or_else(|| "memory.grow without memory".to_string())?;
+        let delta = self.pop_int()?;
+        let call = Self::map(self.builder.build_call(grow, &[delta.into()], ""))?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(v) => {
+                self.push(v);
+                Ok(())
+            }
+            ValueKind::Instruction(_) => Err("grow returned void".to_string()),
+        }
+    }
+
+    fn data_len_ptr(&mut self, data_index: u32) -> TxResult<PointerValue<'ctx>> {
+        let g = self
+            .mem
+            .data_len
+            .ok_or_else(|| format!("data segment {data_index} out of range"))?;
+        let idx = self.ctx.i64_type().const_int(data_index as u64, false);
+        let ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i64_type(), g.as_pointer_value(), &[idx], "")
+        };
+        Self::map(ptr)
+    }
+
+    fn segment_len(&mut self, data_index: u32) -> TxResult<IntValue<'ctx>> {
+        let ptr = self.data_len_ptr(data_index)?;
+        let v = Self::map(self.builder.build_load(self.ctx.i64_type(), ptr, ""))?;
+        match v {
+            BasicValueEnum::IntValue(i) => Ok(i),
+            _ => Err("segment len load not int".to_string()),
+        }
+    }
+
+    fn do_memory_fill(&mut self) -> TxResult<()> {
+        let len = self.pop_addr_i64()?;
+        let val = self.pop_int()?;
+        let dest = self.pop_addr_i64()?;
+        self.guard_range(dest, len)?;
+        let dst = self.mem_ptr(dest)?;
+        let val8 = Self::map(
+            self.builder
+                .build_int_truncate(val, self.ctx.i8_type(), ""),
+        )?;
+        Self::map(self.builder.build_memset(dst, 1, val8, len))?;
+        Ok(())
+    }
+
+    fn do_memory_copy(&mut self) -> TxResult<()> {
+        let len = self.pop_addr_i64()?;
+        let src = self.pop_addr_i64()?;
+        let dest = self.pop_addr_i64()?;
+        self.guard_range(dest, len)?;
+        self.guard_range(src, len)?;
+        let dst = self.mem_ptr(dest)?;
+        let src_ptr = self.mem_ptr(src)?;
+        Self::map(self.builder.build_memmove(dst, 1, src_ptr, 1, len))?;
+        Ok(())
+    }
+
+    fn do_memory_init(&mut self, data_index: u32) -> TxResult<()> {
+        let len = self.pop_addr_i64()?;
+        let src = self.pop_addr_i64()?;
+        let dest = self.pop_addr_i64()?;
+        let seg_len = self.segment_len(data_index)?;
+        self.guard_range_limit(src, len, seg_len)?;
+        self.guard_range(dest, len)?;
+        let seg_ptr = *self
+            .mem
+            .data_ptrs
+            .get(data_index as usize)
+            .ok_or_else(|| format!("data segment {data_index} out of range"))?;
+        let src_ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i8_type(), seg_ptr, &[src], "")
+        };
+        let src_ptr = Self::map(src_ptr)?;
+        let dst = self.mem_ptr(dest)?;
+        Self::map(self.builder.build_memcpy(dst, 1, src_ptr, 1, len))?;
+        Ok(())
+    }
+
+    fn do_data_drop(&mut self, data_index: u32) -> TxResult<()> {
+        let ptr = self.data_len_ptr(data_index)?;
+        Self::map(
+            self.builder
+                .build_store(ptr, self.ctx.i64_type().const_zero()),
+        )?;
+        Ok(())
+    }
+
     fn run(&mut self, body: &FunctionBody) -> TxResult<()> {
         let mut ops = body
             .get_operators_reader()
@@ -1395,6 +1779,58 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     let c = Self::map(self.builder.build_is_null(p, ""))?;
                     self.push_zext_i32(c)?;
                 }
+                // memory loads (milestone 3)
+                Operator::I32Load { memarg } => self.do_load(&memarg, &ValType::I32, 4, None)?,
+                Operator::I64Load { memarg } => self.do_load(&memarg, &ValType::I64, 8, None)?,
+                Operator::F32Load { memarg } => self.do_load(&memarg, &ValType::F32, 4, None)?,
+                Operator::F64Load { memarg } => self.do_load(&memarg, &ValType::F64, 8, None)?,
+                Operator::I32Load8S { memarg } => {
+                    self.do_load(&memarg, &ValType::I32, 1, Some(true))?
+                }
+                Operator::I32Load8U { memarg } => {
+                    self.do_load(&memarg, &ValType::I32, 1, Some(false))?
+                }
+                Operator::I32Load16S { memarg } => {
+                    self.do_load(&memarg, &ValType::I32, 2, Some(true))?
+                }
+                Operator::I32Load16U { memarg } => {
+                    self.do_load(&memarg, &ValType::I32, 2, Some(false))?
+                }
+                Operator::I64Load8S { memarg } => {
+                    self.do_load(&memarg, &ValType::I64, 1, Some(true))?
+                }
+                Operator::I64Load8U { memarg } => {
+                    self.do_load(&memarg, &ValType::I64, 1, Some(false))?
+                }
+                Operator::I64Load16S { memarg } => {
+                    self.do_load(&memarg, &ValType::I64, 2, Some(true))?
+                }
+                Operator::I64Load16U { memarg } => {
+                    self.do_load(&memarg, &ValType::I64, 2, Some(false))?
+                }
+                Operator::I64Load32S { memarg } => {
+                    self.do_load(&memarg, &ValType::I64, 4, Some(true))?
+                }
+                Operator::I64Load32U { memarg } => {
+                    self.do_load(&memarg, &ValType::I64, 4, Some(false))?
+                }
+                // memory stores
+                Operator::I32Store { memarg } => self.do_store(&memarg, 4)?,
+                Operator::I64Store { memarg } => self.do_store(&memarg, 8)?,
+                Operator::F32Store { memarg } => self.do_store(&memarg, 4)?,
+                Operator::F64Store { memarg } => self.do_store(&memarg, 8)?,
+                Operator::I32Store8 { memarg } => self.do_store(&memarg, 1)?,
+                Operator::I32Store16 { memarg } => self.do_store(&memarg, 2)?,
+                Operator::I64Store8 { memarg } => self.do_store(&memarg, 1)?,
+                Operator::I64Store16 { memarg } => self.do_store(&memarg, 2)?,
+                Operator::I64Store32 { memarg } => self.do_store(&memarg, 4)?,
+                // bulk memory + size/grow
+                Operator::MemorySize { .. } => self.do_memory_size()?,
+                Operator::MemoryGrow { .. } => self.do_memory_grow()?,
+                Operator::MemoryFill { .. } => self.do_memory_fill()?,
+                Operator::MemoryCopy { .. } => self.do_memory_copy()?,
+                Operator::MemoryInit { data_index, .. } => self.do_memory_init(data_index)?,
+                Operator::DataDrop { data_index } => self.do_data_drop(data_index)?,
                 Operator::I32Const { value } => {
                     let v = self
                         .ctx
@@ -1650,7 +2086,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                 }
                 other => {
                     return Err(format!(
-                        "unsupported operator {} (milestone 2)",
+                        "unsupported operator {}",
                         op_variant_name(&other)
                     ));
                 }
@@ -1728,6 +2164,7 @@ pub fn translate_function<'ctx>(
     plan: &Plan,
     funcs: &[FunctionValue<'ctx>],
     globals: &[GlobalValue<'ctx>],
+    mem: &MemoryCtx<'ctx>,
 ) -> TxResult<()> {
     let builder = ctx.create_builder();
     let entry = ctx.append_basic_block(func, "entry");
@@ -1790,6 +2227,7 @@ pub fn translate_function<'ctx>(
         plan,
         funcs,
         globals,
+        mem: mem.clone(),
         locals: allocas,
         local_tys: local_tys.clone(),
         stack: Vec::new(),
@@ -1833,6 +2271,84 @@ mod tests {
         let addr = ee.get_function_address(name).expect("function");
         let fun: F = unsafe { std::mem::transmute_copy(&addr) };
         f(fun);
+    }
+
+    /// Linked-object harness for memory tests: MCJIT bakes
+    /// defined-global addresses at finalize time (measured: our
+    /// `add_global_mapping` slots were ignored, `memory.size`
+    /// read the JIT's own zero), so JIT tests cannot set
+    /// `weblox_memory_base/len`. Instead emit a real object, link
+    /// it with a small C driver implementing the host contract
+    /// (malloc'd memory assigned to base/len, failing grow), run
+    /// it, and return stdout. `body` runs inside main() after
+    /// `weblox_init()`, with `mem` (one zero page) available.
+    fn run_linked(wat: &str, memory64: bool, decls: &str, body: &str) -> String {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let bytes = wat::parse_str(wat).expect("assembles");
+        let plan = crate::plan::parse_plan(&bytes).expect("plan");
+        let ctx = Context::create();
+        let (module, stats) = build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
+        assert_eq!(stats.stubbed, 0, "unexpected stubs: {stats:?}");
+        let dir = std::env::temp_dir().join(format!(
+            "wasm2llvm-memtest-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let obj = dir.join("engine.o");
+        let triple = inkwell::targets::TargetMachine::get_default_triple()
+            .as_str()
+            .to_str()
+            .expect("host triple")
+            .to_string();
+        crate::emit::write_object(&module, &triple, 0, &obj).expect("object");
+        let addr_ty = if memory64 { "int64_t" } else { "int32_t" };
+        let driver = format!(
+            "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\
+             extern void *weblox_memory_base;\nextern uint64_t weblox_memory_len;\n\
+             {addr_ty} weblox_memory_grow({addr_ty} d) {{ (void)d; return -1; }}\n\
+             void weblox_init(void);\n\
+             static unsigned char *mem;\n\
+             {decls}\n\
+             int main(void) {{\n\
+               mem = calloc(1, 65536);\n\
+               weblox_memory_base = mem;\n\
+               weblox_memory_len = 65536;\n\
+               weblox_init();\n\
+               {body}\n\
+               return 0;\n\
+             }}\n",
+            decls = decls,
+            body = body,
+        );
+        let c_path = dir.join("driver.c");
+        std::fs::write(&c_path, &driver).expect("driver");
+        let exe = dir.join("gate");
+        let cc = Command::new("cc")
+            .args(["-O0", "-o"])
+            .arg(&exe)
+            .arg(&c_path)
+            .arg(&obj)
+            .arg("-lm")
+            .output()
+            .expect("cc runs");
+        assert!(
+            cc.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let out = Command::new(&exe).output().expect("gate runs");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "gate failed status {:?} stdout:\n{stdout}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        stdout
     }
 
     fn ir_and_stats(wat: &str) -> (String, BuildStats) {
@@ -2187,16 +2703,160 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_memory_op_stubs_and_counts() {
+    fn unsupported_simd_op_stubs_and_counts() {
         let (ir, stats) = ir_and_stats(
             r#"(module (memory 1)
-                  (func (export "load") (result i32)
-                    (i32.load (i32.const 0))))"#,
+                  (func (export "load") (result v128)
+                    (v128.load (i32.const 0))))"#,
         );
         assert_eq!(stats.translated, 0, "{stats:?}");
         assert_eq!(stats.stubbed, 1, "{stats:?}");
-        assert_eq!(stats.unsupported, vec![("I32Load".to_string(), 1)], "{stats:?}");
+        assert_eq!(stats.unsupported, vec![("V128Load".to_string(), 1)], "{stats:?}");
         assert!(ir.contains("unreachable"), "{ir}");
+    }
+
+    const MEM_WAT: &str = r#"(module (memory 1)
+          (func (export "ld8s") (param i32) (result i32) (i32.load8_s (local.get 0)))
+          (func (export "ld8u") (param i32) (result i32) (i32.load8_u (local.get 0)))
+          (func (export "ld16s") (param i32) (result i32) (i32.load16_s (local.get 0)))
+          (func (export "ld16u") (param i32) (result i32) (i32.load16_u (local.get 0)))
+          (func (export "ld32s64") (param i32) (result i64) (i64.load32_s (local.get 0)))
+          (func (export "unalign") (result i32) (i32.load offset=1 (i32.const 0)))
+          (func (export "roundtrip") (param i32 i64) (result i64)
+            (i64.store (local.get 0) (local.get 1)) (i64.load (local.get 0)))
+          (func (export "store8") (param i32 i32) (result i32)
+            (i32.store8 (local.get 0) (local.get 1)) (i32.load8_u (local.get 0)))
+          (func (export "f64rt") (param i32 f64) (result f64)
+            (f64.store (local.get 0) (local.get 1)) (f64.load (local.get 0))))"#;
+
+    #[test]
+    fn scalar_loads_and_stores_linked() {
+        let out = run_linked(
+            MEM_WAT,
+            false,
+            "int32_t ld8s(int32_t); int32_t ld8u(int32_t);\n\
+             int32_t ld16s(int32_t); int32_t ld16u(int32_t);\n\
+             int64_t ld32s64(int32_t); int32_t unalign(void);\n\
+             int64_t roundtrip(int32_t, int64_t);\n\
+             int32_t store8(int32_t, int32_t); double f64rt(int32_t, double);",
+            r#"mem[0] = 0x80;
+               printf("ld8 %d %d\n", ld8s(0), ld8u(0));
+               mem[1] = 0xFF;
+               printf("ld16 %d %d\n", ld16s(0), ld16u(0));
+               mem[2] = 0x7F; mem[3] = 0xFF; mem[4] = 0x11;
+               printf("ld32 %lld unalign %d\n", (long long)ld32s64(0), unalign());
+               { int64_t rt = roundtrip(16, -42);
+                 printf("rt %lld %d\n", (long long)rt, (int)mem[16]); }
+               printf("store8 %d\n", store8(32, 0x1AB));
+               { double d = f64rt(40, 1.5); uint64_t bits; memcpy(&bits, &d, 8);
+                 printf("f64 %llx\n", (unsigned long long)bits); }"#,
+        );
+        let expected = format!(
+            "ld8 -128 128\nld16 -128 {}\nld32 {} unalign {}\nrt -42 214\nstore8 171\nf64 {:x}\n",
+            0xFF80,
+            0xFF7FFF80u32 as i32 as i64,
+            0x11FF7FFFu32 as i32,
+            1.5f64.to_bits(),
+        );
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn memory_size_and_grow_forwarding() {
+        const WAT: &str = r#"(module (memory 2)
+              (func (export "size") (result i32) (memory.size))
+              (func (export "grow") (param i32) (result i32)
+                (memory.grow (local.get 0))))"#;
+        let out = run_linked(
+            WAT,
+            false,
+            "int32_t size(void); int32_t grow(int32_t);",
+            "printf(\"size %d grow %d\\n\", size(), grow(1));",
+        );
+        assert_eq!(out, "size 1 grow -1\n"); // grow: host failure forwarded
+    }
+
+    #[test]
+    fn bulk_fill_and_copy_linked() {
+        const WAT: &str = r#"(module (memory 1)
+              (func (export "fill") (param i32 i32 i32) (result i32)
+                (memory.fill (local.get 0) (local.get 1) (local.get 2))
+                (i32.load8_u (i32.add (local.get 0) (i32.const 1))))
+              (func (export "copy") (param i32 i32 i32) (result i32)
+                (memory.copy (local.get 0) (local.get 1) (local.get 2))
+                (i32.load (local.get 0))))"#;
+        let out = run_linked(
+            WAT,
+            false,
+            "int32_t fill(int32_t, int32_t, int32_t);\n\
+             int32_t copy(int32_t, int32_t, int32_t);",
+            r#"{ int32_t r = fill(100, 0x1EF, 10);
+                 printf("fill %d %d %d\n", r, (int)mem[100], (int)mem[110]); }
+               memcpy(mem, "abcd", 4);
+               printf("copy %d %.4s\n", copy(1, 0, 3), mem);"#,
+        );
+        // copy() loads at its dest argument (1): bytes 61 62 63 00.
+        assert_eq!(
+            out,
+            format!("fill 239 239 0\ncopy {} aabc\n", 0x0063_6261i32)
+        );
+    }
+
+    #[test]
+    fn bulk_init_drop_and_active_lengths_linked() {
+        const WAT: &str = r#"(module (memory 1)
+              (data $seg "hello")
+              (data (i32.const 0) "zz")
+              (func (export "seq") (result i32)
+                (memory.init $seg (i32.const 100) (i32.const 1) (i32.const 3))
+                (data.drop $seg)
+                (memory.init $seg (i32.const 200) (i32.const 0) (i32.const 0))
+                (i32.add (i32.load8_u (i32.const 100))
+                         (i32.load8_u (i32.const 200)))))"#;
+        let out = run_linked(
+            WAT,
+            false,
+            "int32_t seq(void);",
+            "mem[200] = 2; printf(\"seq %d %.3s\\n\", seq(), mem + 100);",
+        );
+        assert_eq!(out, format!("seq {} ell\n", b'e' as i32 + 2));
+        // Static length table: passive 5, active already dropped (0).
+        let (ir, _stats) = ir_and_stats(WAT);
+        assert!(ir.contains("[2 x i64] [i64 5, i64 0]"), "{ir}");
+    }
+
+    #[test]
+    fn memory64_load_and_size_linked() {
+        const WAT: &str = r#"(module (memory i64 1)
+              (func (export "ld") (param i64) (result i32) (i32.load (local.get 0)))
+              (func (export "size") (result i64) (memory.size)))"#;
+        let out = run_linked(
+            WAT,
+            true,
+            "int32_t ld(int64_t); int64_t size(void);",
+            r#"{ int32_t v = 0x12345678; memcpy(mem + 8, &v, 4); }
+               printf("ld %d size %lld\n", ld(8), (long long)size());"#,
+        );
+        assert_eq!(out, format!("ld {} size 1\n", 0x1234_5678));
+    }
+
+    #[test]
+    fn memory_ops_emit_bounds_checks_and_bulk_intrinsics() {
+        let (ir, stats) = ir_and_stats(
+            r#"(module (memory 1)
+                  (func (export "f") (param i32) (result i32)
+                    (i32.load (local.get 0)))
+                  (func (export "g") (param i32 i32 i32)
+                    (memory.copy (local.get 0) (local.get 1) (local.get 2))
+                    (memory.fill (local.get 0) (local.get 1) (local.get 2))))"#,
+        );
+        assert_eq!(stats.translated, 2, "{stats:?}");
+        assert!(ir.contains("@weblox_memory_len"), "{ir}");
+        assert!(ir.contains("declare i32 @weblox_memory_grow(i32)"), "{ir}");
+        assert!(ir.contains("mem.trap"), "{ir}");
+        assert!(ir.contains("align 1"), "{ir}");
+        assert!(ir.contains("@llvm.memmove"), "{ir}");
+        assert!(ir.contains("@llvm.memset"), "{ir}");
     }
 
     #[test]

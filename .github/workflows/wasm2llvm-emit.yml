@@ -1,8 +1,8 @@
 name: wasm2llvm-emit
 
-# Milestone 1+2 gate: inkwell emission (tools/wasm2llvm) —
-# skeleton plus translated numeric/control bodies; bodies with
-# still-unsupported operators keep counted trapping stubs.
+# Milestone 1+2+3 gate: inkwell emission (tools/wasm2llvm) —
+# skeleton plus translated numeric/control/memory bodies; bodies
+# with still-unsupported operators keep counted trapping stubs.
 # Fixture tests run on LLVM 19 (local dev version) and LLVM 23
 # (the Wasmer-bake-off version, feature-selectable in one crate).
 # The llvm19 job then emits the pinned module, proves the object's
@@ -112,16 +112,20 @@ jobs:
           print(f"manifest func imports: {nimports}")
           print(f"object undefined: {len(undef)}")
           # Permitted extras beyond the 348 imports: memcpy (active
-          # data segments) and the libm functions LLVM lowers
-          # llvm.ceil/floor/trunc/rint to at the baseline triple
-          # (run 48345574821 showed exactly ceil, ceilf, floor,
-          # floorf, rintf, trunc). The host links libm regardless.
-          allowed_extra = {"memcpy", "ceil", "ceilf", "floor", "floorf",
-                           "trunc", "truncf", "rint", "rintf"}
+          # data segments + memory.init), memmove/memset (bulk ops
+          # via the llvm.memmove/memset intrinsics), the libm
+          # functions LLVM lowers llvm.ceil/floor/trunc/rint to at
+          # the baseline triple (run 48345574821 showed exactly
+          # ceil, ceilf, floor, floorf, rintf, trunc), and the host
+          # memory-grow function (milestone 3; defined by the stub
+          # host in the link gate). The host links libm regardless.
+          allowed_extra = {"memcpy", "memmove", "memset", "ceil", "ceilf",
+                           "floor", "floorf", "trunc", "truncf", "rint",
+                           "rintf", "weblox_memory_grow"}
           missing = expected - undef
           extra = undef - expected - allowed_extra
           ok = not missing and not extra
-          for sym in ("weblox_memory_base", "weblox_init", "weblox_import_refs"):
+          for sym in ("weblox_memory_base", "weblox_memory_len", "weblox_init", "weblox_import_refs"):
               if sym not in defined:
                   print(f"MISSING defined symbol: {sym}")
                   ok = False

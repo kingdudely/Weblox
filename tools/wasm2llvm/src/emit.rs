@@ -1,4 +1,4 @@
-//! Skeleton + milestone-2 body emission over inkwell.
+//! Skeleton + milestone-2/3 body emission over inkwell.
 //!
 //! Shape (see `docs/WASM2LLVM.md`): pure wasm signatures (no vmctx,
 //! no hidden arguments) except multi-result functions, which return
@@ -10,10 +10,21 @@
 //! defined (null) in the engine object that the host declares
 //! `extern` and assigns its mapping to before `weblox_init`.
 //! Defined functions are internal (`weblox_f<index>`): milestone 2
-//! translates numeric/control bodies for real (see `body.rs`); a
-//! body containing an unsupported operator keeps its trapping
-//! stub and is counted in `BuildStats`. Export wrappers forward
-//! to the real body/import.
+//! translates numeric/control bodies for real and milestone 3 adds
+//! checked scalar loads/stores plus the bulk-memory operators (see
+//! `body.rs`); a body containing an unsupported operator keeps its
+//! trapping stub and is counted in `BuildStats`. Export wrappers
+//! forward to the real body/import.
+//!
+//! Host memory contract (milestone 3): besides `weblox_memory_base`
+//! the host assigns `weblox_memory_len` (current length in *bytes*,
+//! engine-defined `u64` defined alongside the base) before
+//! `weblox_init`. `memory.grow` calls the host function
+//! `weblox_memory_grow(delta_pages) -> prev_pages | -1` (address
+//! type follows the memory's index type); a successful grow must
+//! update base/len before returning, a failed one must leave both
+//! unchanged. Bounds checks read the len variable, so no call is
+//! needed per access.
 //!
 //! Two scaffolds make the link gate meaningful before real call
 //! sites exist:
@@ -31,9 +42,10 @@
 //! `weblox_init` performs the active-data `memcpy`s and calls the
 //! start function. Table contents are a static initializer composed
 //! from the table init expression plus active elem segments, so
-//! init needs no per-element stores. (No out-of-bounds traps yet —
-//! milestone 3 adds checked memory ops; milestone-1 init trusts the
-//! module the way the census/plan parser already does.)
+//! init needs no per-element stores. Active data segments start
+//! (statically) with length 0 in `weblox_data_len`, their dropped
+//! post-instantiation state; passive lengths are the segment sizes
+//! until `data.drop` stores 0.
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
@@ -285,6 +297,38 @@ fn build_module_inner<'ctx>(
         None
     };
 
+    // Memory length in bytes (engine-defined, host-assigned like
+    // the base) and the host grow function. Bounds checks load
+    // the len variable; `memory.grow` forwards to the host.
+    let memory64 = plan.memory.as_ref().is_some_and(|m| m.ty.memory64);
+    let mem_len: Option<GlobalValue<'ctx>> = if plan.memory.is_some() {
+        reserved.insert("weblox_memory_len".to_string());
+        let g = module.add_global(ctx.i64_type(), None, "weblox_memory_len");
+        g.set_initializer(&ctx.i64_type().const_zero());
+        Some(g)
+    } else {
+        None
+    };
+    let mem_grow: Option<FunctionValue<'ctx>> = if plan.memory.is_some() {
+        reserved.insert("weblox_memory_grow".to_string());
+        let addr_ty: BasicTypeEnum<'ctx> = if memory64 {
+            ctx.i64_type().into()
+        } else {
+            ctx.i32_type().into()
+        };
+        let ty = match addr_ty {
+            BasicTypeEnum::IntType(t) => t.fn_type(&[t.into()], false),
+            _ => unreachable!(),
+        };
+        Some(module.add_function(
+            "weblox_memory_grow",
+            ty,
+            Some(Linkage::External),
+        ))
+    } else {
+        None
+    };
+
     // Functions: imports external, defined internal trapping stubs.
     let mut funcs: Vec<FunctionValue<'ctx>> = Vec::with_capacity(plan.func_type_indices.len());
     for imp in &plan.imports {
@@ -402,6 +446,58 @@ fn build_module_inner<'ctx>(
         blobs.push(Some(gv));
     }
 
+    // Segment-length table for memory.init/data.drop: passive
+    // segments start at their byte length, active segments at 0
+    // (already dropped once weblox_init copies them). One pointer
+    // per segment, with a dummy byte backing empty segments so
+    // zero-length copies use a valid pointer.
+    let mut data_ptrs: Vec<PointerValue<'ctx>> = Vec::with_capacity(plan.data.len());
+    let mut data_len_global: Option<GlobalValue<'ctx>> = None;
+    if !plan.data.is_empty() {
+        let mut dummy: Option<PointerValue<'ctx>> = None;
+        for blob in &blobs {
+            match blob {
+                Some(gv) => data_ptrs.push(gv.as_pointer_value()),
+                None => {
+                    let d = *dummy.get_or_insert_with(|| {
+                        reserved.insert("weblox_data_empty".to_string());
+                        let gv = module.add_global(ctx.i8_type(), None, "weblox_data_empty");
+                        gv.set_linkage(Linkage::Internal);
+                        gv.set_constant(true);
+                        gv.set_initializer(&ctx.i8_type().const_zero());
+                        gv.as_pointer_value()
+                    });
+                    data_ptrs.push(d);
+                }
+            }
+        }
+        reserved.insert("weblox_data_len".to_string());
+        let n = plan.data.len() as u32;
+        let lens: Vec<_> = plan
+            .data
+            .iter()
+            .map(|seg| {
+                let len = match &seg.kind {
+                    DataSegKind::Active { .. } => 0u64,
+                    DataSegKind::Passive => seg.bytes.len() as u64,
+                };
+                ctx.i64_type().const_int(len, false)
+            })
+            .collect();
+        let gv = module.add_global(ctx.i64_type().array_type(n), None, "weblox_data_len");
+        gv.set_linkage(Linkage::Internal);
+        gv.set_alignment(8);
+        gv.set_initializer(&ctx.i64_type().const_array(&lens));
+        data_len_global = Some(gv);
+    }
+    let mem_ctx = body::MemoryCtx {
+        base: mem_base,
+        len: mem_len,
+        grow: mem_grow,
+        data_len: data_len_global,
+        data_ptrs: data_ptrs.clone(),
+    };
+
     // Import-reference scaffold (see module docs).
     {
         let mut entries: Vec<PointerValue<'ctx>> = Vec::new();
@@ -421,7 +517,7 @@ fn build_module_inner<'ctx>(
         }
     }
 
-    // Defined function bodies (milestone 2): translate supported
+    // Defined function bodies (milestones 2–3): translate supported
     // bodies for real; unsupported ones keep a trapping stub and
     // are counted. `bodies = None` is the milestone-1 skeleton
     // path (all stubs).
@@ -448,7 +544,7 @@ fn build_module_inner<'ctx>(
                         stats.stubbed += 1;
                     }
                     None => match body::translate_function(
-                        ctx, &module, f, &sig, body, plan, &funcs, &globals,
+                        ctx, &module, f, &sig, body, plan, &funcs, &globals, &mem_ctx,
                     ) {
                         // Per-function verify: a dominance/phi bug in
                         // one body must not fail the whole module —
@@ -688,7 +784,7 @@ pub fn emit_skeleton_file(
         .filter(|d| matches!(d.kind, DataSegKind::Active { .. }))
         .count();
     let mut out = String::new();
-    out.push_str("module weblox (milestone-2 bodies)\n");
+    out.push_str("module weblox (milestone-3 bodies)\n");
     out.push_str(&format!("triple {triple_ref}\n"));
     out.push_str(&format!("imports_func {func_imports}\n"));
     out.push_str(&format!("defined_funcs_translated {}\n", stats.translated));
@@ -750,6 +846,10 @@ mod tests {
         assert!(ir.contains("call i32 @weblox_f2("), "{ir}");
         // memory base variable + imported-memory scaffold slots
         assert!(ir.contains("@weblox_memory_base = global ptr null"), "{ir}");
+        assert!(ir.contains("@weblox_memory_len = global i64 0"), "{ir}");
+        assert!(ir.contains("declare i32 @weblox_memory_grow(i32)"), "{ir}");
+        // data length table: active segment dropped (0), passive "bye" (3)
+        assert!(ir.contains("[2 x i64] [i64 0, i64 3]"), "{ir}");
         assert!(ir.contains("@weblox_import_refs"), "{ir}");
         // global initializer and data blobs
         assert!(ir.contains("global i32 3"), "{ir}");

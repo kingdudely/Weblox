@@ -1,10 +1,11 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–2 are
+Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–3 are
 implemented**: `tools/wasm2llvm` (this repo) contains the census +
-signature-manifest tool, the inkwell skeleton emitter, and
-numeric/control body translation described below (bodies using
-still-unsupported operators keep counted trapping stubs).
+signature-manifest tool, the inkwell skeleton emitter,
+numeric/control body translation, and checked memory/bulk-memory
+translation described below (bodies using still-unsupported
+operators keep counted trapping stubs).
 This file records the plan, the source locations and the
 measured facts that bound it, so the work can start without repeating the
 survey. Numbers are measured in this repository unless marked *estimate* or
@@ -223,15 +224,15 @@ Skeleton ABI choices, now fixed by fixtures:
   start function. Table contents are a static initializer composed
   from the table init expression + active elem segments — no
   per-element stores in init. Passive data blobs are internal
-  constant globals (milestone 3's segment table will reference
-  them; until then the backend may drop unreferenced ones).
+  constant globals, referenced by milestone 3's segment table
+  (below) so the backend keeps them.
 - `weblox_import_refs` scaffold: an external array taking the
   address of every imported function (+ the memory-base variable).
   Without it, declaration-only imports emit no relocations and the
   link gate would pass vacuously. It is removed when real call
   sites (milestone 2+) reference imports directly.
 - Object emission at opt level 0 (`RelocMode::PIC`); full O3 is
-  milestone 9. No bounds traps yet (milestone 3).
+  milestone 9. Bounds traps arrived with milestone 3 (below).
 
 Gate (`.github/workflows/wasm2llvm-emit.yml`, `llvm19-gate` job):
 fixture tests on LLVM 19 *and* 23, pinned-module skeleton object,
@@ -264,8 +265,9 @@ direct `call` (multi-result struct results extracted), `br_table`,
 body (or import) instead of trapping.
 
 Unsupported-operator policy: a pre-scan (`first_unsupported_op`)
-runs before any emission; a body containing one (memory ops →
-milestone 3, `call_indirect` → 4, SIMD → 5, atomics → 6, EH → 8)
+runs before any emission; a body containing one (`call_indirect`
+→ 4, SIMD → 5, atomics → 6, EH → 8; memory ops landed in
+milestone 3 below)
 keeps its trapping stub and is counted in the emit stats as
 `stubbed_unsupported <op> <count>` (first unsupported op per
 function). A mid-translation error deletes partial blocks and
@@ -290,6 +292,65 @@ measured counts/timings in [`FINDINGS.md`](FINDINGS.md)). The
 `memcpy` plus the libm names LLVM lowers `llvm.ceil/floor/trunc/
 rint` to at the baseline triple (measured on the pinned module:
 `ceil, ceilf, floor, floorf, rintf, trunc`).
+
+## Milestone 3 memory (implemented 2026-12-09)
+
+Scalar loads/stores (all widths, sign/zero-extending) and the
+bulk operators (`memory.size/grow/copy/fill/init`, `data.drop`)
+translate on memory 0, for both memory32 and memory64 index
+types (the address is zero-extended to i64 for the pointer
+arithmetic; sub-word stores truncate, float accesses load/store
+the float type directly).
+
+Host contract, fixed by the linked-object fixtures:
+
+- `weblox_memory_len` (bytes) joins `weblox_memory_base` as an
+  engine-defined variable the host assigns before `weblox_init`.
+  Bounds checks load it per access — no host call on the hot
+  path, and the optimizer can hoist the load until a grow/call
+  may clobber it.
+- `memory.grow` forwards to the host `weblox_memory_grow`
+  (address-typed pages in/out, `-1` on failure). A successful
+  grow must update base/len before returning; a failed one
+  leaves both unchanged. The stub-host generator emits a
+  failing grow so link gates resolve it.
+- `weblox_data_len` is an internal `i64` array with one entry
+  per data segment: passive segments start at their byte
+  length, active segments at 0 (their dropped post-init state;
+  `weblox_init`'s copies then need no length fixups).
+  `data.drop` stores 0; `memory.init` checks against the
+  current entry. Empty segments point at a dummy byte so
+  zero-length copies use a valid pointer.
+
+Checks are explicit and overflow-free (`len <= limit &&
+addr <= limit - len` in u64, checked *before* any copy for the
+bulk ops, which then run as `llvm.memcpy/memmove/memset` with
+alignment 1). The trap block calls `llvm.trap` before
+`unreachable` — measured locally (2026-12-09): a bare
+`unreachable` block emitted at O0 falls through padding and
+segfaulted at a random address (exit 139); with `llvm.trap` the
+same out-of-bounds load dies with SIGILL (exit 132). Access
+alignment is set to 1: wasm permits unaligned accesses
+regardless of the memarg hint, so the hint must not be promised
+to the optimizer. Guard-page elision of the checks is
+milestone-9 work; until then the checks are the semantics.
+
+Fixture note (measured): MCJIT bakes defined-global addresses
+at finalize time, so `add_global_mapping` cannot redirect
+`weblox_memory_base/len` for JIT tests (`memory.size` read the
+JIT's own zero). Memory fixtures therefore use a linked-object
+harness instead — emit a real `.o`, link a small C driver
+implementing the host contract, run it, assert on stdout. This
+is slower per test (~cc invocation) but exercises the exact
+host ABI the real host will use. 35 fixture tests total under
+`llvm19` (6 new memory tests: scalar loads/stores incl.
+unaligned + sign extension, size/grow forwarding, fill/copy
+overlap, init/drop/active lengths, memory64, bounds-check IR).
+
+Still unsupported in this area: atomic loads/stores/RMWs
+(milestone 6), SIMD memory ops (milestone 5), multi-memory and
+GC-array memarg targets (stubbed by name via the pre-scan's
+memory-index guard).
 
 ## Work order
 

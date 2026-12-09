@@ -1,9 +1,10 @@
 # tools/wasm2llvm
 
 Our own direct WebAssembly → LLVM translator for Weblox. Status:
-**milestones 0–2 implemented 2026-12-09**: census/manifest, the
-inkwell skeleton emitter, and numeric/control body translation
-(bodies with still-unsupported operators keep counted stubs).
+**milestones 0–3 implemented 2026-12-09**: census/manifest, the
+inkwell skeleton emitter, numeric/control body translation, and
+checked memory/bulk-memory translation (bodies with
+still-unsupported operators keep counted stubs).
 Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
 `docs/FINDINGS.md` for measured numbers. This file is the entry point
 for humans and other AIs starting here.
@@ -86,7 +87,23 @@ build). Reproduce with
    div/rem-by-zero and trapping float→int conversions lower to
    LLVM poison semantics pending explicit trap checks.
    29 fixture tests, incl. JIT-executed control-flow cases.
-3. Memory loads/stores + bulk ops + host size/grow symbols.
+3. **Memory loads/stores + bulk ops (done).** All scalar
+   load/store widths (sign/zero-extend, unaligned-safe align 1),
+   `memory.size/grow/copy/fill/init` + `data.drop` on memory 0
+   (32- and 64-bit index types). Host assigns
+   `weblox_memory_base` + `weblox_memory_len` (bytes) before
+   `weblox_init`; `memory.grow` forwards to host
+   `weblox_memory_grow` (updated base/len on success). Every
+   access is range-checked (`len <= limit && addr <= limit-len`)
+   against the len variable, traps via `llvm.trap` (bare
+   `unreachable` measured to fall through padding at O0);
+   bulk ops check before copying and lower to
+   `llvm.memcpy/memmove/memset`. `weblox_data_len[i64]` tracks
+   segment lengths (active segments start dropped at 0).
+   Memory fixtures use a linked-object C-driver harness —
+   MCJIT ignores `add_global_mapping` for defined globals
+   (measured), so JIT tests cannot set the engine variables.
+   35 fixture tests under llvm19.
 4. Tables + `call_indirect` (bounds + structural type-id check).
 5. SIMD subset from the census. 6. Atomics. 7. Tail calls.
 8. EH (`try_table`/`throw` → native landing pads; DWARF first, COFF
