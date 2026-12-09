@@ -576,8 +576,15 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
     fn do_br(&mut self, depth: u32) -> TxResult<()> {
         let idx = self.frame_index(depth)?;
         let target = self.record_branch(idx)?;
-        let base = self.frames[idx].base_height;
         Self::map(self.builder.build_unconditional_branch(target))?;
+        // Truncate only to the innermost frame's base, not the
+        // target's: values below intermediate frames may still be
+        // live on paths merging at those frames (the target's own
+        // End truncates to the target base when it resolves).
+        // Measured on the pinned module (func 112922): a `br` to
+        // an outer block inside three nested blocks destroyed a
+        // value sitting below them, underflowing later merges.
+        let base = self.frames.last().map(|f| f.base_height).unwrap_or(0);
         self.stack.truncate(base);
         self.unreachable = true;
         Ok(())
@@ -589,7 +596,15 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         let target = self.frames[0].branch_bb;
         self.frames[0].merge_preds.push((from, vals));
         Self::map(self.builder.build_unconditional_branch(target))?;
-        self.stack.clear();
+        // Truncate only to the innermost frame's base (like
+        // `unreachable`), NOT clear: values below that frame may
+        // still be live on another path merging at an enclosing
+        // frame (measured on the pinned module: a value computed
+        // before an `if` whose then-branch returns was lost,
+        // underflowing the merge). Enclosing Ends truncate to
+        // their own bases as they resolve.
+        let base = self.frames.last().map(|f| f.base_height).unwrap_or(0);
+        self.stack.truncate(base);
         self.unreachable = true;
         Ok(())
     }
@@ -2626,6 +2641,49 @@ mod tests {
                 assert_eq!(f(2), 30);
                 assert_eq!(f(9), 99);
                 assert_eq!(f(-1), 99);
+            },
+        );
+    }
+
+    #[test]
+    fn return_inside_if_preserves_values_below_frame() {
+        // Regression (pinned-module func 146746 pattern): a value
+        // computed before an `if` is still live after it on the
+        // not-taken path, while the taken path returns early.
+        // do_return used to clear the whole operand stack.
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (local.get 0) (local.get 0)
+                  (if (then (i32.const 5) (return)))
+                  (i32.const 1) (i32.add)))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(41), 5); // taken path: early return
+                assert_eq!(f(0), 1); // skipped path: v1 (0) + 1
+            },
+        );
+    }
+
+    #[test]
+    fn br_to_outer_preserves_below_frame_values() {
+        // Regression (pinned-module func 112922 pattern): a value
+        // below inner frames must survive a `br` to an outer
+        // block on one path when another path merges at the
+        // inner frames and still needs that value.
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (block $b (result i32)
+                    (i32.const 10)
+                    (block $c (result i32)
+                      (block $e
+                        (br_if $e (local.get 0))
+                        (br $b (i32.const 99)))
+                      (i32.const 1)
+                      (i32.add)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(1), 11); // br_if path: x (10) + 1 survives
+                assert_eq!(f(0), 99); // fallthrough path: br to outer
             },
         );
     }
