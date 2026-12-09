@@ -1,11 +1,12 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–3 are
+Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–4 are
 implemented**: `tools/wasm2llvm` (this repo) contains the census +
 signature-manifest tool, the inkwell skeleton emitter,
-numeric/control body translation, and checked memory/bulk-memory
-translation described below (bodies using still-unsupported
-operators keep counted trapping stubs).
+numeric/control body translation, checked memory/bulk-memory
+translation, and tables + `call_indirect` described below
+(bodies using still-unsupported operators keep counted
+trapping stubs).
 This file records the plan, the source locations and the
 measured facts that bound it, so the work can start without repeating the
 survey. Numbers are measured in this repository unless marked *estimate* or
@@ -265,9 +266,9 @@ direct `call` (multi-result struct results extracted), `br_table`,
 body (or import) instead of trapping.
 
 Unsupported-operator policy: a pre-scan (`first_unsupported_op`)
-runs before any emission; a body containing one (`call_indirect`
-→ 4, SIMD → 5, atomics → 6, EH → 8; memory ops landed in
-milestone 3 below)
+runs before any emission; a body containing one (SIMD → 5,
+atomics → 6, EH → 8; memory ops landed in milestone 3 and
+tables/`call_indirect` in milestone 4, both below)
 keeps its trapping stub and is counted in the emit stats as
 `stubbed_unsupported <op> <count>` (first unsupported op per
 function). A mid-translation error deletes partial blocks and
@@ -357,6 +358,54 @@ Still unsupported in this area: atomic loads/stores/RMWs
 (milestone 6), SIMD memory ops (milestone 5), multi-memory and
 GC-array memarg targets (stubbed by name via the pre-scan's
 memory-index guard).
+
+## Milestone 4 tables + call_indirect (implemented 2026-12-09)
+
+A funcref is a pointer to a per-function descriptor
+`weblox_desc<index>` holding `{ fn_ptr, canonical_type_id }`.
+Canonical ids dedup structurally identical signatures in the
+type section, so the `call_indirect` check is structural
+(fixture-measured: same signature under two type indices
+matches; the pinned module's 904 types canonicalize too).
+Descriptors were chosen over a parallel per-table type array
+because a runtime `table.set`/`fill`/`grow` value carries its
+type id with it — a parallel array cannot recover the type
+of an arbitrary funcref operand.
+
+`call_indirect` sequence: pop index + args, bounds-check the
+index against `weblox_table<i>_len` (i64, initial = table
+initial size), load the descriptor, trap on null, load +
+compare the canonical type id, then `call` the descriptor's
+function pointer with the call site's LLVM function type.
+Traps use the milestone-3 `llvm.trap` blocks. Tables are
+mutable descriptor arrays sized to their declared maximum
+when bounded (16M cap) else their initial size;
+`table.get/set/size/fill/copy/init`, `elem.drop` and bounded
+`table.grow` translate (copy/init as `llvm.memmove`/
+`llvm.memcpy` over the pointer array after checking all
+ranges — `table.copy` overlap is memmove semantics, checked
+against Node; fill/grow fill via a counted loop). Unbounded
+`table.grow` stubs its containing function, counted like any
+unsupported operator. Passive elem segments get descriptor
+arrays and live lengths in `weblox_elem_len`; active and
+declared segments start dropped at 0 (Node-measured).
+`ref.func` returns the descriptor pointer, as do global and
+table/elem constant initializers.
+
+Pinned-module gate (CI run `48364745168`, both jobs green):
+87,511 translated (+11,290), zero `translate-error`, no
+`CallIndirect` stubs (asserted in the workflow), emit
+88.38 s / 5,291,372 KiB RSS / object 165,855,440 B,
+undefined still 359. The descriptor-per-function cost
+(156,642 globals, defined symbols 165,307 → 322,723) is the
+measured price; restricting descriptors to referenced
+functions is a recorded follow-up once emit cost matters
+more than the SIMD/atomics/EH milestones ahead of it.
+45 fixture tests under llvm19 (8 new: dispatch +
+duplicate-type canonicalization, multi-result indirect,
+table64, get/set/fill, memmove-overlap copy, init/drop,
+grow, and linked-object trap tests for null/OOB/type
+mismatch).
 
 ## Work order
 

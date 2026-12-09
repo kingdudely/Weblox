@@ -10,6 +10,57 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 4: 87,511 bodies translate; descriptors cost 88 s / 5.3 GiB RSS / 165.9 MB object (2026-12-09)
+
+Measured in Weblox CI run `48364745168` (both jobs green;
+pinned module sha256 `89741c54...`):
+
+- **Bodies: 87,511 translated (56.0%), 68,783 stubbed** —
+  exactly +11,290 over the post-fix milestone-3 count
+  (76,221). No `CallIndirect` line remains in the stub
+  histogram (the gate asserts its absence); of the 17,882
+  functions previously stubbed at their first `call_indirect`,
+  11,290 now translate fully and 6,592 stub at a later
+  unsupported operator (first-unsupported is now `TryTable`
+  33,008, then atomics/SIMD — milestones 5/6/8). Zero
+  `translate-error` fallbacks again.
+- **Emission: 88.38 s wall, 5,291,372 KiB peak RSS, object
+  165,855,440 B** (opt level 0; milestone 3 was 30.43 s /
+  3,950,204 KiB / 118,324,504 B). Defined symbols 322,723
+  (was 165,307): one descriptor global per function
+  (156,642) plus per-table/per-segment globals. Undefined
+  unchanged at **359**; link gate PASS.
+- **Design measured rather than assumed:** funcrefs are
+  pointers to per-function descriptors `{ fn_ptr,
+  canonical_type_id }` instead of the parallel type-id array
+  sketched earlier — a runtime `table.set`/`fill`/`grow`
+  value carries its type id in the descriptor, which a
+  parallel array cannot recover. Canonical ids dedup
+  structurally identical signatures (fixture: a function
+  declared with type $t2 called via an identical $t1).
+- Table model: mutable array sized to the declared maximum
+  when bounded (pinned table: maximum = initial = 162,735)
+  else initial size, 16M cap; `weblox_table<i>_len` tracks
+  the current length. `table.get/set/size/fill/copy/init`,
+  `elem.drop` and bounded `table.grow` translate; unbounded
+  grow stubs its containing function (counted). Passive
+  elem segments get descriptor arrays + live lengths;
+  active/declared segments start dropped at length 0 —
+  checked against Node's WebAssembly (init len>0 traps).
+  `table.copy` overlap is memmove semantics (checked on
+  Node too: dst>src overlap copies the originals).
+- Trap behavior is fixture-measured linked-object tests
+  (null slot, out-of-bounds index and type mismatch each
+  die from `llvm.trap` in a subprocess), on top of the JIT
+  dispatch/mutation tests. 45 fixture tests under llvm19
+  (8 new), clippy `-D warnings` clean on both feature sets.
+- Open cost item: descriptors are emitted for *every*
+  function (156,642), including ones no table/elem/global/
+  `ref.func` can reference. Restricting to referenced
+  functions needs a body scan for `ref.func` in the emitter;
+  revisit if emit time/object size becomes the bottleneck
+  (SIMD/atomics/EH milestones land first).
+
 ### wasm2llvm translate-error root cause: return/br stack truncation destroyed below-frame values; 90 → 0 (2026-12-09)
 
 Measured in Weblox CI run `48360151256` (both jobs green;

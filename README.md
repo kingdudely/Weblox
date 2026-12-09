@@ -213,7 +213,10 @@ here if it needs to be visible from the README).
   with SSA phis translate for real; bodies using memory/SIMD/EH ops
   still stub (counted) until their milestones. Milestone 3 followed:
   checked scalar loads/stores + bulk memory ops against the host's
-  `weblox_memory_base`/`weblox_memory_len` variables.
+  `weblox_memory_base`/`weblox_memory_len` variables. Milestone 4
+  added tables + checked `call_indirect` via per-function
+  descriptors `{fn_ptr, canonical_type_id}`: 87,511 bodies
+  translate (+11,290), zero translate-errors (run `48364745168`).
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

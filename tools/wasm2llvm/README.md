@@ -1,10 +1,11 @@
 # tools/wasm2llvm
 
 Our own direct WebAssembly → LLVM translator for Weblox. Status:
-**milestones 0–3 implemented 2026-12-09**: census/manifest, the
-inkwell skeleton emitter, numeric/control body translation, and
-checked memory/bulk-memory translation (bodies with
-still-unsupported operators keep counted stubs).
+**milestones 0–4 implemented 2026-12-09**: census/manifest, the
+inkwell skeleton emitter, numeric/control body translation,
+checked memory/bulk-memory translation, and tables +
+`call_indirect` (bodies with still-unsupported operators keep
+counted stubs).
 Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
 `docs/FINDINGS.md` for measured numbers. This file is the entry point
 for humans and other AIs starting here.
@@ -106,7 +107,18 @@ build). Reproduce with
    37 fixture tests under llvm19 (incl. the return/br
    below-frame-value regressions that took pinned-module
    translate-errors from 90 to 0 — see FINDINGS).
-4. Tables + `call_indirect` (bounds + structural type-id check).
+4. **Tables + `call_indirect` (done).** Funcrefs are pointers
+    to per-function descriptors `{ fn_ptr, canonical_type_id }`
+    (structural type ids dedup identical signatures), so
+    `call_indirect` checks bounds (per-table length variable) +
+    null + type id, then calls through the descriptor.
+    `table.get/set/size/fill/copy/init`, `elem.drop` and
+    bounded `table.grow` translate (unbounded grow stubs its
+    function); passive elem segments get live lengths,
+    active/declared start dropped. Pinned gate: 87,511
+    translated (+11,290), zero `translate-error`, emit
+    88.38 s / object 165,855,440 B — see FINDINGS. 45 fixture
+    tests under llvm19 (8 new, incl. linked trap tests).
 5. SIMD subset from the census. 6. Atomics. 7. Tail calls.
 8. EH (`try_table`/`throw` → native landing pads; DWARF first, COFF
    later — stock Wasmer panics on COFF, measured).
