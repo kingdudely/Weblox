@@ -285,7 +285,11 @@ loops with params/locals, block/if phis, `br_table`, early
 return merging, dead code, globals, multi-result calls, and the
 unsupported-stub path; the full pinned module runs only in CI
 (`wasm2llvm-emit.yml` asserts at least one translated body —
-measured counts/timings in [`FINDINGS.md`](FINDINGS.md)).
+measured counts/timings in [`FINDINGS.md`](FINDINGS.md)). The
+`nm` gate's permitted non-import undefined symbols are now
+`memcpy` plus the libm names LLVM lowers `llvm.ceil/floor/trunc/
+rint` to at the baseline triple (measured on the pinned module:
+`ceil, ceilf, floor, floorf, rintf, trunc`).
 
 ## Work order
 

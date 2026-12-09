@@ -111,8 +111,13 @@ jobs:
           defined = set(open("defined.txt").read().split())
           print(f"manifest func imports: {nimports}")
           print(f"object undefined: {len(undef)}")
-          # memcpy is the only permitted extra (active data segments).
-          allowed_extra = {"memcpy"}
+          # Permitted extras beyond the 348 imports: memcpy (active
+          # data segments) and the libm functions LLVM lowers
+          # llvm.ceil/floor/trunc/rint to at the baseline triple
+          # (run 48345574821 showed exactly ceil, ceilf, floor,
+          # floorf, rintf, trunc). The host links libm regardless.
+          allowed_extra = {"memcpy", "ceil", "ceilf", "floor", "floorf",
+                           "trunc", "truncf", "rint", "rintf"}
           missing = expected - undef
           extra = undef - expected - allowed_extra
           ok = not missing and not extra
@@ -134,7 +139,7 @@ jobs:
           set -euo pipefail
           bin=tools/wasm2llvm/target/release/wasm2llvm
           "$bin" stub-host "$RUNNER_TEMP/WebClient.wasm" stub-host.c
-          cc -O0 -o link-gate stub-host.c skeleton.o
+          cc -O0 -o link-gate stub-host.c skeleton.o -lm
           ./link-gate
           echo "link gate: executable built and ran (exit 0)"
 
