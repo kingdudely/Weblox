@@ -21,8 +21,11 @@ single-huge-function reason that blocks G2.**
 
 Since 2026-12-08 the direct route also has a compile number, and it changes the
 shape of the problem: **9 m 50 s at full O3, 10.0x faster than wasm2c + clang
-at `-O3`** (§2, measured on a 4-vCPU runner). What is left for it is runtime
-and licence, not compile time — see [Decision](#decision).
+at `-O3`** (§2, measured on a 4-vCPU runner). Since 2026-12-09 it also has an
+artifact measurement, which is the less convenient half: the native mode emits
+a 339 MB shared image that leaves 11 Wasmer runtime calls undefined and keeps
+all 348 imports in a vmctx table. What is left is a host ABI shim, turn cost
+and licence — see [Decision](#decision).
 
 ## 1. Nothing already transpiles this module to compilable Rust
 
@@ -64,6 +67,41 @@ One correction to an easy misreading: upstream **already fixed** the quadratic
 `unused_parens` lint that made large modules slow (0.5.0: 124 MB component
 587 s → 55 s of metadata work). Our 54-minute death happens *after* that fix, so
 waiting for that bug is not a route.
+
+### The import ABI is plain C, measured
+
+Read from the pinned module's type (1) and import (2) sections on 2026-12-09,
+by a reader that decodes those two sections and nothing else:
+
+| Property | Value |
+| --- | --- |
+| imported functions | **348** — 342 `env`, 6 `wasi_snapshot_preview1` |
+| results | 205 with none, 143 with exactly one, **zero with more than one** |
+| `funcref` / `externref` in an import signature | **zero** |
+| parameters per import | 0 to 14 |
+
+The "331 required host imports" quoted elsewhere in this file is wasm2rs's
+*required* subset (`wasm2rs --dump`); the section itself declares 348, and 342
+is also the number of `w2c_env_*` definitions the generated `WC.h` carries.
+
+That removes work from a native host rather than adding it:
+
+- **No multi-value boundary.** Nothing crosses into C with more than one
+  result, so no `sret`/struct-return lowering and no tuple types in the
+generated `imports.rs`. Multi-value *inside* the module is the translator's
+problem and never reaches the ABI: LLVM returns the aggregate, and only the C
+boundary sees one value. If a later pin adds one, a `#[repr(C)]` struct return
+already matches the platform C ABI — no new mechanism.
+- **No indirect imports.** No import takes or returns a function reference, so
+  the host never manufactures a table entry; every import is integers and
+  floats.
+- **No adapter layer in wasm2c.** Its names are the contract: `env.foo`
+  becomes `w2c_env_foo`, defined in Rust as `extern "C"`, resolved by the
+  linker; the six WASI ones are `w2c_wasi__snapshot__preview1_*`. `llvm-nm
+  --undefined-only` on that object lists them, so the host surface is
+  machine-checkable in CI. **That is a property of wasm2c, not of the module:**
+  a third-party AOT compiler can bind imports its own way, and Wasmer does —
+  measured below, it leaves none of these names undefined.
 
 ## 2. What does work: Wasmtime AOT, measured
 
@@ -188,6 +226,13 @@ source size, is what bounds this idea; the arithmetic and what it leaves
 unmeasured are in
 [the next section](#skipping-the-c-frontend-is-a-17-idea-and-the-floor-is-1025-s).
 
+**LLVM has no wasm frontend.** WebAssembly is one of LLVM's *targets*
+(`llvm/lib/Target/WebAssembly`, `llc -march=wasm32`): LLVM emits wasm from IR
+and cannot read a `.wasm`. Getting from wasm to LLVM IR needs a translator.
+(An MLIR dialect that would import wasm into LLVM IR was still an RFC in 2025,
+not upstream.) "wasm→LLVM front end" in this file always means that
+translator, never LLVM itself.
+
 A standalone `wasm2llvm` is not maintained: the repository under that name
 found on 2026-12-08 (`wildfluss/wasm2llvm`) was created in 2019, has 10 commits
 and 5 stars. The shipping version of the idea is **Wasmer's LLVM backend**
@@ -211,6 +256,31 @@ and its linked licence file are the authority, and they say BUSL-1.1.)
 shortcut either: assembly text still needs an assembler, and that is what
 Cranelift and Winch already are; current Binaryen builds `wasm2js`, not a
 native-assembly backend.
+
+**WAVM is the BSD-3 route, and its runtime switch does not do what its name
+suggests.** Checked 2026-12-09 against `github.com/WAVM/WAVM` (BSD-3-Clause,
+2,402 commits, 2.8k stars; last release `nightly/2026-04-05`, "Upgrade to LLVM
+21 and overhaul build/test infrastructure"; `Doc/Building.md` says LLVM 20
+minimum, with WAVM-LLVM — LLVM 21.x plus WAVM patches — recommended):
+
+- `wavm compile` "compiles it to one of several formats: unoptimized or
+  optimized LLVM IR, **a native object file**, or a WebAssembly file with
+  object code embedded in a custom section (`wavm.precompiled_object`)".
+  Emitting the object is a supported output, not a by-product.
+- Bounds checks are done with virtual memory and signal handlers, so a memory
+  access costs what an unchecked native access costs — the guard-page design
+  described above, already implemented.
+- **`-DWAVM_ENABLE_RUNTIME=OFF` is documented as "Disable runtime
+  (parse/validate only)"**, and `CMakeLists.txt` forces it off on 32-bit. It is
+  *not* a way to build an AOT compiler with the runtime stripped: it removes
+  the compiler with it. Getting a runtime-free object means compiling with the
+  runtime on and linking only the object, which is what the prior art does.
+- That prior art is the shape this project wants: `xxuejie/wavm-aot-generator`
+  and `mohanson/wasc` both take a `wavm compile` object and link it against a
+  generated C runtime; wasc's own documentation says the runtime part "in most
+  cases, it only needs to be used less than 50 lines of C code".
+- **Not measured here:** whether the 2026-04 WAVM compiles this module, and how
+  long it takes. The measurement that exists is Wasmer's (589.8 s, §above).
 
 **A fork does not remove the trade.** Emitting a plain object file instead of a
 `.cwasm` would have to supply what the runtime supplies — the 4 GiB shared
@@ -263,9 +333,12 @@ after codegen, so it also proves the module compiles.
 
 The GC-types risk did not materialise: the LLVM backend enables exceptions,
 relaxed SIMD, wide arithmetic and tail calls, and the 1.2 M-line
-`__wasm_call_ctors` compiles. What remains is that the artifact is a `.wasmu`
-loaded by `libwasmer`, so this route keeps a runtime unlike wasm2c's static
-archive — and the licence is BUSL-1.1.
+`__wasm_call_ctors` compiles. Default output is a `.wasmu` loaded by
+`libwasmer`; the native-artifact mode, measured 2026-12-09, replaces that with
+a 339 MB shared object that still leaves 11 Wasmer runtime calls undefined —
+[see below](#wasmer-emits-a-runtime-coupled-shared-image-not-a-linkable-object-2026-12-09-measured).
+Either way this route keeps a runtime unlike wasm2c's static archive, and the
+licence is BUSL-1.1.
 
 ### Skipping the C frontend is a 17% idea and the floor is 1,025 s
 
@@ -352,6 +425,67 @@ indirect-call checks and the linear memory are wasm semantics. wasm2c emits
 them inline; a runtime emits them out of line. GLUE 5 removes them in its
 trusted mode; Weblox keeps them.
 
+### Wasmer emits a runtime-coupled shared image, not a linkable object (2026-12-09, measured)
+
+The plan of record assumed one relocatable `.o` with the 348 imports as
+undefined C symbols. Wasmer's LLVM backend does not produce that. Measured on
+the pinned module, run `48302358201` in `workflow-tests`
+(`.github/workflows/wasm2llvm-gate.yml`), `experimental_artifact(true)`,
+`LLVMOptLevel::Aggressive`, 4 threads, nothing instantiated:
+
+| | value |
+| --- | --- |
+| wall | **672.5 s (11 m 13 s)** |
+| peak RSS | **6,346 MiB** |
+| artifact | **339,004,872 B**, `ELF 64-bit LSB shared object` (`DYN`), static-pie, with debug info |
+| defined dynamic symbols | 157,548 |
+| undefined dynamic symbols | **11** |
+| wasm import names among them | **none** |
+| `DT_NEEDED` | none |
+
+The 11: `wasmer_vm_raise_trap`, `wasmer_vm_memory32_copy`,
+`wasmer_vm_memory32_init`, `wasmer_vm_imported_memory32_fill`,
+`wasmer_vm_data_drop`, `wasmer_vm_alloc_exception`,
+`wasmer_vm_exception_into_exnref`, `wasmer_vm_read_exnref`,
+`wasmer_vm_throw`, `wasmer_eh_personality2`, `__gxx_personality_v0`.
+
+The reason is in the backend, not the flags: every function takes a `vmctx`
+pointer as its first argument, and an imported call is lowered as
+`vmctx[offsets.vmctx_vmfunction_import(function_index)]` → load
+`VMFunctionImport { body, vmctx }` → indirect call
+(`lib/compiler-llvm/src/translator/intrinsics.rs:1943`). The import name never
+becomes a symbol. Confirmed twice: a 10-line probe module importing `env.log`
+has no `log` symbol in its image, and the real module leaves none of its 348
+names undefined.
+
+Consequences, stated plainly:
+
+- **The link-time import check is gone.** A host cannot let the linker tell it
+  which of the 348 imports it forgot; it must fill a `VMContext` table of
+  `VMFunctionImport { body: extern "C" fn(env, ...), vmctx: env }` at Wasmer's
+  offsets and get every slot right. A null slot is a crash, not a link error.
+- **The host must implement 11 runtime calls, six of them exception-related**
+  (`alloc_exception`, `read_exnref`, `exception_into_exnref`, `throw`, plus
+  the two personality routines). The module carries two exception tags,
+  so this is not an unused corner. wasm2c covers the same feature with
+  `setjmp`/`longjmp` in `rt-shim.c` (53 lines); matching Wasmer's ABI means
+  reproducing its `VMExceptionRef` objects and unwinding protocol.
+- **The artifact is a shared image, not a `.o`.** `experimental_artifact`
+  links with the Wild linker as `-shared -Bsymbolic -z now -z relro`
+  (`lib/compiler/src/elf.rs`); `Module::serialize()` returns those ELF bytes.
+  A single relocatable object would require `ld -r` over the per-function
+  objects (the image exports 157,548 symbols; the per-function object count
+  was not recorded), which was not measured.
+- **The native path costs 14.0% more time and 2.03x more memory** than the
+  589.8 s / 3,118 MiB compile-only run: PIC and the small code model are forced
+  whenever the artifact is native (`LLVM::experimental_artifact` sets
+  `is_pic = true`), and the linked image is held in memory before it is
+  written.
+
+The last point matters for the decision: 9 m 50 s is the number for
+*compiling*, not for an artifact a host can link. The runtime-free shape still
+does not exist for this module.
+
 ## Decision
 
 **wasm2c still ships, but it is no longer the fastest route to LLVM-quality
@@ -362,7 +496,7 @@ the direct route now wins by an order of magnitude:
 | --- | --- | --- | --- | --- |
 | wasm2c + clang `-O3` (ships) | 1 h 38 m 13 s all-O3; **43 m 59 s** with `WC_0.c` at O0 | **70–72 us** median per turn, measured | none — a pinned archive for all six targets, O3 for three | **ship** |
 | wasm2rs → rustc | never reached codegen | unmeasured, and not faster by construction: same wasm semantics at the same opt level | G2: one 717k-line function and no splitter (`WASM2RS-SWITCH.md`) | **frozen** |
-| direct wasm→LLVM→native (Wasmer) | **589.8 s at Aggressive**, 4 threads, 3,118 MiB (run `48121335562`) | LLVM O3 from SSA, no C-ABI thunks; plausibly ≥ wasm2c, **unmeasured** | runtime gate not run; keeps `libwasmer`; licence **BUSL-1.1** | **leading candidate** |
+| direct wasm→LLVM→native (Wasmer) | **672.5 s** to a native artifact (11 m 13 s), 6,346 MiB, 4 threads (run `48302358201`); 589.8 s compile-only (run `48121335562`) | LLVM O3 from SSA; plausibly ≥ wasm2c, **unmeasured** | **output is a 339 MB `DYN` image with 11 undefined Wasmer runtime calls and imports in a vmctx table**; six of the 11 are its EH ABI; licence **BUSL-1.1** | **not a drop-in object** |
 | Wasmtime AOT (Cranelift), the measured reference | 130.4 s | ~14% behind LLVM upstream | `aarch64-pc-windows-msvc` panics `function too large`; 331 imports and a 4 GiB shared memory not yet brought up | reference only |
 
 Two rules follow from the numbers, not from taste:
@@ -375,17 +509,24 @@ Two rules follow from the numbers, not from taste:
   projects under that name link a support library, and one of them is a wasm2c
   variant; direct-to-machine-code means Cranelift (fast compile, ~14% behind
   LLVM) or Wasmer's LLVM backend (licence unresolved: 7.6.0 declares
-  `non-standard`, the repo is MIT). There is no third
-  thing that is native, O3-quality and runtime-free.
+  `non-standard`, the repo is MIT). There is no *turnkey* third thing that is
+  native, O3-quality and runtime-free — but the shape is not impossible, it is
+  unpackaged: WAVM already emits the native object, and `wasc` shows the ~50
+  lines of C that stand in for the runtime. What does not exist is a tool that
+  emits that object *and* the runtime part for you.
 
-**What is left, and where.** Two gates, neither of which the runner probe
+**What is left, and where.** Three gates, none of which the runner probe
 answers.
 
-1. **Turn cost.** Compile-only was measured; `engine_us_median` under Wasmer
+1. **Host ABI.** The native artifact needs 11 runtime calls (six of them
+   Wasmer's exception ABI) and a `VMContext` with 348 function slots at
+   Wasmer's offsets. Until that shim runs, the direct route compiles but does
+   not instantiate.
+2. **Turn cost.** Compile-only was measured; `engine_us_median` under Wasmer
    with the 331 imports and the 4 GiB shared memory is not. It needs the same
    `WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60` harness, and it is the only
    thing that can move this route above or below wasm2c's 70–72 us.
-2. **Licence.** BUSL-1.1 is source-available, not OSI open source. Shipping it
+3. **Licence.** BUSL-1.1 is source-available, not OSI open source. Shipping it
    needs a commercial licence, a self-built wasm→LLVM translator (inkwell and
    `llvm-sys` are MIT/Apache), or a decision to keep wasm2c.
 
@@ -478,3 +619,8 @@ workflow uses `[trusted=yes]`. In 7.6 the knobs are builder methods
 (`opt_level`, `num_threads(NonZero<usize>)`), the fields are private, and the
 engine is built with `wasmer_compiler::EngineBuilder` (`wasmer::EngineBuilder`
 is not re-exported).
+
+The native-artifact gate is `.github/workflows/wasm2llvm-gate.yml` in the same
+repo; run `48302358201` is the 672.5 s / 6,346 MiB / 339,004,872 B measurement
+and the 11-symbol undefined list. It also writes per-function `.o` files and
+pre/post-opt IR when a debug directory is passed.

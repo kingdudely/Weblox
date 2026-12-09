@@ -10,6 +10,72 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Wasmer's native artifact is a 339 MB shared image with vmctx imports (2026-12-09)
+
+Measured on `ubuntu-24.04` (4 vCPU / 16 GiB) in
+`github.com/kingdudely/workflow-tests` — run `48302358201`,
+`.github/workflows/wasm2llvm-gate.yml` plus `probe/llvm-probe` — compiling the
+pinned module with `wasmer-compiler-llvm` 7.6,
+`LLVMOptLevel::Aggressive`, 4 threads, `experimental_artifact(true)`:
+
+| | value |
+| --- | --- |
+| wall | **672.5 s (11 m 13 s)** |
+| peak RSS | **6,346 MiB** |
+| artifact | **339,004,872 B**, ELF 64-bit shared object (`DYN`), static-pie, with debug info |
+| defined dynamic symbols | 157,548 |
+| undefined dynamic symbols | **11** — `wasmer_vm_raise_trap`, `wasmer_vm_memory32_copy`/`_init`, `wasmer_vm_imported_memory32_fill`, `wasmer_vm_data_drop`, `wasmer_vm_alloc_exception`, `wasmer_vm_exception_into_exnref`, `wasmer_vm_read_exnref`, `wasmer_vm_throw`, `wasmer_eh_personality2`, `__gxx_personality_v0` |
+| wasm import names among them | **none** |
+| `DT_NEEDED` | none |
+
+So the 348 imports do not become C symbols: the backend loads each one from
+`vmctx[offsets.vmctx_vmfunction_import(i)]` as `VMFunctionImport { body,
+vmctx }` and calls it indirectly. A 10-line probe that imports `env.log`
+confirms it — no `log` symbol exists in its image. What a host must supply is
+11 Wasmer runtime calls (six of them its exception ABI, and the module has two
+exception tags) plus a `VMContext` with 348 slots at Wasmer's offsets; the
+linker can no longer catch a missing import. Native mode also forces PIC,
+which costs 14.0% wall and 2.03x peak RSS against the 589.8 s / 3,118 MiB
+compile-only run. The plan of record — one relocatable `.o`, plain C imports —
+is therefore not what this backend emits. See
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#wasmer-emits-a-runtime-coupled-shared-image-not-a-linkable-object-2026-12-09-measured).
+
+### The import surface is plain C: 348 functions, no multi-value, no references (2026-12-09)
+
+Decoded sections 1 (type) and 2 (import) of the pinned 104,059,139 B
+`WebClient.wasm` (`89741c54…`) with a reader that touches nothing else:
+
+| Property | Value |
+| --- | --- |
+| imported functions | **348** — 342 `env`, 6 `wasi_snapshot_preview1` |
+| results | 205 with none, 143 with one, **none with more than one** |
+| `funcref` / `externref` in an import signature | **none** |
+| parameters per import | 0 to 14 |
+
+The 331 quoted in earlier entries is wasm2rs's *required* subset, not the
+section count; 342 is the number of `w2c_env_*` definitions in `WC.h`. The
+consequence is that a native host needs no multi-value lowering, no struct
+returns, no indirect-import machinery and no adapter layer — `extern "C"`
+signatures are the entire contract on the wasm2c binding (`w2c_env_*`,
+`w2c_wasi__snapshot__preview1_*`), and `llvm-nm --undefined-only` on that
+object lists those names. It is not every compiler's binding: the Wasmer
+artifact above leaves none of them as symbols. See
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#the-import-abi-is-plain-c-measured).
+
+### WAVM's runtime switch means "parse/validate only", not "AOT without a runtime" (2026-12-09)
+
+Read 2026-12-09 in `github.com/WAVM/WAVM` (BSD-3-Clause; last release
+`nightly/2026-04-05` upgraded to LLVM 21, WAVM-LLVM recommended, LLVM 20
+minimum): `wavm compile` emits "unoptimized or optimized LLVM IR, a native
+object file, or a WebAssembly file with object code embedded in a custom
+section", and `-DWAVM_ENABLE_RUNTIME=OFF` is documented as "Disable runtime
+(parse/validate only)" — it removes the compiler too, so it is not a way to
+build an AOT-only binary. A runtime-free object means compiling with the
+runtime on and linking only the object, which is what `xxuejie/wavm-aot-generator`
+and `mohanson/wasc` do; wasc's runtime is "less than 50 lines of C code" in
+most cases. WAVM has not been run against this module. See
+[`PURE-RUST-ENGINE.md`](PURE-RUST-ENGINE.md#wavm-is-the-bsd-3-route-and-its-runtime-switch-does-not-do-what-its-name-suggests).
+
 ### wasm2llvm2native compiles the module in 9 m 50 s at full O3 (2026-12-08)
 
 Measured on `ubuntu-24.04` (4 vCPU / 16 GiB) in

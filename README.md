@@ -195,6 +195,33 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- **Wasmer's "native artifact" is a 339 MB shared image, not a linkable `.o` —
+  and the 348 imports are not symbols.** Measured 2026-12-09 on the pinned
+  module (run `48302358201`): 672.5 s, 6,346 MiB, `ELF ... shared object` of
+  339,004,872 B, 157,548 exported symbols, **11** undefined Wasmer runtime calls
+  and **zero** wasm import names. Imports load through a `vmctx` table, so a
+  host must fill 348 slots and implement 11 runtime calls (six are Wasmer's
+  exception ABI) instead of defining 348 `extern "C"` symbols; the linker can
+  no longer catch a missing import. Native mode also forces PIC: +14.0% wall
+  and 2.03x peak RSS over the 589.8 s compile-only run. See
+  [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#wasmer-emits-a-runtime-coupled-shared-image-not-a-linkable-object-2026-12-09-measured).
+- **The import surface fits a plain C ABI, so a native host needs no lowering.**
+  Decoded from the pinned module's type and import sections (2026-12-09): 348
+  imported functions (342 `env`, 6 WASI), 205 void and 143 returning one value,
+  **zero** multi-result and **zero** `funcref`/`externref` signatures, 0–14
+  parameters. That means no struct returns, no indirect imports and no adapter
+  layer — `extern "C"` signatures are the whole contract on the wasm2c binding
+  (`w2c_env_*`), and `llvm-nm --undefined-only` on that object lists them. This
+  is the module's wasm-side signature, not every compiler's binding: the Wasmer
+  artifact above leaves none of those names as symbols. See
+  [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#the-import-abi-is-plain-c-measured).
+- **WAVM emits a native object under BSD-3, but `WAVM_ENABLE_RUNTIME=OFF` means
+  "parse/validate only".** It disables the compiler with the runtime, so it is
+  not an AOT-without-runtime switch; a runtime-free object means compiling with
+  the runtime on and linking only the object, as `wavm-aot-generator` and `wasc`
+  do (wasc's replacement runtime is "less than 50 lines of C" in most cases).
+  WAVM 2026-04 has not been run against this module. See
+  [`docs/PURE-RUST-ENGINE.md`](docs/PURE-RUST-ENGINE.md#wavm-is-the-bsd-3-route-and-its-runtime-switch-does-not-do-what-its-name-suggests).
 - **wasm2llvm2native at full O3 compiles this module in 9 m 50 s — 10x faster
   than the C route at the same `-O3`.** Measured on a 4-vCPU `ubuntu-24.04`
   runner (`wasmer-compiler-llvm` 7.6, `LLVMOptLevel::Aggressive`): 589.8 s,
