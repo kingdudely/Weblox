@@ -427,6 +427,7 @@ fn build_module_inner<'ctx>(
     // path (all stubs).
     let mut stats = BuildStats::default();
     {
+        let mut verify_logged = 0u32;
         let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
         let defined = plan.defined_func_start..plan.func_type_indices.len() as u32;
         for idx in defined {
@@ -449,7 +450,21 @@ fn build_module_inner<'ctx>(
                     None => match body::translate_function(
                         ctx, &module, f, &sig, body, plan, &funcs, &globals,
                     ) {
-                        Ok(()) => stats.translated += 1,
+                        // Per-function verify: a dominance/phi bug in
+                        // one body must not fail the whole module —
+                        // stub it and count it (first few failures
+                        // print LLVM's message for diagnosis).
+                        Ok(()) if f.verify(false) => stats.translated += 1,
+                        Ok(()) => {
+                            if verify_logged < 3 {
+                                verify_logged += 1;
+                                eprintln!("wasm2llvm: func {idx} failed LLVM verify:");
+                                let _ = f.verify(true);
+                            }
+                            *unsupported.entry("translate-error".to_string()).or_insert(0) += 1;
+                            make_stub(ctx, &builder, f);
+                            stats.stubbed += 1;
+                        }
                         Err(e) => {
                             eprintln!("wasm2llvm: func {idx} translate fallback: {e}");
                             *unsupported.entry("translate-error".to_string()).or_insert(0) += 1;
