@@ -16,5 +16,10 @@
 //! memory64, multi-memory, or components) gets built.
 
 pub mod parse;
+pub mod plan;
+
+#[cfg(any(feature = "llvm19", feature = "llvm23"))]
+pub mod emit;
 
 pub use parse::{census, manifest, Census, ImportInfo, ModuleInfo};
+pub use plan::{parse_plan, render_plan_summary, render_stub_host, Plan};

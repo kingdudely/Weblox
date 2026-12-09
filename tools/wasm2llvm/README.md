@@ -1,8 +1,9 @@
 # tools/wasm2llvm
 
 Our own direct WebAssembly → LLVM translator for Weblox. Status:
-**milestone 0 (census) implemented 2026-12-09**; emission milestones
-next. Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
+**milestones 0–1 implemented 2026-12-09**: census/manifest plus the
+inkwell skeleton emitter (trapping stubs; real bodies next).
+Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
 `docs/FINDINGS.md` for measured numbers. This file is the entry point
 for humans and other AIs starting here.
 
@@ -17,16 +18,18 @@ for humans and other AIs starting here.
   can be extracted to its own repo later without restructuring.
 - Target shape (non-negotiable, see plan doc): pure wasm signatures,
   no vmctx/instance pointer, imports as direct `extern "C"` link-time
-  symbols (existing `w2c_env_*` names for `env.*`, host-provided
-  `weblox_memory_base` for the imported memory), statics for
+  symbols (existing `w2c_env_*` names for `env.*`, engine-defined
+  `weblox_memory_base` variable the host assigns), statics for
   globals/table/tags, guard-page checked memory, statically linked
   into the host binary.
 
 ## Dependencies (deliberately minimal)
 
 - `wasmparser` — parsing, validation, operator visitation.
-- `inkwell` (LLVM 23 in CI, matching Wasmer 7.6) — arrives with the
-  emission milestones; census builds without it on purpose.
+- `inkwell` 0.11, optional and feature-selected: `llvm19` (local
+  dev + CI gate) or `llvm23` (matches the Wasmer 7.6 bake-off
+  pipeline). Default features build no LLVM at all, so the
+  census/manifest/plan/stub-host path stays a seconds-long loop.
 - `rayon` — arrives with parallel per-function translation.
 
 Not walrus (mutation IR, incomplete EH/GC-type coverage), not llvmkit
@@ -36,9 +39,14 @@ Not walrus (mutation IR, incomplete EH/GC-type coverage), not llvmkit
 
 ```sh
 # from this directory
-cargo test                                        # fixture unit tests (seconds)
+cargo test                                        # fixture unit tests (seconds, no LLVM)
 cargo run --release -- census <file.wasm>       # full operator census
 cargo run --release -- manifest <file.wasm>     # import/export signature manifest
+cargo run --release -- plan <file.wasm>         # structured plan summary (const-eval audit)
+cargo run --release -- stub-host <file.wasm> out.c
+LLVM_SYS_191_PREFIX=/usr/lib/llvm-19 \
+  cargo run --features llvm19 -- emit <file.wasm> out.o [--triple T] [--ir out.ll]
+cargo test --features llvm19                    # + LLVM fixture tests (needs LLVM 19)
 ```
 
 `census` is streaming (flat memory, single thread): measured 19.9 s
@@ -55,9 +63,16 @@ build). Reproduce with
    SIMD 204 distinct (699,952 sites); atomics 33 distinct (163,907);
    **no** relaxed-SIMD, `MemoryGrow`, table get/set/grow, ref.func, or
    return-call operators in the pinned module.
-1. Skeleton emission (inkwell): signatures, imports as declared
-   symbols, init (globals/data segments), exports as trapping stubs.
-   Gate: link a stub host; `nm -u` == 348 imports + memory + libcalls.
+1. **Skeleton emission (done).** Pure signatures, imports as
+   declared external symbols, static globals/table/data blobs,
+   `weblox_init` (active-data memcpy + start call), trapping
+   defined stubs + export wrappers, aliases for data exports.
+   `weblox_memory_base` is engine-defined (host assigns it);
+   `weblox_import_refs` scaffold makes every import relocation
+   real so the gate cannot pass vacuously — removed when call
+   sites land. Gate (`.github/workflows/wasm2llvm-emit.yml`):
+   `nm -u` == 348 imports (+ `memcpy` iff active data), links
+   against `stub-host` output. Multi-result = struct return.
 2. Numeric + structured control (phis at merges), locals/globals.
 3. Memory loads/stores + bulk ops + host size/grow symbols.
 4. Tables + `call_indirect` (bounds + structural type-id check).

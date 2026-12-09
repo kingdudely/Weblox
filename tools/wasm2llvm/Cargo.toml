@@ -10,8 +10,18 @@ homepage = "https://github.com/kingdudely/Weblox"
 # workspace, so host builds never inherit the inkwell/LLVM dependency.
 # CI builds this tool once per engine-build job (see docs/WASM2LLVM.md).
 
+[features]
+# LLVM emission is opt-in so the census/manifest/plan tooling keeps
+# building in seconds without an LLVM installed (milestone 0 property).
+# inkwell 0.11 carries per-version features; pick exactly one:
+#   llvm19 - local dev + CI gate (LLVM 19 from apt.llvm.org)
+#   llvm23 - matches the Wasmer 7.6 pipeline measured in the bake-off
+llvm19 = ["dep:inkwell", "inkwell/llvm19-1-prefer-dynamic"]
+llvm23 = ["dep:inkwell", "inkwell/llvm23-1-prefer-static"]
+
 [dependencies]
 wasmparser = "0.264"
+inkwell = { version = "0.11", optional = true, default-features = false }
 
 [dev-dependencies]
 wat = "1.264"

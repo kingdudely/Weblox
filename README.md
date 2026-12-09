@@ -206,6 +206,9 @@ here if it needs to be visible from the README).
   ELF/Mach-O codegen but panics on COFF. We build our own translator
   (inkwell, pure signatures, direct symbols) instead of forking — see
   [`tools/wasm2llvm/README.md`](tools/wasm2llvm/README.md) (2026-12-09).
+  Milestone 1 skeleton emission has landed (pure-signature imports as
+  external symbols, static globals/table/data init,
+  `weblox_import_refs` link-gate scaffold; defined bodies still trap).
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

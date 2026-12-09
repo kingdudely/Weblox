@@ -1,0 +1,672 @@
+//! Milestone-1 skeleton emission over inkwell.
+//!
+//! Shape (see `docs/WASM2LLVM.md`): pure wasm signatures (no vmctx,
+//! no hidden arguments) except multi-result functions, which return
+//! an LLVM struct of their results — the standard single-value
+//! encoding, identical for internal calls and host imports.
+//! Imports are external declarations named by
+//! [`crate::parse::host_symbol_for`]; the single memory (imported
+//! or defined) lives behind `weblox_memory_base`, a `ptr` variable
+//! defined (null) in the engine object that the host declares
+//! `extern` and assigns its mapping to before `weblox_init`.
+//! Defined functions are internal trapping stubs for now; real
+//! bodies arrive in milestone 2+.
+//!
+//! Two scaffolds make the link gate meaningful before real call
+//! sites exist:
+//! - `weblox_import_refs`: an external array whose initializer
+//!   takes the address of every imported function (and of the
+//!   memory-base variable). Without it, unreferenced declarations
+//!   would emit no relocations and the undefined-symbol gate would
+//!   pass vacuously. Remove once emitted call sites reference the
+//!   imports directly.
+//! - export wrappers for functions (trapping, milestone 1) and
+//!   real LLVM aliases for memory/globals/tables/tags.
+//!
+//! `weblox_init` performs the active-data `memcpy`s and calls the
+//! start function. Table contents are a static initializer composed
+//! from the table init expression plus active elem segments, so
+//! init needs no per-element stores. (No out-of-bounds traps yet —
+//! milestone 3 adds checked memory ops; milestone-1 init trusts the
+//! module the way the census/plan parser already does.)
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::ffi::CString;
+use std::path::Path;
+
+use inkwell::context::Context;
+use inkwell::module::{Linkage, Module};
+use inkwell::targets::{
+    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
+};
+use inkwell::types::{AsTypeRef, BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, VectorType};
+use inkwell::values::{
+    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, PointerValue,
+};
+use inkwell::{AddressSpace, OptimizationLevel};
+use wasmparser::{ExternalKind, ValType};
+
+use crate::plan::{ConstVal, DataSegKind, ElemItem, ElemSegKind, Plan, PlanImportKind, Sig};
+
+#[cfg(all(feature = "llvm19", feature = "llvm23"))]
+compile_error!("enable exactly one of the llvm19 / llvm23 features");
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Debug, Clone, Default)]
+pub struct EmitOpts {
+    /// Target triple; host triple when `None`.
+    pub triple: Option<String>,
+    /// LLVM optimization level 0..=3 for object emission (0 = None;
+    /// the skeleton is not the place to spend minutes optimizing
+    /// stubs — milestone 9 owns full O3).
+    pub opt_level: u32,
+}
+
+fn addr0() -> AddressSpace {
+    AddressSpace::from(0u16)
+}
+
+fn llvm_type<'ctx>(ctx: &'ctx Context, ty: &ValType) -> BasicTypeEnum<'ctx> {
+    match ty {
+        ValType::I32 => ctx.i32_type().into(),
+        ValType::I64 => ctx.i64_type().into(),
+        ValType::F32 => ctx.f32_type().into(),
+        ValType::F64 => ctx.f64_type().into(),
+        ValType::V128 => ctx.i8_type().vec_type(16).into(),
+        // funcref / externref / exnref / typed refs: opaque pointers.
+        ValType::Ref(_) => ctx.ptr_type(addr0()).into(),
+    }
+}
+
+fn wasm_func_type<'ctx>(ctx: &'ctx Context, sig: &Sig) -> FunctionType<'ctx> {
+    let params: Vec<BasicMetadataTypeEnum<'ctx>> = sig
+        .params
+        .iter()
+        .map(|t| llvm_type(ctx, t).into())
+        .collect();
+    if sig.results.is_empty() {
+        return ctx.void_type().fn_type(&params, false);
+    }
+    let ret = if sig.results.len() == 1 {
+        llvm_type(ctx, &sig.results[0])
+    } else {
+        let tys: Vec<BasicTypeEnum<'ctx>> =
+            sig.results.iter().map(|t| llvm_type(ctx, t)).collect();
+        ctx.struct_type(&tys, false).into()
+    };
+    match ret {
+        BasicTypeEnum::IntType(t) => t.fn_type(&params, false),
+        BasicTypeEnum::FloatType(t) => t.fn_type(&params, false),
+        BasicTypeEnum::PointerType(t) => t.fn_type(&params, false),
+        BasicTypeEnum::VectorType(t) => t.fn_type(&params, false),
+        BasicTypeEnum::ArrayType(t) => t.fn_type(&params, false),
+        BasicTypeEnum::StructType(t) => t.fn_type(&params, false),
+        BasicTypeEnum::ScalableVectorType(t) => t.fn_type(&params, false),
+    }
+}
+
+fn func_ptr<'ctx>(funcs: &[FunctionValue<'ctx>], idx: u32) -> Result<PointerValue<'ctx>> {
+    funcs
+        .get(idx as usize)
+        .map(|f| f.as_global_value().as_pointer_value())
+        .ok_or_else(|| format!("func index {idx} out of range").into())
+}
+
+fn const_pointer<'ctx>(
+    ctx: &'ctx Context,
+    v: &ConstVal,
+    funcs: &[FunctionValue<'ctx>],
+) -> Result<PointerValue<'ctx>> {
+    match v {
+        ConstVal::NullRef => Ok(ctx.ptr_type(addr0()).const_null()),
+        ConstVal::FuncRef(i) => func_ptr(funcs, *i),
+        other => Err(format!(
+            "expected ref const, got {}",
+            other.kind_name()
+        )
+        .into()),
+    }
+}
+
+fn const_value<'ctx>(
+    ctx: &'ctx Context,
+    v: &ConstVal,
+    funcs: &[FunctionValue<'ctx>],
+) -> Result<BasicValueEnum<'ctx>> {
+    Ok(match v {
+        ConstVal::I32(x) => ctx
+            .i32_type()
+            .const_int(*x as u32 as u64, false)
+            .as_basic_value_enum(),
+        ConstVal::I64(x) => ctx.i64_type().const_int(*x as u64, false).as_basic_value_enum(),
+        ConstVal::F32(bits) => ctx
+            .f32_type()
+            .const_float(f32::from_bits(*bits) as f64)
+            .as_basic_value_enum(),
+        ConstVal::F64(bits) => ctx
+            .f64_type()
+            .const_float(f64::from_bits(*bits))
+            .as_basic_value_enum(),
+        ConstVal::V128(bytes) => {
+            let elems: Vec<_> = bytes
+                .iter()
+                .map(|b| ctx.i8_type().const_int(*b as u64, false))
+                .collect();
+            VectorType::const_vector(&elems).as_basic_value_enum()
+        }
+        ConstVal::NullRef | ConstVal::FuncRef(_) => {
+            const_pointer(ctx, v, funcs)?.as_basic_value_enum()
+        }
+    })
+}
+
+/// inkwell 0.11 has no alias constructor; `LLVMAddAlias2` is stable
+/// across LLVM 19/23 and inkwell re-exports `llvm_sys`.
+fn add_alias(
+    module: &Module,
+    ty: BasicTypeEnum,
+    aliasee: &GlobalValue,
+    name: &str,
+) -> Result<()> {
+    let cname = CString::new(name)
+        .map_err(|_| format!("export name {name:?} contains a NUL byte"))?;
+    let v = unsafe {
+        inkwell::llvm_sys::core::LLVMAddAlias2(
+            module.as_mut_ptr(),
+            ty.as_type_ref(),
+            0,
+            aliasee.as_value_ref(),
+            cname.as_ptr(),
+        )
+    };
+    if v.is_null() {
+        return Err(format!("failed to create alias for export {name:?}").into());
+    }
+    Ok(())
+}
+
+fn map_builder<T, E: std::fmt::Display>(
+    r: std::result::Result<T, E>,
+) -> Result<T> {
+    r.map_err(|e| e.to_string()).map_err(Into::into)
+}
+
+/// Build the skeleton LLVM module for a plan. The returned module
+/// borrows `ctx`; verify() has already run.
+pub fn build_module<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Module<'ctx>> {
+    let module = ctx.create_module("weblox");
+    let ptr_ty = ctx.ptr_type(addr0());
+    let builder = ctx.create_builder();
+    let mut reserved: HashSet<String> = HashSet::new();
+    reserved.insert("weblox_init".to_string());
+    reserved.insert("weblox_import_refs".to_string());
+    reserved.insert("memcpy".to_string());
+
+    // Memory base variable: defined here (null-initialized), owned
+    // by the engine object; the host declares it `extern`, assigns
+    // its mapping, then calls weblox_init. It must be a definition,
+    // not a declaration, or LLVM refuses aliases to it ("Alias must
+    // point to a definition", verifier) — measured in the fixture
+    // tests.
+    let mem_base: Option<GlobalValue<'ctx>> = if plan.memory.is_some() {
+        reserved.insert("weblox_memory_base".to_string());
+        let g = module.add_global(ptr_ty, None, "weblox_memory_base");
+        g.set_initializer(&ptr_ty.const_null());
+        Some(g)
+    } else {
+        None
+    };
+
+    // Functions: imports external, defined internal trapping stubs.
+    let mut funcs: Vec<FunctionValue<'ctx>> = Vec::with_capacity(plan.func_type_indices.len());
+    for imp in &plan.imports {
+        if let PlanImportKind::Func { func_index, type_idx } = imp.kind {
+            let symbol = imp.host_symbol();
+            reserved.insert(symbol.clone());
+            let f = module.add_function(
+                &symbol,
+                wasm_func_type(ctx, plan.sig_of_type(type_idx)?),
+                Some(Linkage::External),
+            );
+            assert_eq!(funcs.len(), func_index as usize);
+            funcs.push(f);
+        }
+    }
+    for idx in plan.defined_func_start..plan.func_type_indices.len() as u32 {
+        let name = format!("weblox_f{idx}");
+        reserved.insert(name.clone());
+        let f = module.add_function(
+            &name,
+            wasm_func_type(ctx, plan.sig_of_func(idx)?),
+            Some(Linkage::Internal),
+        );
+        let entry = ctx.append_basic_block(f, "entry");
+        builder.position_at_end(entry);
+        map_builder(builder.build_unreachable())?;
+        funcs.push(f);
+    }
+
+    // Defined globals with static initializers.
+    let mut globals: Vec<GlobalValue<'ctx>> = Vec::with_capacity(plan.globals.len());
+    for (i, g) in plan.globals.iter().enumerate() {
+        let name = format!("weblox_g{i}");
+        reserved.insert(name.clone());
+        let gv = module.add_global(llvm_type(ctx, &g.ty), None, &name);
+        gv.set_linkage(Linkage::Internal);
+        if !g.mutable {
+            gv.set_constant(true);
+        }
+        gv.set_initializer(&const_value(ctx, &g.init, &funcs)?);
+        globals.push(gv);
+    }
+
+    // Tables: static initializer composed from the table init
+    // expression and every active elem segment, in order.
+    let mut tables: Vec<GlobalValue<'ctx>> = Vec::with_capacity(plan.tables.len());
+    for (i, t) in plan.tables.iter().enumerate() {
+        let name = format!("weblox_table{i}");
+        reserved.insert(name.clone());
+        let n = u32::try_from(t.initial)
+            .map_err(|_| format!("table {i} initial size {} exceeds u32", t.initial))?;
+        if t.initial > 16_000_000 {
+            return Err(format!(
+                "table {i} initial size {} too large for the milestone-1 static \
+                 initializer (cap 16M; milestone 4 revisits)",
+                t.initial
+            )
+            .into());
+        }
+        let fill = match &t.init {
+            None => ctx.ptr_type(addr0()).const_null(),
+            Some(v) => const_pointer(ctx, v, &funcs)?,
+        };
+        let mut entries = vec![fill; t.initial as usize];
+        for seg in &plan.elems {
+            let ElemSegKind::Active { table, offset } = &seg.kind else {
+                continue;
+            };
+            if *table as usize != i {
+                continue;
+            }
+            let base = offset.as_offset()? as usize;
+            for (j, item) in seg.items.iter().enumerate() {
+                let pos = base + j;
+                let slot = entries.get_mut(pos).ok_or_else(|| {
+                    format!("elem segment writes table {i} slot {pos} beyond initial {} (invalid module?)", t.initial)
+                })?;
+                *slot = match item {
+                    ElemItem::Func(f) => func_ptr(&funcs, *f)?,
+                    ElemItem::Const(v) => const_pointer(ctx, v, &funcs)?,
+                };
+            }
+        }
+        let gv = module.add_global(ptr_ty.array_type(n), None, &name);
+        gv.set_linkage(Linkage::Internal);
+        gv.set_alignment(8);
+        gv.set_initializer(&ptr_ty.const_array(&entries));
+        tables.push(gv);
+    }
+
+    // Tags: external type-index cells (EH proper is milestone 8).
+    let mut tags: Vec<GlobalValue<'ctx>> = Vec::with_capacity(plan.tags.len());
+    for (i, type_idx) in plan.tags.iter().enumerate() {
+        let name = format!("weblox_tag{i}");
+        reserved.insert(name.clone());
+        let gv = module.add_global(ctx.i32_type(), None, &name);
+        gv.set_initializer(&ctx.i32_type().const_int(*type_idx as u64, false));
+        tags.push(gv);
+    }
+
+    // Data segment blobs (passive ones are referenced from
+    // milestone 3's segment table; active ones from weblox_init).
+    let mut blobs: Vec<Option<GlobalValue<'ctx>>> = Vec::with_capacity(plan.data.len());
+    for (i, seg) in plan.data.iter().enumerate() {
+        if seg.bytes.is_empty() {
+            blobs.push(None);
+            continue;
+        }
+        let name = format!("weblox_data{i}");
+        reserved.insert(name.clone());
+        let len = u32::try_from(seg.bytes.len())
+            .map_err(|_| format!("data segment {i} exceeds u32"))?;
+        let gv = module.add_global(ctx.i8_type().array_type(len), None, &name);
+        gv.set_linkage(Linkage::Internal);
+        gv.set_constant(true);
+        gv.set_alignment(1);
+        gv.set_initializer(&ctx.const_string(&seg.bytes, false));
+        blobs.push(Some(gv));
+    }
+
+    // Import-reference scaffold (see module docs).
+    {
+        let mut entries: Vec<PointerValue<'ctx>> = Vec::new();
+        for imp in plan.imported_funcs() {
+            let PlanImportKind::Func { func_index, .. } = imp.kind else {
+                continue;
+            };
+            entries.push(func_ptr(&funcs, func_index)?);
+        }
+        if let Some(base) = &mem_base {
+            entries.push(base.as_pointer_value());
+        }
+        if !entries.is_empty() {
+            let n = entries.len() as u32;
+            let gv = module.add_global(ptr_ty.array_type(n), None, "weblox_import_refs");
+            gv.set_initializer(&ptr_ty.const_array(&entries));
+        }
+    }
+
+    // Exports: wrappers for functions, aliases for everything else.
+    for export in &plan.exports {
+        if !reserved.insert(export.name.clone()) {
+            return Err(format!(
+                "export name {:?} collides with a generated or earlier export symbol",
+                export.name
+            )
+            .into());
+        }
+        match export.kind {
+            ExternalKind::Func | ExternalKind::FuncExact => {
+                let sig = plan.sig_of_func(export.index)?;
+                let f = module.add_function(
+                    &export.name,
+                    wasm_func_type(ctx, sig),
+                    Some(Linkage::External),
+                );
+                let entry = ctx.append_basic_block(f, "entry");
+                builder.position_at_end(entry);
+                map_builder(builder.build_unreachable())?;
+            }
+            ExternalKind::Memory => {
+                if export.index != 0 {
+                    return Err(format!(
+                        "exported memory index {} but milestone 1 supports one memory",
+                        export.index
+                    )
+                    .into());
+                }
+                let base = mem_base
+                    .as_ref()
+                    .ok_or("module exports a memory but declares none")?;
+                add_alias(&module, ptr_ty.into(), base, &export.name)?;
+            }
+            ExternalKind::Global => {
+                let (gv, ty) = globals
+                    .get(export.index as usize)
+                    .zip(plan.globals.get(export.index as usize))
+                    .ok_or_else(|| format!("exported global {} out of range", export.index))?;
+                add_alias(&module, llvm_type(ctx, &ty.ty), gv, &export.name)?;
+            }
+            ExternalKind::Table => {
+                let t = plan
+                    .tables
+                    .get(export.index as usize)
+                    .ok_or_else(|| format!("exported table {} out of range", export.index))?;
+                let gv = &tables[export.index as usize];
+                add_alias(&module, ptr_ty.array_type(t.initial as u32).into(), gv, &export.name)?;
+            }
+            ExternalKind::Tag => {
+                let gv = tags
+                    .get(export.index as usize)
+                    .ok_or_else(|| format!("exported tag {} out of range", export.index))?;
+                add_alias(&module, ctx.i32_type().into(), gv, &export.name)?;
+            }
+        }
+    }
+
+    // weblox_init: active data copies, then the start function.
+    let init_ty = ctx.void_type().fn_type(&[], false);
+    let init = module.add_function("weblox_init", init_ty, Some(Linkage::External));
+    let entry = ctx.append_basic_block(init, "entry");
+    builder.position_at_end(entry);
+
+    let active: Vec<(u64, usize, Option<&GlobalValue<'ctx>>)> = plan
+        .data
+        .iter()
+        .enumerate()
+        .filter_map(|(i, seg)| match &seg.kind {
+            DataSegKind::Active { offset, .. } => {
+                let off = offset.as_offset().ok()?;
+                Some((off, seg.bytes.len(), blobs[i].as_ref()))
+            }
+            DataSegKind::Passive => None,
+        })
+        .collect();
+    if active.iter().any(|(_, len, _)| *len > 0) {
+        let base = mem_base.ok_or("active data segment but no memory declared")?;
+        let loaded = map_builder(builder.build_load(ptr_ty, base.as_pointer_value(), "mem.base"))?;
+        let base_ptr = loaded.into_pointer_value();
+        let memcpy_ty = ptr_ty.fn_type(
+            &[
+                ptr_ty.into(),
+                ptr_ty.into(),
+                ctx.i64_type().into(),
+            ],
+            false,
+        );
+        let memcpy = module.add_function("memcpy", memcpy_ty, Some(Linkage::External));
+        for (off, len, blob) in &active {
+            if *len == 0 {
+                continue;
+            }
+            let blob = blob.expect("non-empty segment has a blob");
+            let dst = unsafe {
+                builder.build_in_bounds_gep(
+                    ctx.i8_type(),
+                    base_ptr,
+                    &[ctx.i64_type().const_int(*off, false)],
+                    "dst",
+                )
+            }
+            .map_err(|e| e.to_string())?;
+            map_builder(builder.build_call(
+                memcpy,
+                &[
+                    dst.into(),
+                    blob.as_pointer_value().into(),
+                    ctx.i64_type().const_int(*len as u64, false).into(),
+                ],
+                "",
+            ))?;
+        }
+    }
+    if let Some(start) = plan.start {
+        let f = funcs
+            .get(start as usize)
+            .copied()
+            .ok_or_else(|| format!("start func {start} out of range"))?;
+        map_builder(builder.build_call(f, &[], ""))?;
+    }
+    map_builder(builder.build_return(None))?;
+
+    module
+        .verify()
+        .map_err(|e| -> Box<dyn Error> { format!("LLVM module failed verification: {e}").into() })?;
+    Ok(module)
+}
+
+/// Write `module` as a relocatable object for `triple` (PIC),
+/// setting the module triple/data-layout from the target machine.
+pub fn write_object(module: &Module, triple: &str, opt_level: u32, path: &Path) -> Result<()> {
+    Target::initialize_all(&InitializationConfig::default());
+    let tt = TargetTriple::create(triple);
+    let target = Target::from_triple(&tt).map_err(|e| -> Box<dyn Error> { format!("bad triple {triple:?}: {e}").into() })?;
+    let level = match opt_level {
+        0 => OptimizationLevel::None,
+        1 => OptimizationLevel::Less,
+        2 => OptimizationLevel::Default,
+        3 => OptimizationLevel::Aggressive,
+        other => return Err(format!("opt_level {other} out of range 0..=3").into()),
+    };
+    let machine = target
+        .create_target_machine(&tt, "", "", level, RelocMode::PIC, CodeModel::Default)
+        .ok_or_else(|| format!("failed to create target machine for {triple:?}"))?;
+    module.set_triple(&tt);
+    let layout = machine.get_target_data().get_data_layout();
+    module.set_data_layout(&layout);
+    machine
+        .write_to_file(module, FileType::Object, path)
+        .map_err(|e| -> Box<dyn Error> { format!("object emission failed: {e}").into() })?;
+    Ok(())
+}
+
+/// Full pipeline: parse plan, build skeleton module, emit object
+/// (and optionally IR). Returns a human-readable stats block.
+pub fn emit_skeleton_file(
+    bytes: &[u8],
+    obj_path: &Path,
+    ir_path: Option<&Path>,
+    opts: &EmitOpts,
+) -> Result<String> {
+    let plan = crate::plan::parse_plan(bytes)?;
+    let ctx = Context::create();
+    let module = build_module(&ctx, &plan)?;
+
+    Target::initialize_all(&InitializationConfig::default());
+    let triple_ref_owned: String = match &opts.triple {
+        Some(t) => t.clone(),
+        None => TargetMachine::get_default_triple()
+            .as_str()
+            .to_str()
+            .map_err(|e| -> Box<dyn Error> { format!("host triple is not UTF-8: {e}").into() })?
+            .to_string(),
+    };
+    let triple_ref: &str = &triple_ref_owned;
+    write_object(&module, triple_ref, opts.opt_level, obj_path)?;
+    if let Some(ir) = ir_path {
+        module
+            .print_to_file(ir)
+            .map_err(|e| -> Box<dyn Error> { format!("IR emission failed: {e}").into() })?;
+    }
+
+    let obj_bytes = std::fs::metadata(obj_path).map(|m| m.len()).unwrap_or(0);
+    let func_imports = plan.imported_funcs().count();
+    let active_data = plan
+        .data
+        .iter()
+        .filter(|d| matches!(d.kind, DataSegKind::Active { .. }))
+        .count();
+    let mut out = String::new();
+    out.push_str("module weblox (milestone-1 skeleton)\n");
+    out.push_str(&format!("triple {triple_ref}\n"));
+    out.push_str(&format!("imports_func {func_imports}\n"));
+    out.push_str(&format!("defined_func_stubs {}\n", plan.defined_funcs()));
+    out.push_str(&format!("exports {}\n", plan.exports.len()));
+    out.push_str(&format!("globals {}\n", plan.globals.len()));
+    out.push_str(&format!("tables {}\n", plan.tables.len()));
+    out.push_str(&format!("tags {}\n", plan.tags.len()));
+    out.push_str(&format!(
+        "data_segments {} (active {active_data})\n",
+        plan.data.len()
+    ));
+    out.push_str(&format!("elem_segments {}\n", plan.elems.len()));
+    out.push_str(&format!("object {} ({} B)\n", obj_path.display(), obj_bytes));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TINY: &str = r#"
+        (module
+          (import "env" "log" (func (param i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1 2)
+          (func (export "add") (param i32 i32) (result i32)
+            (i32.add (local.get 0) (local.get 1)))
+          (global $g (mut i32) (i32.const 3))
+          (data (i32.const 0) "hi")
+          (data $passive "bye"))
+    "#;
+
+    fn ir_of(wat: &str) -> String {
+        let bytes = wat::parse_str(wat).expect("assembles");
+        let plan = crate::plan::parse_plan(&bytes).expect("plan");
+        let ctx = Context::create();
+        let module = build_module(&ctx, &plan).expect("build");
+        module.print_to_string().to_string()
+    }
+
+    #[test]
+    fn skeleton_ir_has_pure_imports_stubs_globals_and_blobs() {
+        let ir = ir_of(TINY);
+        assert!(ir.contains("declare void @w2c_env_log(i32)"), "{ir}");
+        assert!(
+            ir.contains("declare i32 @wasi_snapshot_preview1_fd_write(i32, i32, i32, i32)"),
+            "{ir}"
+        );
+        // defined stub traps; export wrapper traps under the export name
+        assert!(ir.contains("define internal i32 @weblox_f2("), "{ir}");
+        assert!(ir.contains("define i32 @add("), "{ir}");
+        assert!(ir.contains("unreachable"), "{ir}");
+        // memory base variable + imported-memory scaffold slots
+        assert!(ir.contains("@weblox_memory_base = global ptr null"), "{ir}");
+        assert!(ir.contains("@weblox_import_refs"), "{ir}");
+        // global initializer and data blobs
+        assert!(ir.contains("global i32 3"), "{ir}");
+        assert!(ir.contains("c\"hi\""), "{ir}");
+        assert!(ir.contains("c\"bye\""), "{ir}");
+        // exported memory alias
+        assert!(ir.contains("alias ptr, ptr @weblox_memory_base"), "{ir}");
+        // active data copied in init via memcpy libcall
+        assert!(ir.contains("call ptr @memcpy("), "{ir}");
+    }
+
+    #[test]
+    fn multi_result_uses_struct_return() {
+        let ir = ir_of(
+            r#"(module (import "env" "pair" (func (result i32 i64)))
+                 (func (export "mk") (result i32 i64) (i32.const 1) (i64.const 2))
+                 (memory 1))"#,
+        );
+        assert!(ir.contains("declare { i32, i64 } @w2c_env_pair()"), "{ir}");
+        assert!(ir.contains("define { i32, i64 } @mk("), "{ir}");
+    }
+
+    #[test]
+    fn table_static_init_and_start_call() {
+        let ir = ir_of(
+            r#"(module (memory 1)
+                 (table 2 funcref)
+                 (func $a (result i32) (i32.const 1))
+                 (func $b (result i32) (i32.const 2))
+                 (elem (i32.const 1) $b)
+                 (func (export "go") (call $a) (drop))
+                 (start $a))"#,
+        );
+        assert!(ir.contains("@weblox_table0"), "{ir}");
+        // slot 1 holds $b (func index 1): initializer references it
+        assert!(ir.contains("ptr @weblox_f1"), "{ir}");
+        // init calls the start function ($a = index 0)
+        assert!(ir.contains("call i32 @weblox_f0()"), "{ir}");
+    }
+
+    #[test]
+    fn export_name_collision_is_rejected() {
+        let bytes = wat::parse_str(r#"(module (func (export "weblox_init")) (memory 1))"#)
+            .expect("assembles");
+        let plan = crate::plan::parse_plan(&bytes).expect("plan");
+        let ctx = Context::create();
+        let err = build_module(&ctx, &plan).expect_err("must reject");
+        assert!(err.to_string().contains("collides"), "{err}");
+    }
+
+    #[test]
+    fn object_emission_for_host_triple() {
+        let bytes = wat::parse_str(TINY).expect("assembles");
+        let plan = crate::plan::parse_plan(&bytes).expect("plan");
+        let ctx = Context::create();
+        let module = build_module(&ctx, &plan).expect("build");
+        let path = std::env::temp_dir().join(format!(
+            "wasm2llvm-emit-test-{}.o",
+            std::process::id()
+        ));
+        write_object(&module, "x86_64-unknown-linux-gnu", 0, &path).expect("object");
+        let len = std::fs::metadata(&path).expect("stat").len();
+        assert!(len > 0);
+        let _ = std::fs::remove_file(&path);
+    }
+}

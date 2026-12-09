@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use wasmparser::{
-    CompositeInnerType, ExternalKind, FuncType, MemoryType, Operator, Parser, Payload, TypeRef,
-    ValType,
+    CompositeInnerType, DataKind, ExternalKind, FuncType, MemoryType, Operator, Parser, Payload,
+    TypeRef, ValType,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -68,14 +68,27 @@ impl ImportInfo {
     ///
     /// `env.*` keeps the existing `w2c_env_*` names the current C/Rust
     /// hosts already define; other modules (wasi) are `module_name`.
-    /// The one imported memory is provided by the host as
-    /// `weblox_memory_base` (see docs/WASM2LLVM.md).
+    /// The one imported memory is named `weblox_memory_base`: a
+    /// variable defined by the engine object that the host assigns
+    /// its mapping to (see docs/WASM2LLVM.md).
     pub fn host_symbol(&self) -> String {
-        match &self.kind {
-            ImportKind::Memory(_) => "weblox_memory_base".to_string(),
-            _ if self.module == "env" => format!("w2c_env_{}", sanitize(&self.name)),
-            _ => format!("{}_{}", sanitize(&self.module), sanitize(&self.name)),
-        }
+        host_symbol_for(
+            &self.module,
+            &self.name,
+            matches!(self.kind, ImportKind::Memory(_)),
+        )
+    }
+}
+
+/// Link-time symbol for an import (shared by the manifest, the plan
+/// emitter, and the stub-host generator so all three agree).
+pub fn host_symbol_for(module: &str, name: &str, is_memory: bool) -> String {
+    if is_memory {
+        "weblox_memory_base".to_string()
+    } else if module == "env" {
+        format!("w2c_env_{}", sanitize(name))
+    } else {
+        format!("{}_{}", sanitize(module), sanitize(name))
     }
 }
 
@@ -135,6 +148,9 @@ pub struct Census {
     /// Total declared locals (expanded counts) across all bodies.
     pub total_locals: u64,
     pub code_bodies: usize,
+    /// Active/passive split of the data segments (header walk only).
+    pub data_active: usize,
+    pub data_passive: usize,
     /// Custom section name -> occurrences.
     pub custom_sections: BTreeMap<String, u64>,
 }
@@ -218,7 +234,14 @@ fn parse(bytes: &[u8], count_ops: bool) -> Result<Census> {
             }
             Payload::DataCountSection { count, .. } => module.data_count = Some(count),
             Payload::DataSection(reader) => {
-                module.data_segments = reader.count() as usize;
+                for seg in reader {
+                    let seg = seg?;
+                    match seg.kind {
+                        DataKind::Active { .. } => census.data_active += 1,
+                        DataKind::Passive => census.data_passive += 1,
+                    }
+                    module.data_segments += 1;
+                }
             }
             Payload::CodeSectionStart { .. } => {}
             Payload::CodeSectionEntry(body) => {
@@ -307,6 +330,8 @@ pub fn render_census(census: &Census) -> String {
     out.push_str(&format!("exports {}\n", m.exports.len()));
     out.push_str(&format!("elem_segments {}\n", m.elem_segments));
     out.push_str(&format!("data_segments {}\n", m.data_segments));
+    out.push_str(&format!("data_active {}\n", census.data_active));
+    out.push_str(&format!("data_passive {}\n", census.data_passive));
     if let Some(n) = m.data_count {
         out.push_str(&format!("data_count {n}\n"));
     }

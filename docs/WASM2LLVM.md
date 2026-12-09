@@ -1,9 +1,10 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-09, branch `host-rs-experimental`. **Milestone 0 is
+Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–1 are
 implemented**: `tools/wasm2llvm` (this repo) contains the census +
-signature-manifest tool described below; LLVM emission is not built
-yet. This file records the plan, the source locations and the
+signature-manifest tool and the inkwell skeleton emitter described
+below (trapping defined-function stubs; real bodies are milestone 2+).
+This file records the plan, the source locations and the
 measured facts that bound it, so the work can start without repeating the
 survey. Numbers are measured in this repository unless marked *estimate* or
 **unknown**, and each unknown names how to measure it.
@@ -14,7 +15,8 @@ Wasmer's.** `tools/wasm2llvm` is a standalone Rust crate in this repo
 Wasmer/WAMR/WAVM/Wasker/MLIR are references and test oracles, not build
 inputs. Target shape is stricter than the original step list below:
 pure wasm signatures, no vmctx/instance pointer anywhere, static
-globals/table/tags, host-exported memory base symbol, imports as direct
+globals/table/tags, engine-defined `weblox_memory_base` variable the
+host assigns its mapping to, imports as direct
 `extern "C"` symbols (existing `w2c_env_*` names for `env.*`).
 
 The goal: `WebClient.wasm` becomes native code that links into this host as an
@@ -182,6 +184,60 @@ Category findings that scope the translator (counts are occurrences):
   `MemoryInit` 3,683, `DataDrop` 3,681.
 - Scalar loads/stores dominate: `I32Load` 2,495,384, `I32Store` 1,411,546,
   `I64Load` 301,041, `I64Store` 497,634 (full histogram in the census output).
+
+## Milestone 1 skeleton emission (implemented 2026-12-09)
+
+`tools/wasm2llvm emit <in.wasm> <out.o> [--triple T] [--ir FILE]`
+(feature `llvm19` locally/in the gate job, `llvm23` also selectable —
+inkwell 0.11 carries both feature sets, so the LLVM version is a
+Cargo feature, not a code fork). The emitter consumes the
+LLVM-free `plan` module (`parse_plan`: types/imports/globals with
+evaluated const inits/tables/tags/exports/elems/data/start; bodies
+skipped, so fixture iteration stays in seconds locally and the
+pinned-module plan parse measures 2.3 s release). Measured plan
+facts for the pinned module: table initial 162,735 with one active
+elem segment of 162,734 items; **all 3,682 data segments passive
+(8,844,392 B), zero active**; 15 globals (all mutable i32 consts);
+2 tags (both type 0).
+
+Skeleton ABI choices, now fixed by fixtures:
+
+- Pure wasm signatures: no vmctx, no hidden arguments. The one
+  exception is multi-result functions, which return an LLVM struct
+  of their results (imports included; the stub-host generator
+  emits matching C struct typedefs).
+- Imports are external declarations named `w2c_env_*` /
+  `<module>_<name>`; defined functions are internal stubs named
+  `weblox_f<index>` whose body is `unreachable`; function exports
+  are external trapping wrappers under the export name; memory/
+  global/table/tag exports are real LLVM aliases.
+- `weblox_memory_base` is a `ptr` variable *defined* (null) in the
+  engine object; the host declares it `extern`, assigns its
+  mapping, then calls `weblox_init`. (First cut had it as an
+  external declaration; the LLVM verifier rejects aliases to
+  declarations — "Alias must point to a definition" — measured in
+  the fixture tests. Engine-defined also keeps one owner.)
+- `weblox_init` runs active-data `memcpy`s (none in the pinned
+  module, so no `memcpy` undefined symbol there), then calls the
+  start function. Table contents are a static initializer composed
+  from the table init expression + active elem segments — no
+  per-element stores in init. Passive data blobs are internal
+  constant globals (milestone 3's segment table will reference
+  them; until then the backend may drop unreferenced ones).
+- `weblox_import_refs` scaffold: an external array taking the
+  address of every imported function (+ the memory-base variable).
+  Without it, declaration-only imports emit no relocations and the
+  link gate would pass vacuously. It is removed when real call
+  sites (milestone 2+) reference imports directly.
+- Object emission at opt level 0 (`RelocMode::PIC`); full O3 is
+  milestone 9. No bounds traps yet (milestone 3).
+
+Gate (`.github/workflows/wasm2llvm-emit.yml`, `llvm19-gate` job):
+fixture tests on LLVM 19 *and* 23, pinned-module skeleton object,
+`nm -u` must equal the 348 manifest import symbols (+ `memcpy`
+iff active data exists), and the object must link against the
+generated stub host (`wasm2llvm stub-host`). Numbers from the
+first gate run are recorded in [`FINDINGS.md`](FINDINGS.md).
 
 ## Work order
 

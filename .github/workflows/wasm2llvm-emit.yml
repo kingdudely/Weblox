@@ -1,0 +1,164 @@
+name: wasm2llvm-emit
+
+# Milestone 1 gate: inkwell skeleton emission (tools/wasm2llvm).
+# Fixture tests run on LLVM 19 (local dev version) and LLVM 23
+# (the Wasmer-bake-off version, feature-selectable in one crate).
+# The llvm19 job then emits the pinned module, proves the object's
+# undefined symbols are exactly the 348 host import symbols
+# (+ memcpy iff active data needs it — the pinned module has none),
+# and links the object against a generated stub host.
+# Full-module emission runs only here, never on the dev laptop.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [host-rs-experimental]
+    paths:
+      - 'tools/wasm2llvm/**'
+      - '.github/workflows/wasm2llvm-emit.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasm2llvm-emit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  llvm19-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 19
+        run: |
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-19-dev clang-19
+          /usr/lib/llvm-19/bin/llvm-config --version
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test (default features, no LLVM) and (llvm19)
+        env:
+          LLVM_SYS_191_PREFIX: /usr/lib/llvm-19
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path tools/wasm2llvm/Cargo.toml
+          cargo test --manifest-path tools/wasm2llvm/Cargo.toml --features llvm19
+          cargo clippy --manifest-path tools/wasm2llvm/Cargo.toml --features llvm19 --tests -- -D warnings
+
+      - name: Fetch pinned module
+        shell: bash
+        run: |
+          set -euo pipefail
+          . deps/pins.env
+          url="https://setup.rbxcdn.com/webclient/${WASM_VERSION}/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
+          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
+          echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
+          test "$got" = "$WASM_SHA256"
+
+      - name: Emit skeleton object for the pinned module
+        shell: bash
+        env:
+          LLVM_SYS_191_PREFIX: /usr/lib/llvm-19
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path tools/wasm2llvm/Cargo.toml --features llvm19
+          bin=tools/wasm2llvm/target/release/wasm2llvm
+          # No --ir for the pinned module: the IR text (156k stubs,
+          # 162k-entry table initializer, 8.8 MB of data blobs) is
+          # tens of MB and proves nothing the object does not.
+          # Fixture IR is covered by the unit tests above.
+          /usr/bin/time -v "$bin" emit "$RUNNER_TEMP/WebClient.wasm" skeleton.o > emit-stats.txt 2> emit-time.txt
+          cat emit-stats.txt
+          grep -E "Elapsed|Maximum resident" emit-time.txt
+          "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
+          nm -u skeleton.o | awk '{print $NF}' | sort -u > undef.txt
+          nm --defined-only skeleton.o | awk '{print $NF}' | sort -u > defined.txt
+          echo "undefined: $(wc -l < undef.txt)  defined: $(wc -l < defined.txt)"
+          head -5 undef.txt
+
+      - name: Undefined-symbol gate (nm must equal the import set)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, sys
+          expected = set()
+          nimports = 0
+          for line in open("manifest.txt"):
+              m = re.match(r"import func .* symbol=(\S+)", line)
+              if m:
+                  expected.add(m.group(1))
+                  nimports += 1
+          undef = set(open("undef.txt").read().split())
+          defined = set(open("defined.txt").read().split())
+          print(f"manifest func imports: {nimports}")
+          print(f"object undefined: {len(undef)}")
+          # memcpy is the only permitted extra (active data segments).
+          allowed_extra = {"memcpy"}
+          missing = expected - undef
+          extra = undef - expected - allowed_extra
+          ok = not missing and not extra
+          for sym in ("weblox_memory_base", "weblox_init", "weblox_import_refs"):
+              if sym not in defined:
+                  print(f"MISSING defined symbol: {sym}")
+                  ok = False
+          if missing:
+              print(f"imports NOT referenced by object ({len(missing)}): " + ", ".join(sorted(missing)[:10]))
+          if extra:
+              print(f"unexpected undefined symbols: " + ", ".join(sorted(extra)[:20]))
+          print("GATE", "PASS" if ok else "FAIL")
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Link against generated stub host
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=tools/wasm2llvm/target/release/wasm2llvm
+          "$bin" stub-host "$RUNNER_TEMP/WebClient.wasm" stub-host.c
+          cc -O0 -o link-gate stub-host.c skeleton.o
+          ./link-gate
+          echo "link gate: executable built and ran (exit 0)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm2llvm-skeleton-${{ github.run_id }}
+          path: |
+            skeleton.o
+            stub-host.c
+            manifest.txt
+            undef.txt
+            defined.txt
+            emit-stats.txt
+            emit-time.txt
+          retention-days: 14
+
+  llvm23-fixtures:
+    name: llvm23 fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 23
+        run: |
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-23-dev clang-23
+          /usr/lib/llvm-23/bin/llvm-config --version
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test (llvm23)
+        env:
+          LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+        run: cargo test --manifest-path tools/wasm2llvm/Cargo.toml --features llvm23
