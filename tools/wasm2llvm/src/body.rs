@@ -1,0 +1,2211 @@
+//! Milestone-2 function-body translation: numeric operators and
+//! structured control flow over inkwell.
+//!
+//! Shape (see `docs/WASM2LLVM.md`): one explicit frame stack per
+//! function. `Block`/`If` merges collect `(predecessor, values)`
+//! pairs from fall-throughs and branches and resolve them into SSA
+//! phis at the merge block (a single predecessor needs no phi).
+//! `Loop` parameters are phis in the loop header, seeded from the
+//! pre-header and completed by back-edge branches. Dead code after
+//! `br`/`return`/`unreachable` is tracked structurally: frames are
+//! still pushed/popped, but no instructions are emitted until a
+//! merge with at least one real predecessor revives reachability.
+//!
+//! Locals live in allocas (params stored by the prologue); the
+//! optimizer's mem2reg/SROA at higher opt levels promotes them.
+//! Operand-stack values are SSA values directly.
+//!
+//! Unsupported-operator policy: the caller pre-scans the body with
+//! [`first_unsupported_op`]. A body containing an unsupported
+//! operator is never partially translated — the emitter leaves the
+//! trapping stub in place and counts the operator. Translation
+//! errors after a clean pre-scan are bugs; the caller deletes any
+//! partial blocks and falls back to the stub as well, so one bad
+//! body can never poison the whole module build.
+//!
+//! Known milestone-2 semantic gaps (documented, gated): trapping
+//! float->int conversions and integer div/rem by zero lower to the
+//! LLVM instructions whose overflow/zero behaviour is poison, not
+//! a trap; explicit trap checks arrive with the memory/guard work.
+
+use inkwell::basic_block::BasicBlock;
+use inkwell::builder::Builder;
+use inkwell::context::Context;
+use inkwell::intrinsics::Intrinsic;
+use inkwell::module::Module;
+use inkwell::types::BasicTypeEnum;
+use inkwell::values::{
+    BasicValue, BasicValueEnum, FloatValue, FunctionValue, GlobalValue, IntValue, PhiValue,
+    PointerValue, ValueKind,
+};
+use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
+use wasmparser::{BlockType, FunctionBody, Operator, ValType};
+
+use crate::emit::llvm_type;
+use crate::plan::{Plan, Sig};
+
+pub type TxResult<T> = Result<T, String>;
+
+fn addr0() -> AddressSpace {
+    AddressSpace::from(0u16)
+}
+
+/// Short variant name of an operator (for stats/diagnostics):
+/// `I32Add`, `Block`, `I32Load`, ...
+pub fn op_variant_name(op: &Operator) -> String {
+    let dbg = format!("{op:?}");
+    dbg.split([' ', '(', '{'])
+        .next()
+        .unwrap_or("?")
+        .to_string()
+}
+
+/// First unsupported operator in a body, if any. Kept in lockstep
+/// with the operator match in `FuncTx::run` — this list *is* the
+/// milestone-2 supported set.
+pub fn first_unsupported_op(body: &FunctionBody) -> Option<String> {
+    let mut ops = body.get_operators_reader().ok()?;
+    while !ops.eof() {
+        let op = ops.read().ok()?;
+        let supported = matches!(
+            op,
+            Operator::Unreachable
+                | Operator::Nop
+                | Operator::Block { .. }
+                | Operator::Loop { .. }
+                | Operator::If { .. }
+                | Operator::Else
+                | Operator::End
+                | Operator::Br { .. }
+                | Operator::BrIf { .. }
+                | Operator::BrTable { .. }
+                | Operator::Return
+                | Operator::Call { .. }
+                | Operator::Drop
+                | Operator::Select
+                | Operator::TypedSelect { .. }
+                | Operator::LocalGet { .. }
+                | Operator::LocalSet { .. }
+                | Operator::LocalTee { .. }
+                | Operator::GlobalGet { .. }
+                | Operator::GlobalSet { .. }
+                | Operator::RefNull { .. }
+                | Operator::RefFunc { .. }
+                | Operator::RefIsNull
+                | Operator::I32Const { .. }
+                | Operator::I64Const { .. }
+                | Operator::F32Const { .. }
+                | Operator::F64Const { .. }
+                // i32 arithmetic/comparison/bitwise
+                | Operator::I32Eqz
+                | Operator::I32Eq
+                | Operator::I32Ne
+                | Operator::I32LtS
+                | Operator::I32LtU
+                | Operator::I32GtS
+                | Operator::I32GtU
+                | Operator::I32LeS
+                | Operator::I32LeU
+                | Operator::I32GeS
+                | Operator::I32GeU
+                | Operator::I32Clz
+                | Operator::I32Ctz
+                | Operator::I32Popcnt
+                | Operator::I32Add
+                | Operator::I32Sub
+                | Operator::I32Mul
+                | Operator::I32DivS
+                | Operator::I32DivU
+                | Operator::I32RemS
+                | Operator::I32RemU
+                | Operator::I32And
+                | Operator::I32Or
+                | Operator::I32Xor
+                | Operator::I32Shl
+                | Operator::I32ShrS
+                | Operator::I32ShrU
+                | Operator::I32Rotl
+                | Operator::I32Rotr
+                // i64 arithmetic/comparison/bitwise
+                | Operator::I64Eqz
+                | Operator::I64Eq
+                | Operator::I64Ne
+                | Operator::I64LtS
+                | Operator::I64LtU
+                | Operator::I64GtS
+                | Operator::I64GtU
+                | Operator::I64LeS
+                | Operator::I64LeU
+                | Operator::I64GeS
+                | Operator::I64GeU
+                | Operator::I64Clz
+                | Operator::I64Ctz
+                | Operator::I64Popcnt
+                | Operator::I64Add
+                | Operator::I64Sub
+                | Operator::I64Mul
+                | Operator::I64DivS
+                | Operator::I64DivU
+                | Operator::I64RemS
+                | Operator::I64RemU
+                | Operator::I64And
+                | Operator::I64Or
+                | Operator::I64Xor
+                | Operator::I64Shl
+                | Operator::I64ShrS
+                | Operator::I64ShrU
+                | Operator::I64Rotl
+                | Operator::I64Rotr
+                // f32
+                | Operator::F32Eq
+                | Operator::F32Ne
+                | Operator::F32Lt
+                | Operator::F32Gt
+                | Operator::F32Le
+                | Operator::F32Ge
+                | Operator::F32Abs
+                | Operator::F32Neg
+                | Operator::F32Ceil
+                | Operator::F32Floor
+                | Operator::F32Trunc
+                | Operator::F32Nearest
+                | Operator::F32Sqrt
+                | Operator::F32Add
+                | Operator::F32Sub
+                | Operator::F32Mul
+                | Operator::F32Div
+                | Operator::F32Min
+                | Operator::F32Max
+                | Operator::F32Copysign
+                // f64
+                | Operator::F64Eq
+                | Operator::F64Ne
+                | Operator::F64Lt
+                | Operator::F64Gt
+                | Operator::F64Le
+                | Operator::F64Ge
+                | Operator::F64Abs
+                | Operator::F64Neg
+                | Operator::F64Ceil
+                | Operator::F64Floor
+                | Operator::F64Trunc
+                | Operator::F64Nearest
+                | Operator::F64Sqrt
+                | Operator::F64Add
+                | Operator::F64Sub
+                | Operator::F64Mul
+                | Operator::F64Div
+                | Operator::F64Min
+                | Operator::F64Max
+                | Operator::F64Copysign
+                // conversions / reinterpret / extend
+                | Operator::I32WrapI64
+                | Operator::I32TruncF32S
+                | Operator::I32TruncF32U
+                | Operator::I32TruncF64S
+                | Operator::I32TruncF64U
+                | Operator::I64ExtendI32S
+                | Operator::I64ExtendI32U
+                | Operator::I64TruncF32S
+                | Operator::I64TruncF32U
+                | Operator::I64TruncF64S
+                | Operator::I64TruncF64U
+                | Operator::F32ConvertI32S
+                | Operator::F32ConvertI32U
+                | Operator::F32ConvertI64S
+                | Operator::F32ConvertI64U
+                | Operator::F32DemoteF64
+                | Operator::F64ConvertI32S
+                | Operator::F64ConvertI32U
+                | Operator::F64ConvertI64S
+                | Operator::F64ConvertI64U
+                | Operator::F64PromoteF32
+                | Operator::I32ReinterpretF32
+                | Operator::I64ReinterpretF64
+                | Operator::F32ReinterpretI32
+                | Operator::F64ReinterpretI64
+                | Operator::I32Extend8S
+                | Operator::I32Extend16S
+                | Operator::I64Extend8S
+                | Operator::I64Extend16S
+                | Operator::I64Extend32S
+                | Operator::I32TruncSatF32S
+                | Operator::I32TruncSatF32U
+                | Operator::I32TruncSatF64S
+                | Operator::I32TruncSatF64U
+                | Operator::I64TruncSatF32S
+                | Operator::I64TruncSatF32U
+                | Operator::I64TruncSatF64S
+                | Operator::I64TruncSatF64U
+        );
+        if !supported {
+            return Some(op_variant_name(&op));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Function,
+    Block,
+    Loop,
+    If,
+}
+
+struct Frame<'ctx> {
+    kind: FrameKind,
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+    /// Where `br` to this frame goes: merge block (block/if/
+    /// function) or loop header.
+    branch_bb: BasicBlock<'ctx>,
+    /// Fall-through exit block (loop exit / block+if merge /
+    /// function exit). Same as branch_bb except for loops.
+    merge_bb: Option<BasicBlock<'ctx>>,
+    else_bb: Option<BasicBlock<'ctx>>,
+    had_else: bool,
+    /// Frame was entered while unreachable (dead): its merges can
+    /// never gain the synthetic else-path predecessor.
+    dead_entered: bool,
+    /// Operand-stack height below this frame's params.
+    base_height: usize,
+    /// `if` only: param values as they were at the `if`, for the
+    /// else path.
+    if_params: Vec<BasicValueEnum<'ctx>>,
+    /// `(predecessor block, result values)` pairs reaching the
+    /// merge block from branches (fall-throughs append at End).
+    merge_preds: Vec<(BasicBlock<'ctx>, Vec<BasicValueEnum<'ctx>>)>,
+    /// Loop only: header phis for the loop params.
+    loop_phis: Vec<PhiValue<'ctx>>,
+}
+
+#[derive(Clone, Copy)]
+enum IntBin {
+    Add,
+    Sub,
+    Mul,
+    DivS,
+    DivU,
+    RemS,
+    RemU,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+}
+
+#[derive(Clone, Copy)]
+enum FloatBin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+    Copysign,
+}
+
+#[derive(Clone, Copy)]
+enum FloatUnary {
+    Abs,
+    Neg,
+    Ceil,
+    Floor,
+    Trunc,
+    Nearest,
+    Sqrt,
+}
+
+struct FuncTx<'ctx, 'a> {
+    ctx: &'ctx Context,
+    module: &'a Module<'ctx>,
+    builder: Builder<'ctx>,
+    func: FunctionValue<'ctx>,
+    sig: Sig,
+    plan: &'a Plan,
+    funcs: &'a [FunctionValue<'ctx>],
+    globals: &'a [GlobalValue<'ctx>],
+    locals: Vec<PointerValue<'ctx>>,
+    local_tys: Vec<ValType>,
+    stack: Vec<BasicValueEnum<'ctx>>,
+    frames: Vec<Frame<'ctx>>,
+    cur: Option<BasicBlock<'ctx>>,
+    unreachable: bool,
+}
+
+impl<'ctx, 'a> FuncTx<'ctx, 'a> {
+    fn map<T, E: std::fmt::Display>(r: Result<T, E>) -> TxResult<T> {
+        r.map_err(|e| e.to_string())
+    }
+
+    fn ty(&self, vt: &ValType) -> BasicTypeEnum<'ctx> {
+        llvm_type(self.ctx, vt)
+    }
+
+    fn zero_of(&self, vt: &ValType) -> BasicValueEnum<'ctx> {
+        match vt {
+            ValType::I32 => self.ctx.i32_type().const_zero().as_basic_value_enum(),
+            ValType::I64 => self.ctx.i64_type().const_zero().as_basic_value_enum(),
+            ValType::F32 => self.ctx.f32_type().const_zero().as_basic_value_enum(),
+            ValType::F64 => self.ctx.f64_type().const_zero().as_basic_value_enum(),
+            ValType::V128 => self
+                .ctx
+                .i8_type()
+                .vec_type(16)
+                .const_zero()
+                .as_basic_value_enum(),
+            ValType::Ref(_) => self
+                .ctx
+                .ptr_type(addr0())
+                .const_null()
+                .as_basic_value_enum(),
+        }
+    }
+
+    fn append_bb(&self, name: &str) -> BasicBlock<'ctx> {
+        self.ctx.append_basic_block(self.func, name)
+    }
+
+    fn position(&mut self, bb: BasicBlock<'ctx>) {
+        self.builder.position_at_end(bb);
+        self.cur = Some(bb);
+    }
+
+    fn cur_bb(&self) -> TxResult<BasicBlock<'ctx>> {
+        self.cur.ok_or_else(|| "no current block".to_string())
+    }
+
+    fn push(&mut self, v: BasicValueEnum<'ctx>) {
+        self.stack.push(v);
+    }
+
+    fn pop_val(&mut self) -> TxResult<BasicValueEnum<'ctx>> {
+        self.stack.pop().ok_or_else(|| "operand stack underflow".to_string())
+    }
+
+    fn pop_n(&mut self, n: usize) -> TxResult<Vec<BasicValueEnum<'ctx>>> {
+        if self.stack.len() < n {
+            return Err(format!(
+                "operand stack underflow: need {n}, have {}",
+                self.stack.len()
+            ));
+        }
+        Ok(self.stack.split_off(self.stack.len() - n))
+    }
+
+    fn peek_n(&self, n: usize) -> TxResult<Vec<BasicValueEnum<'ctx>>> {
+        if self.stack.len() < n {
+            return Err(format!(
+                "operand stack underflow (peek): need {n}, have {}",
+                self.stack.len()
+            ));
+        }
+        Ok(self.stack[self.stack.len() - n..].to_vec())
+    }
+
+    fn pop_int(&mut self) -> TxResult<IntValue<'ctx>> {
+        match self.pop_val()? {
+            BasicValueEnum::IntValue(v) => Ok(v),
+            _ => Err("expected i32/i64 operand".to_string()),
+        }
+    }
+
+    fn pop_float(&mut self) -> TxResult<FloatValue<'ctx>> {
+        match self.pop_val()? {
+            BasicValueEnum::FloatValue(v) => Ok(v),
+            _ => Err("expected f32/f64 operand".to_string()),
+        }
+    }
+
+    fn resolve_blocktype(&self, bt: &BlockType) -> TxResult<(Vec<ValType>, Vec<ValType>)> {
+        Ok(match bt {
+            BlockType::Empty => (vec![], vec![]),
+            BlockType::Type(v) => (vec![], vec![*v]),
+            BlockType::FuncType(i) => {
+                let sig = self
+                    .plan
+                    .sig_of_type(*i)
+                    .map_err(|e| e.to_string())?
+                    .clone();
+                (sig.params, sig.results)
+            }
+        })
+    }
+
+    /// Record a branch to frame `idx` from the current block.
+    /// Returns the branch target block.
+    fn record_branch(&mut self, idx: usize) -> TxResult<BasicBlock<'ctx>> {
+        let (arity, is_loop, branch_bb) = {
+            let f = self
+                .frames
+                .get(idx)
+                .ok_or_else(|| "branch depth out of range".to_string())?;
+            let arity = if f.kind == FrameKind::Loop {
+                f.params.len()
+            } else {
+                f.results.len()
+            };
+            (arity, f.kind == FrameKind::Loop, f.branch_bb)
+        };
+        let vals = self.peek_n(arity)?;
+        let from = self.cur_bb()?;
+        if is_loop {
+            let phis = self.frames[idx].loop_phis.clone();
+            if phis.len() != vals.len() {
+                return Err("loop phi/param count mismatch".to_string());
+            }
+            for (phi, v) in phis.iter().zip(vals.iter()) {
+                phi.add_incoming(&[(v, from)]);
+            }
+        } else {
+            self.frames[idx].merge_preds.push((from, vals));
+        }
+        Ok(branch_bb)
+    }
+
+    fn frame_index(&self, depth: u32) -> TxResult<usize> {
+        let d = depth as usize;
+        if d >= self.frames.len() {
+            return Err(format!(
+                "branch depth {depth} out of range ({} frames)",
+                self.frames.len()
+            ));
+        }
+        Ok(self.frames.len() - 1 - d)
+    }
+
+    fn do_br(&mut self, depth: u32) -> TxResult<()> {
+        let idx = self.frame_index(depth)?;
+        let target = self.record_branch(idx)?;
+        let base = self.frames[idx].base_height;
+        Self::map(self.builder.build_unconditional_branch(target))?;
+        self.stack.truncate(base);
+        self.unreachable = true;
+        Ok(())
+    }
+
+    fn do_return(&mut self) -> TxResult<()> {
+        let vals = self.peek_n(self.sig.results.len())?;
+        let from = self.cur_bb()?;
+        let target = self.frames[0].branch_bb;
+        self.frames[0].merge_preds.push((from, vals));
+        Self::map(self.builder.build_unconditional_branch(target))?;
+        self.stack.clear();
+        self.unreachable = true;
+        Ok(())
+    }
+
+    /// Resolve merge predecessors into result values. The builder
+    /// must already be positioned at the (empty) merge block.
+    fn resolve_merge(
+        &mut self,
+        preds: &[(BasicBlock<'ctx>, Vec<BasicValueEnum<'ctx>>)],
+        tys: &[ValType],
+    ) -> TxResult<Vec<BasicValueEnum<'ctx>>> {
+        if preds.len() == 1 {
+            return Ok(preds[0].1.clone());
+        }
+        if preds.iter().any(|(_, vs)| vs.len() != tys.len()) {
+            return Err("merge predecessor arity mismatch".to_string());
+        }
+        let mut out = Vec::with_capacity(tys.len());
+        for (i, ty) in tys.iter().enumerate() {
+            let phi = Self::map(self.builder.build_phi(self.ty(ty), "merge"))?;
+            let incoming: Vec<(&dyn BasicValue<'ctx>, BasicBlock<'ctx>)> = preds
+                .iter()
+                .map(|(bb, vs)| (&vs[i] as &dyn BasicValue<'ctx>, *bb))
+                .collect();
+            phi.add_incoming(&incoming);
+            out.push(phi.as_basic_value());
+        }
+        Ok(out)
+    }
+
+    fn build_return_vals(&mut self, vals: Vec<BasicValueEnum<'ctx>>) -> TxResult<()> {
+        if vals.is_empty() {
+            Self::map(self.builder.build_return(None))?;
+            return Ok(());
+        }
+        if vals.len() == 1 {
+            Self::map(self.builder.build_return(Some(&vals[0])))?;
+            return Ok(());
+        }
+        let tys: Vec<BasicTypeEnum<'ctx>> =
+            self.sig.results.iter().map(|t| self.ty(t)).collect();
+        let struct_ty = self.ctx.struct_type(&tys, false);
+        let mut agg = struct_ty.get_undef().as_basic_value_enum();
+        for (i, v) in vals.iter().enumerate() {
+            let cur = match agg {
+                BasicValueEnum::StructValue(s) => s,
+                _ => return Err("struct return: not a struct".to_string()),
+            };
+            agg = Self::map(self.builder.build_insert_value(cur, *v, i as u32, ""))?
+                .as_basic_value_enum();
+        }
+        Self::map(self.builder.build_return(Some(&agg)))?;
+        Ok(())
+    }
+
+    fn enter_block(&mut self, bt: &BlockType) -> TxResult<()> {
+        let (params, results) = self.resolve_blocktype(bt)?;
+        if self.unreachable {
+            let base = self.stack.len();
+            let body = self.append_bb("block.body");
+            let merge = self.append_bb("block.merge");
+            self.position(body);
+            for p in &params {
+                let z = self.zero_of(p);
+                self.push(z);
+            }
+            self.frames.push(Frame {
+                kind: FrameKind::Block,
+                params,
+                results,
+                branch_bb: merge,
+                merge_bb: Some(merge),
+                else_bb: None,
+                had_else: false,
+                dead_entered: true,
+                base_height: base,
+                if_params: vec![],
+                merge_preds: vec![],
+                loop_phis: vec![],
+            });
+            return Ok(());
+        }
+        let vals = self.pop_n(params.len())?;
+        let base = self.stack.len();
+        let body = self.append_bb("block.body");
+        let merge = self.append_bb("block.merge");
+        Self::map(self.builder.build_unconditional_branch(body))?;
+        self.position(body);
+        self.stack.extend(vals);
+        self.frames.push(Frame {
+            kind: FrameKind::Block,
+            params,
+            results,
+            branch_bb: merge,
+            merge_bb: Some(merge),
+            else_bb: None,
+            had_else: false,
+            dead_entered: false,
+            base_height: base,
+            if_params: vec![],
+            merge_preds: vec![],
+            loop_phis: vec![],
+        });
+        Ok(())
+    }
+
+    fn enter_loop(&mut self, bt: &BlockType) -> TxResult<()> {
+        let (params, results) = self.resolve_blocktype(bt)?;
+        if self.unreachable {
+            let base = self.stack.len();
+            let header = self.append_bb("loop.header");
+            let exit = self.append_bb("loop.exit");
+            self.position(header);
+            for p in &params {
+                let z = self.zero_of(p);
+                self.push(z);
+            }
+            self.frames.push(Frame {
+                kind: FrameKind::Loop,
+                params,
+                results,
+                branch_bb: header,
+                merge_bb: Some(exit),
+                else_bb: None,
+                had_else: false,
+                dead_entered: true,
+                base_height: base,
+                if_params: vec![],
+                merge_preds: vec![],
+                loop_phis: vec![],
+            });
+            return Ok(());
+        }
+        let vals = self.pop_n(params.len())?;
+        let base = self.stack.len();
+        let pre = self.cur_bb()?;
+        let header = self.append_bb("loop.header");
+        let exit = self.append_bb("loop.exit");
+        Self::map(self.builder.build_unconditional_branch(header))?;
+        self.position(header);
+        let mut phis = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let phi = Self::map(self.builder.build_phi(self.ty(p), "loop.param"))?;
+            phi.add_incoming(&[(&vals[i], pre)]);
+            self.push(phi.as_basic_value());
+            phis.push(phi);
+        }
+        self.frames.push(Frame {
+            kind: FrameKind::Loop,
+            params,
+            results,
+            branch_bb: header,
+            merge_bb: Some(exit),
+            else_bb: None,
+            had_else: false,
+            dead_entered: false,
+            base_height: base,
+            if_params: vec![],
+            merge_preds: vec![],
+            loop_phis: phis,
+        });
+        Ok(())
+    }
+
+    fn enter_if(&mut self, bt: &BlockType) -> TxResult<()> {
+        let (params, results) = self.resolve_blocktype(bt)?;
+        if self.unreachable {
+            let base = self.stack.len();
+            let then_bb = self.append_bb("if.then");
+            let else_bb = self.append_bb("if.else");
+            let merge = self.append_bb("if.merge");
+            self.position(then_bb);
+            let zeros: Vec<BasicValueEnum<'ctx>> =
+                params.iter().map(|p| self.zero_of(p)).collect();
+            self.stack.extend(zeros.iter().copied());
+            self.frames.push(Frame {
+                kind: FrameKind::If,
+                params,
+                results,
+                branch_bb: merge,
+                merge_bb: Some(merge),
+                else_bb: Some(else_bb),
+                had_else: false,
+                dead_entered: true,
+                base_height: base,
+                if_params: zeros,
+                merge_preds: vec![],
+                loop_phis: vec![],
+            });
+            return Ok(());
+        }
+        let cond = self.pop_int()?;
+        let cond1 = Self::map(self.builder.build_int_compare(
+            IntPredicate::NE,
+            cond,
+            self.ctx.i32_type().const_zero(),
+            "if.cond",
+        ))?;
+        let vals = self.pop_n(params.len())?;
+        let base = self.stack.len();
+        let then_bb = self.append_bb("if.then");
+        let else_bb = self.append_bb("if.else");
+        let merge = self.append_bb("if.merge");
+        Self::map(self.builder.build_conditional_branch(cond1, then_bb, else_bb))?;
+        self.position(then_bb);
+        self.stack.extend(vals.iter().copied());
+        self.frames.push(Frame {
+            kind: FrameKind::If,
+            params,
+            results,
+            branch_bb: merge,
+            merge_bb: Some(merge),
+            else_bb: Some(else_bb),
+            had_else: false,
+            dead_entered: false,
+            base_height: base,
+            if_params: vals,
+            merge_preds: vec![],
+            loop_phis: vec![],
+        });
+        Ok(())
+    }
+
+    fn handle_else(&mut self) -> TxResult<()> {
+        let fi = self.frames.len() - 1;
+        let (else_bb, merge_bb, base, if_params, results, dead_entered, kind, had_else) = {
+            let f = self
+                .frames
+                .get(fi)
+                .ok_or_else(|| "else without frame".to_string())?;
+            (
+                f.else_bb,
+                f.merge_bb,
+                f.base_height,
+                f.if_params.clone(),
+                f.results.clone(),
+                f.dead_entered,
+                f.kind,
+                f.had_else,
+            )
+        };
+        if kind != FrameKind::If || had_else {
+            return Err("else without matching if".to_string());
+        }
+        let else_bb = else_bb.ok_or_else(|| "if frame without else block".to_string())?;
+        let merge_bb = merge_bb.ok_or_else(|| "if frame without merge block".to_string())?;
+        if dead_entered {
+            self.position(else_bb);
+            Self::map(self.builder.build_unreachable())?;
+            self.stack.truncate(base);
+            self.stack.extend(if_params.iter().copied());
+            // still unreachable
+        } else {
+            if !self.unreachable {
+                let vals = self.peek_n(results.len())?;
+                let from = self.cur_bb()?;
+                self.frames[fi].merge_preds.push((from, vals));
+                Self::map(self.builder.build_unconditional_branch(merge_bb))?;
+            }
+            self.position(else_bb);
+            self.stack.truncate(base);
+            self.stack.extend(if_params.iter().copied());
+            self.unreachable = false;
+        }
+        self.frames[fi].had_else = true;
+        Ok(())
+    }
+
+    fn handle_end(&mut self) -> TxResult<()> {
+        let frame = self
+            .frames
+            .pop()
+            .ok_or_else(|| "end without frame".to_string())?;
+        match frame.kind {
+            FrameKind::Loop => {
+                let merge = frame
+                    .merge_bb
+                    .ok_or_else(|| "loop without exit block".to_string())?;
+                let fallthrough = if !self.unreachable && !frame.dead_entered {
+                    let vals = self.peek_n(frame.results.len())?;
+                    Self::map(self.builder.build_unconditional_branch(merge))?;
+                    Some(vals)
+                } else {
+                    None
+                };
+                self.position(merge);
+                self.stack.truncate(frame.base_height);
+                match fallthrough {
+                    Some(vals) => {
+                        self.unreachable = false;
+                        self.stack.extend(vals);
+                    }
+                    None => {
+                        Self::map(self.builder.build_unreachable())?;
+                        self.unreachable = true;
+                        for r in &frame.results {
+                            let z = self.zero_of(r);
+                            self.stack.push(z);
+                        }
+                    }
+                }
+            }
+            FrameKind::Block | FrameKind::Function => {
+                let merge = frame
+                    .merge_bb
+                    .ok_or_else(|| "block without merge block".to_string())?;
+                let mut preds = frame.merge_preds;
+                if !self.unreachable && !frame.dead_entered {
+                    let vals = self.peek_n(frame.results.len())?;
+                    let from = self.cur_bb()?;
+                    preds.push((from, vals));
+                    Self::map(self.builder.build_unconditional_branch(merge))?;
+                }
+                self.position(merge);
+                if preds.is_empty() {
+                    Self::map(self.builder.build_unreachable())?;
+                    self.unreachable = true;
+                    self.stack.truncate(frame.base_height);
+                    for r in &frame.results {
+                        let z = self.zero_of(r);
+                        self.stack.push(z);
+                    }
+                } else {
+                    let vals = self.resolve_merge(&preds, &frame.results)?;
+                    self.unreachable = false;
+                    if frame.kind == FrameKind::Function {
+                        self.build_return_vals(vals)?;
+                    } else {
+                        self.stack.truncate(frame.base_height);
+                        self.stack.extend(vals);
+                    }
+                }
+            }
+            FrameKind::If => {
+                let merge = frame
+                    .merge_bb
+                    .ok_or_else(|| "if without merge block".to_string())?;
+                let mut preds = frame.merge_preds;
+                if frame.had_else {
+                    if !self.unreachable && !frame.dead_entered {
+                        let vals = self.peek_n(frame.results.len())?;
+                        let from = self.cur_bb()?;
+                        preds.push((from, vals));
+                        Self::map(self.builder.build_unconditional_branch(merge))?;
+                    }
+                } else if !frame.dead_entered {
+                    // Then fall-through (if reachable) is a merge
+                    // predecessor too...
+                    if !self.unreachable {
+                        let vals = self.peek_n(frame.results.len())?;
+                        let from = self.cur_bb()?;
+                        preds.push((from, vals));
+                        Self::map(self.builder.build_unconditional_branch(merge))?;
+                    }
+                    // ...and the skipped-then path reaches the merge
+                    // with the if's param values.
+                    let else_bb = frame
+                        .else_bb
+                        .ok_or_else(|| "if without else block".to_string())?;
+                    self.position(else_bb);
+                    Self::map(self.builder.build_unconditional_branch(merge))?;
+                    preds.push((else_bb, frame.if_params.clone()));
+                }
+                self.position(merge);
+                if preds.is_empty() {
+                    Self::map(self.builder.build_unreachable())?;
+                    self.unreachable = true;
+                    self.stack.truncate(frame.base_height);
+                    for r in &frame.results {
+                        let z = self.zero_of(r);
+                        self.stack.push(z);
+                    }
+                } else {
+                    let vals = self.resolve_merge(&preds, &frame.results)?;
+                    self.unreachable = false;
+                    self.stack.truncate(frame.base_height);
+                    self.stack.extend(vals);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn intrinsic(
+        &mut self,
+        name: &str,
+        ty: BasicTypeEnum<'ctx>,
+        args: &[BasicValueEnum<'ctx>],
+    ) -> TxResult<BasicValueEnum<'ctx>> {
+        let intr = Intrinsic::find(name)
+            .ok_or_else(|| format!("unknown LLVM intrinsic {name}"))?;
+        let decl = intr
+            .get_declaration(self.module, &[ty])
+            .ok_or_else(|| format!("cannot declare intrinsic {name}"))?;
+        let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            args.iter().map(|a| (*a).into()).collect();
+        let call = Self::map(self.builder.build_call(decl, &meta, ""))?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(v) => Ok(v),
+            ValueKind::Instruction(_) => Err(format!("intrinsic {name} returned void")),
+        }
+    }
+
+    fn ty_suffix(ty: &BasicTypeEnum<'ctx>) -> TxResult<String> {
+        Ok(match ty {
+            BasicTypeEnum::IntType(t) => format!("i{}", t.get_bit_width()),
+            BasicTypeEnum::FloatType(t) => {
+                if *t == t.get_context().f32_type() {
+                    "f32".to_string()
+                } else {
+                    "f64".to_string()
+                }
+            }
+            _ => return Err("intrinsic on unsupported type".to_string()),
+        })
+    }
+
+    fn push_zext_i32(&mut self, v: IntValue<'ctx>) -> TxResult<()> {
+        let out = Self::map(
+            self.builder
+                .build_int_z_extend(v, self.ctx.i32_type(), ""),
+        )?;
+        self.push(out.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn push_int_cmp(&mut self, pred: IntPredicate) -> TxResult<()> {
+        let rhs = self.pop_int()?;
+        let lhs = self.pop_int()?;
+        let c = Self::map(self.builder.build_int_compare(pred, lhs, rhs, ""))?;
+        self.push_zext_i32(c)
+    }
+
+    fn push_float_cmp(&mut self, pred: FloatPredicate) -> TxResult<()> {
+        let rhs = self.pop_float()?;
+        let lhs = self.pop_float()?;
+        let c = Self::map(self.builder.build_float_compare(pred, lhs, rhs, ""))?;
+        self.push_zext_i32(c)
+    }
+
+    fn mask_shift(
+        &mut self,
+        v: IntValue<'ctx>,
+        bits: u32,
+    ) -> TxResult<IntValue<'ctx>> {
+        Self::map(self.builder.build_and(
+            v,
+            v.get_type().const_int((bits - 1) as u64, false),
+            "",
+        ))
+    }
+
+    fn push_int_binop(&mut self, op: IntBin) -> TxResult<()> {
+        let rhs = self.pop_int()?;
+        let lhs = self.pop_int()?;
+        let bits = lhs.get_type().get_bit_width();
+        let out = match op {
+            IntBin::Add => Self::map(self.builder.build_int_add(lhs, rhs, ""))?,
+            IntBin::Sub => Self::map(self.builder.build_int_sub(lhs, rhs, ""))?,
+            IntBin::Mul => Self::map(self.builder.build_int_mul(lhs, rhs, ""))?,
+            IntBin::DivS => Self::map(self.builder.build_int_signed_div(lhs, rhs, ""))?,
+            IntBin::DivU => Self::map(self.builder.build_int_unsigned_div(lhs, rhs, ""))?,
+            IntBin::RemS => Self::map(self.builder.build_int_signed_rem(lhs, rhs, ""))?,
+            IntBin::RemU => Self::map(self.builder.build_int_unsigned_rem(lhs, rhs, ""))?,
+            IntBin::And => Self::map(self.builder.build_and(lhs, rhs, ""))?,
+            IntBin::Or => Self::map(self.builder.build_or(lhs, rhs, ""))?,
+            IntBin::Xor => Self::map(self.builder.build_xor(lhs, rhs, ""))?,
+            IntBin::Shl | IntBin::ShrS | IntBin::ShrU | IntBin::Rotl | IntBin::Rotr => {
+                // Wasm masks the shift count modulo the bit width;
+                // an oversized LLVM shift is poison.
+                let sh = self.mask_shift(rhs, bits)?;
+                match op {
+                    IntBin::Shl => Self::map(self.builder.build_left_shift(lhs, sh, ""))?,
+                    IntBin::ShrS => {
+                        Self::map(self.builder.build_right_shift(lhs, sh, true, ""))?
+                    }
+                    IntBin::ShrU => {
+                        Self::map(self.builder.build_right_shift(lhs, sh, false, ""))?
+                    }
+                    IntBin::Rotl => {
+                        let ty = lhs.get_type().into();
+                        let r = self.intrinsic(
+                            &format!("llvm.fshl.{}", Self::ty_suffix(&ty)?),
+                            ty,
+                            &[lhs.as_basic_value_enum(), lhs.as_basic_value_enum(), sh.as_basic_value_enum()],
+                        )?;
+                        self.push(r);
+                        return Ok(());
+                    }
+                    IntBin::Rotr => {
+                        let ty = lhs.get_type().into();
+                        let r = self.intrinsic(
+                            &format!("llvm.fshr.{}", Self::ty_suffix(&ty)?),
+                            ty,
+                            &[lhs.as_basic_value_enum(), lhs.as_basic_value_enum(), sh.as_basic_value_enum()],
+                        )?;
+                        self.push(r);
+                        return Ok(());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+        self.push(out.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn push_float_binop(&mut self, op: FloatBin) -> TxResult<()> {
+        let rhs = self.pop_float()?;
+        let lhs = self.pop_float()?;
+        let out = match op {
+            FloatBin::Add => Self::map(self.builder.build_float_add(lhs, rhs, ""))?,
+            FloatBin::Sub => Self::map(self.builder.build_float_sub(lhs, rhs, ""))?,
+            FloatBin::Mul => Self::map(self.builder.build_float_mul(lhs, rhs, ""))?,
+            FloatBin::Div => Self::map(self.builder.build_float_div(lhs, rhs, ""))?,
+            FloatBin::Min | FloatBin::Max | FloatBin::Copysign => {
+                // llvm.minimum/maximum propagate NaN and handle
+                // signed zeros the wasm way; llvm.copysign is exact.
+                let (name, ty) = match op {
+                    FloatBin::Min => ("llvm.minimum", lhs.get_type()),
+                    FloatBin::Max => ("llvm.maximum", lhs.get_type()),
+                    _ => ("llvm.copysign", lhs.get_type()),
+                };
+                let ty: BasicTypeEnum<'ctx> = ty.into();
+                let r = self.intrinsic(
+                    &format!("{}.{}", name, Self::ty_suffix(&ty)?),
+                    ty,
+                    &[lhs.as_basic_value_enum(), rhs.as_basic_value_enum()],
+                )?;
+                self.push(r);
+                return Ok(());
+            }
+        };
+        self.push(out.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn push_float_unary(&mut self, op: FloatUnary) -> TxResult<()> {
+        let v = self.pop_float()?;
+        let ty: BasicTypeEnum<'ctx> = v.get_type().into();
+        let suffix = Self::ty_suffix(&ty)?;
+        let out = match op {
+            FloatUnary::Neg => Self::map(self.builder.build_float_neg(v, ""))?,
+            FloatUnary::Abs => {
+                let r = self.intrinsic(
+                    &format!("llvm.fabs.{suffix}"),
+                    ty,
+                    &[v.as_basic_value_enum()],
+                )?;
+                self.push(r);
+                return Ok(());
+            }
+            FloatUnary::Ceil => {
+                let r = self.intrinsic(
+                    &format!("llvm.ceil.{suffix}"),
+                    ty,
+                    &[v.as_basic_value_enum()],
+                )?;
+                self.push(r);
+                return Ok(());
+            }
+            FloatUnary::Floor => {
+                let r = self.intrinsic(
+                    &format!("llvm.floor.{suffix}"),
+                    ty,
+                    &[v.as_basic_value_enum()],
+                )?;
+                self.push(r);
+                return Ok(());
+            }
+            FloatUnary::Trunc => {
+                let r = self.intrinsic(
+                    &format!("llvm.trunc.{suffix}"),
+                    ty,
+                    &[v.as_basic_value_enum()],
+                )?;
+                self.push(r);
+                return Ok(());
+            }
+            FloatUnary::Nearest => {
+                let r = self.intrinsic(
+                    &format!("llvm.rint.{suffix}"),
+                    ty,
+                    &[v.as_basic_value_enum()],
+                )?;
+                self.push(r);
+                return Ok(());
+            }
+            FloatUnary::Sqrt => {
+                let r = self.intrinsic(
+                    &format!("llvm.sqrt.{suffix}"),
+                    ty,
+                    &[v.as_basic_value_enum()],
+                )?;
+                self.push(r);
+                return Ok(());
+            }
+        };
+        self.push(out.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn push_int_unary(&mut self, op: IntUnary) -> TxResult<()> {
+        let v = self.pop_int()?;
+        match op {
+            IntUnary::Eqz => {
+                let c = Self::map(self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    v,
+                    v.get_type().const_zero(),
+                    "",
+                ))?;
+                self.push_zext_i32(c)
+            }
+            IntUnary::Clz | IntUnary::Ctz | IntUnary::Popcnt => {
+                let name = match op {
+                    IntUnary::Clz => "llvm.ctlz",
+                    IntUnary::Ctz => "llvm.cttz",
+                    _ => "llvm.ctpop",
+                };
+                let ty: BasicTypeEnum<'ctx> = v.get_type().into();
+                let suffix = Self::ty_suffix(&ty)?;
+                let mut args = vec![v.as_basic_value_enum()];
+                if op != IntUnary::Popcnt {
+                    // is_zero_undef = false: clz(0)/ctz(0) yield the
+                    // bit width, as wasm requires.
+                    args.push(
+                        self.ctx
+                            .bool_type()
+                            .const_int(0, false)
+                            .as_basic_value_enum(),
+                    );
+                }
+                let r = self.intrinsic(&format!("{name}.{suffix}"), ty, &args)?;
+                self.push(r);
+                Ok(())
+            }
+        }
+    }
+
+    fn push_extend_small(&mut self, from_bits: u32) -> TxResult<()> {
+        // i32.extend8_s / i64.extend8_s etc: truncate then sextend.
+        let v = self.pop_int()?;
+        let dest_ty = v.get_type();
+        let bits = dest_ty.get_bit_width();
+        let small = match (bits, from_bits) {
+            (32, 8) => self.ctx.i8_type(),
+            (32, 16) => self.ctx.i16_type(),
+            (64, 8) => self.ctx.i8_type(),
+            (64, 16) => self.ctx.i16_type(),
+            (64, 32) => self.ctx.i32_type(),
+            _ => return Err(format!("extend{from_bits} on i{bits}")),
+        };
+        let t = Self::map(self.builder.build_int_truncate(v, small, ""))?;
+        let out = Self::map(self.builder.build_int_s_extend(t, dest_ty, ""))?;
+        self.push(out.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn push_trunc_sat(&mut self, signed: bool, dest_bits: u32) -> TxResult<()> {
+        let v = self.pop_float()?;
+        let fty: BasicTypeEnum<'ctx> = v.get_type().into();
+        let dest_ty = match dest_bits {
+            32 => self.ctx.i32_type(),
+            64 => self.ctx.i64_type(),
+            _ => return Err("trunc_sat dest".to_string()),
+        };
+        let dty: BasicTypeEnum<'ctx> = dest_ty.into();
+        let base = if signed {
+            "llvm.fptosi.sat"
+        } else {
+            "llvm.fptoui.sat"
+        };
+        let name = format!(
+            "{}.{}.{}",
+            base,
+            Self::ty_suffix(&fty)?,
+            Self::ty_suffix(&dty)?
+        );
+        // fptosi.sat overloads on (result, arg) in that order.
+        let intr = Intrinsic::find(&name)
+            .ok_or_else(|| format!("unknown LLVM intrinsic {name}"))?;
+        let decl = intr
+            .get_declaration(self.module, &[dty, fty])
+            .ok_or_else(|| format!("cannot declare intrinsic {name}"))?;
+        let call = Self::map(
+            self.builder
+                .build_call(decl, &[v.as_basic_value_enum().into()], ""),
+        )?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(r) => {
+                self.push(r);
+                Ok(())
+            }
+            ValueKind::Instruction(_) => Err("trunc_sat returned void".to_string()),
+        }
+    }
+
+    fn push_bitcast(&mut self, dest: &ValType) -> TxResult<()> {
+        let v = self.pop_val()?;
+        let out = Self::map(self.builder.build_bit_cast(v, self.ty(dest), ""))?;
+        self.push(out);
+        Ok(())
+    }
+
+    fn run(&mut self, body: &FunctionBody) -> TxResult<()> {
+        let mut ops = body
+            .get_operators_reader()
+            .map_err(|e| e.to_string())?;
+        while !ops.eof() {
+            let op = ops.read().map_err(|e| e.to_string())?;
+            // Structural control is processed in dead code too;
+            // everything else is skipped while unreachable.
+            match &op {
+                Operator::Block { blockty } => {
+                    self.enter_block(blockty)?;
+                    continue;
+                }
+                Operator::Loop { blockty } => {
+                    self.enter_loop(blockty)?;
+                    continue;
+                }
+                Operator::If { blockty } => {
+                    self.enter_if(blockty)?;
+                    continue;
+                }
+                Operator::Else => {
+                    self.handle_else()?;
+                    continue;
+                }
+                Operator::End => {
+                    self.handle_end()?;
+                    continue;
+                }
+                _ => {}
+            }
+            if self.unreachable {
+                continue;
+            }
+            match op {
+                Operator::Unreachable => {
+                    Self::map(self.builder.build_unreachable())?;
+                    let base = self.frames.last().map(|f| f.base_height).unwrap_or(0);
+                    self.stack.truncate(base);
+                    self.unreachable = true;
+                }
+                Operator::Nop => {}
+                Operator::Br { relative_depth } => self.do_br(relative_depth)?,
+                Operator::BrIf { relative_depth } => {
+                    let cond = self.pop_int()?;
+                    let cond1 = Self::map(self.builder.build_int_compare(
+                        IntPredicate::NE,
+                        cond,
+                        self.ctx.i32_type().const_zero(),
+                        "",
+                    ))?;
+                    let idx = self.frame_index(relative_depth)?;
+                    let target = self.record_branch(idx)?;
+                    let fall = self.append_bb("br_if.fall");
+                    Self::map(self.builder.build_conditional_branch(cond1, target, fall))?;
+                    self.position(fall);
+                }
+                Operator::BrTable { targets } => {
+                    let index = self.pop_int()?;
+                    let default = targets.default();
+                    let mut depths: Vec<u32> = targets
+                        .targets()
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?;
+                    depths.push(default);
+                    // One record per distinct target frame: a
+                    // switch terminator is a single predecessor.
+                    let mut seen: Vec<u32> = Vec::new();
+                    let mut case_bbs: Vec<BasicBlock<'ctx>> = Vec::new();
+                    let mut default_bb: Option<BasicBlock<'ctx>> = None;
+                    for (i, d) in depths.iter().enumerate() {
+                        let is_default = i == depths.len() - 1;
+                        let idx = self.frame_index(*d)?;
+                        let bb = self.frames[idx].branch_bb;
+                        if is_default {
+                            default_bb = Some(bb);
+                        } else {
+                            case_bbs.push(bb);
+                        }
+                        if !seen.contains(d) {
+                            seen.push(*d);
+                            self.record_branch(idx)?;
+                        }
+                    }
+                    let cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = case_bbs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, bb)| {
+                            (
+                                self.ctx.i32_type().const_int(i as u64, false),
+                                *bb,
+                            )
+                        })
+                        .collect();
+                    Self::map(self.builder.build_switch(
+                        index,
+                        default_bb.expect("br_table default"),
+                        &cases,
+                    ))?;
+                    let base = self.frames.last().map(|f| f.base_height).unwrap_or(0);
+                    self.stack.truncate(base);
+                    self.unreachable = true;
+                }
+                Operator::Return => self.do_return()?,
+                Operator::Call { function_index } => {
+                    self.do_call(function_index)?;
+                }
+                Operator::Drop => {
+                    self.pop_val()?;
+                }
+                Operator::Select | Operator::TypedSelect { .. } => {
+                    let cond = self.pop_int()?;
+                    let cond1 = Self::map(self.builder.build_int_compare(
+                        IntPredicate::NE,
+                        cond,
+                        self.ctx.i32_type().const_zero(),
+                        "",
+                    ))?;
+                    let false_v = self.pop_val()?;
+                    let true_v = self.pop_val()?;
+                    let out = Self::map(
+                        self.builder.build_select(cond1, true_v, false_v, ""),
+                    )?;
+                    self.push(out);
+                }
+                Operator::LocalGet { local_index } => {
+                    let i = local_index as usize;
+                    let ptr = *self
+                        .locals
+                        .get(i)
+                        .ok_or_else(|| format!("local {local_index} out of range"))?;
+                    let loaded_ty = self.ty(&self.local_tys[i]);
+                    let v = Self::map(self.builder.build_load(loaded_ty, ptr, ""))?;
+                    self.push(v);
+                }
+                Operator::LocalSet { local_index } => {
+                    let v = self.pop_val()?;
+                    let ptr = *self
+                        .locals
+                        .get(local_index as usize)
+                        .ok_or_else(|| format!("local {local_index} out of range"))?;
+                    Self::map(self.builder.build_store(ptr, v))?;
+                }
+                Operator::LocalTee { local_index } => {
+                    let v = *self.stack.last().ok_or_else(|| {
+                        "operand stack underflow".to_string()
+                    })?;
+                    let ptr = *self
+                        .locals
+                        .get(local_index as usize)
+                        .ok_or_else(|| format!("local {local_index} out of range"))?;
+                    Self::map(self.builder.build_store(ptr, v))?;
+                }
+                Operator::GlobalGet { global_index } => {
+                    let g = self
+                        .globals
+                        .get(global_index as usize)
+                        .ok_or_else(|| format!("global {global_index} out of range"))?;
+                    let loaded_ty = self.ty(&self.plan.globals[global_index as usize].ty);
+                    let v = Self::map(
+                        self.builder
+                            .build_load(loaded_ty, g.as_pointer_value(), ""),
+                    )?;
+                    self.push(v);
+                }
+                Operator::GlobalSet { global_index } => {
+                    let v = self.pop_val()?;
+                    let g = self
+                        .globals
+                        .get(global_index as usize)
+                        .ok_or_else(|| format!("global {global_index} out of range"))?;
+                    Self::map(self.builder.build_store(g.as_pointer_value(), v))?;
+                }
+                Operator::RefNull { .. } => {
+                    let v = self.ctx.ptr_type(addr0()).const_null();
+                    self.push(v.as_basic_value_enum());
+                }
+                Operator::RefFunc { function_index } => {
+                    let f = self
+                        .funcs
+                        .get(function_index as usize)
+                        .ok_or_else(|| format!("func {function_index} out of range"))?;
+                    let v = f.as_global_value().as_pointer_value();
+                    self.push(v.as_basic_value_enum());
+                }
+                Operator::RefIsNull => {
+                    let v = self.pop_val()?;
+                    let p = match v {
+                        BasicValueEnum::PointerValue(p) => p,
+                        _ => return Err("ref.is_null on non-pointer".to_string()),
+                    };
+                    let c = Self::map(self.builder.build_is_null(p, ""))?;
+                    self.push_zext_i32(c)?;
+                }
+                Operator::I32Const { value } => {
+                    let v = self
+                        .ctx
+                        .i32_type()
+                        .const_int(value as u32 as u64, false);
+                    self.push(v.as_basic_value_enum());
+                }
+                Operator::I64Const { value } => {
+                    let v = self.ctx.i64_type().const_int(value as u64, false);
+                    self.push(v.as_basic_value_enum());
+                }
+                Operator::F32Const { value } => {
+                    let v = self
+                        .ctx
+                        .f32_type()
+                        .const_float(f32::from_bits(value.bits()) as f64);
+                    self.push(v.as_basic_value_enum());
+                }
+                Operator::F64Const { value } => {
+                    let v = self.ctx.f64_type().const_float(f64::from_bits(value.bits()));
+                    self.push(v.as_basic_value_enum());
+                }
+                // i32
+                Operator::I32Eqz => self.push_int_unary(IntUnary::Eqz)?,
+                Operator::I32Eq => self.push_int_cmp(IntPredicate::EQ)?,
+                Operator::I32Ne => self.push_int_cmp(IntPredicate::NE)?,
+                Operator::I32LtS => self.push_int_cmp(IntPredicate::SLT)?,
+                Operator::I32LtU => self.push_int_cmp(IntPredicate::ULT)?,
+                Operator::I32GtS => self.push_int_cmp(IntPredicate::SGT)?,
+                Operator::I32GtU => self.push_int_cmp(IntPredicate::UGT)?,
+                Operator::I32LeS => self.push_int_cmp(IntPredicate::SLE)?,
+                Operator::I32LeU => self.push_int_cmp(IntPredicate::ULE)?,
+                Operator::I32GeS => self.push_int_cmp(IntPredicate::SGE)?,
+                Operator::I32GeU => self.push_int_cmp(IntPredicate::UGE)?,
+                Operator::I32Clz => self.push_int_unary(IntUnary::Clz)?,
+                Operator::I32Ctz => self.push_int_unary(IntUnary::Ctz)?,
+                Operator::I32Popcnt => self.push_int_unary(IntUnary::Popcnt)?,
+                Operator::I32Add => self.push_int_binop(IntBin::Add)?,
+                Operator::I32Sub => self.push_int_binop(IntBin::Sub)?,
+                Operator::I32Mul => self.push_int_binop(IntBin::Mul)?,
+                Operator::I32DivS => self.push_int_binop(IntBin::DivS)?,
+                Operator::I32DivU => self.push_int_binop(IntBin::DivU)?,
+                Operator::I32RemS => self.push_int_binop(IntBin::RemS)?,
+                Operator::I32RemU => self.push_int_binop(IntBin::RemU)?,
+                Operator::I32And => self.push_int_binop(IntBin::And)?,
+                Operator::I32Or => self.push_int_binop(IntBin::Or)?,
+                Operator::I32Xor => self.push_int_binop(IntBin::Xor)?,
+                Operator::I32Shl => self.push_int_binop(IntBin::Shl)?,
+                Operator::I32ShrS => self.push_int_binop(IntBin::ShrS)?,
+                Operator::I32ShrU => self.push_int_binop(IntBin::ShrU)?,
+                Operator::I32Rotl => self.push_int_binop(IntBin::Rotl)?,
+                Operator::I32Rotr => self.push_int_binop(IntBin::Rotr)?,
+                // i64
+                Operator::I64Eqz => self.push_int_unary(IntUnary::Eqz)?,
+                Operator::I64Eq => self.push_int_cmp(IntPredicate::EQ)?,
+                Operator::I64Ne => self.push_int_cmp(IntPredicate::NE)?,
+                Operator::I64LtS => self.push_int_cmp(IntPredicate::SLT)?,
+                Operator::I64LtU => self.push_int_cmp(IntPredicate::ULT)?,
+                Operator::I64GtS => self.push_int_cmp(IntPredicate::SGT)?,
+                Operator::I64GtU => self.push_int_cmp(IntPredicate::UGT)?,
+                Operator::I64LeS => self.push_int_cmp(IntPredicate::SLE)?,
+                Operator::I64LeU => self.push_int_cmp(IntPredicate::ULE)?,
+                Operator::I64GeS => self.push_int_cmp(IntPredicate::SGE)?,
+                Operator::I64GeU => self.push_int_cmp(IntPredicate::UGE)?,
+                Operator::I64Clz => self.push_int_unary(IntUnary::Clz)?,
+                Operator::I64Ctz => self.push_int_unary(IntUnary::Ctz)?,
+                Operator::I64Popcnt => self.push_int_unary(IntUnary::Popcnt)?,
+                Operator::I64Add => self.push_int_binop(IntBin::Add)?,
+                Operator::I64Sub => self.push_int_binop(IntBin::Sub)?,
+                Operator::I64Mul => self.push_int_binop(IntBin::Mul)?,
+                Operator::I64DivS => self.push_int_binop(IntBin::DivS)?,
+                Operator::I64DivU => self.push_int_binop(IntBin::DivU)?,
+                Operator::I64RemS => self.push_int_binop(IntBin::RemS)?,
+                Operator::I64RemU => self.push_int_binop(IntBin::RemU)?,
+                Operator::I64And => self.push_int_binop(IntBin::And)?,
+                Operator::I64Or => self.push_int_binop(IntBin::Or)?,
+                Operator::I64Xor => self.push_int_binop(IntBin::Xor)?,
+                Operator::I64Shl => self.push_int_binop(IntBin::Shl)?,
+                Operator::I64ShrS => self.push_int_binop(IntBin::ShrS)?,
+                Operator::I64ShrU => self.push_int_binop(IntBin::ShrU)?,
+                Operator::I64Rotl => self.push_int_binop(IntBin::Rotl)?,
+                Operator::I64Rotr => self.push_int_binop(IntBin::Rotr)?,
+                // f32
+                Operator::F32Eq => self.push_float_cmp(FloatPredicate::OEQ)?,
+                Operator::F32Ne => self.push_float_cmp(FloatPredicate::ONE)?,
+                Operator::F32Lt => self.push_float_cmp(FloatPredicate::OLT)?,
+                Operator::F32Gt => self.push_float_cmp(FloatPredicate::OGT)?,
+                Operator::F32Le => self.push_float_cmp(FloatPredicate::OLE)?,
+                Operator::F32Ge => self.push_float_cmp(FloatPredicate::OGE)?,
+                Operator::F32Abs => self.push_float_unary(FloatUnary::Abs)?,
+                Operator::F32Neg => self.push_float_unary(FloatUnary::Neg)?,
+                Operator::F32Ceil => self.push_float_unary(FloatUnary::Ceil)?,
+                Operator::F32Floor => self.push_float_unary(FloatUnary::Floor)?,
+                Operator::F32Trunc => self.push_float_unary(FloatUnary::Trunc)?,
+                Operator::F32Nearest => self.push_float_unary(FloatUnary::Nearest)?,
+                Operator::F32Sqrt => self.push_float_unary(FloatUnary::Sqrt)?,
+                Operator::F32Add => self.push_float_binop(FloatBin::Add)?,
+                Operator::F32Sub => self.push_float_binop(FloatBin::Sub)?,
+                Operator::F32Mul => self.push_float_binop(FloatBin::Mul)?,
+                Operator::F32Div => self.push_float_binop(FloatBin::Div)?,
+                Operator::F32Min => self.push_float_binop(FloatBin::Min)?,
+                Operator::F32Max => self.push_float_binop(FloatBin::Max)?,
+                Operator::F32Copysign => self.push_float_binop(FloatBin::Copysign)?,
+                // f64
+                Operator::F64Eq => self.push_float_cmp(FloatPredicate::OEQ)?,
+                Operator::F64Ne => self.push_float_cmp(FloatPredicate::ONE)?,
+                Operator::F64Lt => self.push_float_cmp(FloatPredicate::OLT)?,
+                Operator::F64Gt => self.push_float_cmp(FloatPredicate::OGT)?,
+                Operator::F64Le => self.push_float_cmp(FloatPredicate::OLE)?,
+                Operator::F64Ge => self.push_float_cmp(FloatPredicate::OGE)?,
+                Operator::F64Abs => self.push_float_unary(FloatUnary::Abs)?,
+                Operator::F64Neg => self.push_float_unary(FloatUnary::Neg)?,
+                Operator::F64Ceil => self.push_float_unary(FloatUnary::Ceil)?,
+                Operator::F64Floor => self.push_float_unary(FloatUnary::Floor)?,
+                Operator::F64Trunc => self.push_float_unary(FloatUnary::Trunc)?,
+                Operator::F64Nearest => self.push_float_unary(FloatUnary::Nearest)?,
+                Operator::F64Sqrt => self.push_float_unary(FloatUnary::Sqrt)?,
+                Operator::F64Add => self.push_float_binop(FloatBin::Add)?,
+                Operator::F64Sub => self.push_float_binop(FloatBin::Sub)?,
+                Operator::F64Mul => self.push_float_binop(FloatBin::Mul)?,
+                Operator::F64Div => self.push_float_binop(FloatBin::Div)?,
+                Operator::F64Min => self.push_float_binop(FloatBin::Min)?,
+                Operator::F64Max => self.push_float_binop(FloatBin::Max)?,
+                Operator::F64Copysign => self.push_float_binop(FloatBin::Copysign)?,
+                // conversions
+                Operator::I32WrapI64 => {
+                    let v = self.pop_int()?;
+                    let out = Self::map(
+                        self.builder.build_int_truncate(v, self.ctx.i32_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::I64ExtendI32S => {
+                    let v = self.pop_int()?;
+                    let out = Self::map(
+                        self.builder.build_int_s_extend(v, self.ctx.i64_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::I64ExtendI32U => {
+                    let v = self.pop_int()?;
+                    let out = Self::map(
+                        self.builder.build_int_z_extend(v, self.ctx.i64_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::I32TruncF32S | Operator::I32TruncF64S => {
+                    let v = self.pop_float()?;
+                    let out = Self::map(
+                        self.builder
+                            .build_float_to_signed_int(v, self.ctx.i32_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::I32TruncF32U | Operator::I32TruncF64U => {
+                    let v = self.pop_float()?;
+                    let out = Self::map(
+                        self.builder
+                            .build_float_to_unsigned_int(v, self.ctx.i32_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::I64TruncF32S | Operator::I64TruncF64S => {
+                    let v = self.pop_float()?;
+                    let out = Self::map(
+                        self.builder
+                            .build_float_to_signed_int(v, self.ctx.i64_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::I64TruncF32U | Operator::I64TruncF64U => {
+                    let v = self.pop_float()?;
+                    let out = Self::map(
+                        self.builder
+                            .build_float_to_unsigned_int(v, self.ctx.i64_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::F32ConvertI32S | Operator::F64ConvertI32S => {
+                    let v = self.pop_int()?;
+                    let ft = if matches!(op, Operator::F32ConvertI32S) {
+                        self.ctx.f32_type()
+                    } else {
+                        self.ctx.f64_type()
+                    };
+                    let out = Self::map(self.builder.build_signed_int_to_float(v, ft, ""))?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::F32ConvertI32U | Operator::F64ConvertI32U => {
+                    let v = self.pop_int()?;
+                    let ft = if matches!(op, Operator::F32ConvertI32U) {
+                        self.ctx.f32_type()
+                    } else {
+                        self.ctx.f64_type()
+                    };
+                    let out = Self::map(self.builder.build_unsigned_int_to_float(v, ft, ""))?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::F32ConvertI64S | Operator::F64ConvertI64S => {
+                    let v = self.pop_int()?;
+                    let ft = if matches!(op, Operator::F32ConvertI64S) {
+                        self.ctx.f32_type()
+                    } else {
+                        self.ctx.f64_type()
+                    };
+                    let out = Self::map(self.builder.build_signed_int_to_float(v, ft, ""))?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::F32ConvertI64U | Operator::F64ConvertI64U => {
+                    let v = self.pop_int()?;
+                    let ft = if matches!(op, Operator::F32ConvertI64U) {
+                        self.ctx.f32_type()
+                    } else {
+                        self.ctx.f64_type()
+                    };
+                    let out = Self::map(self.builder.build_unsigned_int_to_float(v, ft, ""))?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::F32DemoteF64 => {
+                    let v = self.pop_float()?;
+                    let out = Self::map(
+                        self.builder.build_float_trunc(v, self.ctx.f32_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::F64PromoteF32 => {
+                    let v = self.pop_float()?;
+                    let out = Self::map(
+                        self.builder.build_float_ext(v, self.ctx.f64_type(), ""),
+                    )?;
+                    self.push(out.as_basic_value_enum());
+                }
+                Operator::I32ReinterpretF32 => self.push_bitcast(&ValType::I32)?,
+                Operator::I64ReinterpretF64 => self.push_bitcast(&ValType::I64)?,
+                Operator::F32ReinterpretI32 => self.push_bitcast(&ValType::F32)?,
+                Operator::F64ReinterpretI64 => self.push_bitcast(&ValType::F64)?,
+                Operator::I32Extend8S => self.push_extend_small(8)?,
+                Operator::I32Extend16S => self.push_extend_small(16)?,
+                Operator::I64Extend8S => self.push_extend_small(8)?,
+                Operator::I64Extend16S => self.push_extend_small(16)?,
+                Operator::I64Extend32S => self.push_extend_small(32)?,
+                Operator::I32TruncSatF32S | Operator::I32TruncSatF64S => {
+                    self.push_trunc_sat(true, 32)?
+                }
+                Operator::I32TruncSatF32U | Operator::I32TruncSatF64U => {
+                    self.push_trunc_sat(false, 32)?
+                }
+                Operator::I64TruncSatF32S | Operator::I64TruncSatF64S => {
+                    self.push_trunc_sat(true, 64)?
+                }
+                Operator::I64TruncSatF32U | Operator::I64TruncSatF64U => {
+                    self.push_trunc_sat(false, 64)?
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported operator {} (milestone 2)",
+                        op_variant_name(&other)
+                    ));
+                }
+            }
+        }
+        if !self.frames.is_empty() {
+            return Err("function ended with open frames".to_string());
+        }
+        // Dead-region blocks created structurally may lack a
+        // terminator; close them with unreachable.
+        for bb in self.func.get_basic_blocks() {
+            if bb.get_terminator().is_none() {
+                self.builder.position_at_end(bb);
+                Self::map(self.builder.build_unreachable())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn do_call(&mut self, function_index: u32) -> TxResult<()> {
+        let callee = *self
+            .funcs
+            .get(function_index as usize)
+            .ok_or_else(|| format!("call to func {function_index} out of range"))?;
+        let sig = self
+            .plan
+            .sig_of_func(function_index)
+            .map_err(|e| e.to_string())?
+            .clone();
+        let args = self.pop_n(sig.params.len())?;
+        let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            args.iter().map(|a| (*a).into()).collect();
+        let call = Self::map(self.builder.build_call(callee, &meta, ""))?;
+        match sig.results.len() {
+            0 => Ok(()),
+            1 => match call.try_as_basic_value() {
+                ValueKind::Basic(v) => {
+                    self.push(v);
+                    Ok(())
+                }
+                ValueKind::Instruction(_) => Err("call result missing".to_string()),
+            },
+            n => {
+                let agg = match call.try_as_basic_value() {
+                    ValueKind::Basic(BasicValueEnum::StructValue(s)) => s,
+                    _ => return Err("multi-result call did not return a struct".to_string()),
+                };
+                for i in 0..n as u32 {
+                    let field = Self::map(self.builder.build_extract_value(agg, i, ""))?;
+                    self.push(field);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntUnary {
+    Eqz,
+    Clz,
+    Ctz,
+    Popcnt,
+}
+
+/// Translate one defined function body. Errors are plain strings
+/// (the caller falls back to a trapping stub; see module docs).
+#[allow(clippy::too_many_arguments)]
+pub fn translate_function<'ctx>(
+    ctx: &'ctx Context,
+    module: &Module<'ctx>,
+    func: FunctionValue<'ctx>,
+    sig: &Sig,
+    body: &FunctionBody,
+    plan: &Plan,
+    funcs: &[FunctionValue<'ctx>],
+    globals: &[GlobalValue<'ctx>],
+) -> TxResult<()> {
+    let builder = ctx.create_builder();
+    let entry = ctx.append_basic_block(func, "entry");
+    builder.position_at_end(entry);
+
+    // Locals: allocas for params + declared locals.
+    let mut local_tys: Vec<ValType> = sig.params.clone();
+    {
+        let locals = body
+            .get_locals_reader()
+            .map_err(|e| e.to_string())?;
+        for item in locals {
+            let (count, ty) = item.map_err(|e| e.to_string())?;
+            for _ in 0..count {
+                local_tys.push(ty);
+            }
+        }
+    }
+    let mut allocas: Vec<PointerValue<'ctx>> = Vec::with_capacity(local_tys.len());
+    for (i, ty) in local_tys.iter().enumerate() {
+        let name = format!("local{i}");
+        let p = FuncTx::map(builder.build_alloca(llvm_type(ctx, ty), &name))?;
+        allocas.push(p);
+    }
+    let params = func.get_params();
+    if params.len() != sig.params.len() {
+        return Err("param count mismatch".to_string());
+    }
+    for (i, p) in params.iter().enumerate() {
+        FuncTx::map(builder.build_store(allocas[i], *p))?;
+    }
+    // Declared locals are zero-initialized by wasm semantics;
+    // allocas are not.
+    for i in params.len()..local_tys.len() {
+        let zero = match &local_tys[i] {
+            ValType::I32 => ctx.i32_type().const_zero().as_basic_value_enum(),
+            ValType::I64 => ctx.i64_type().const_zero().as_basic_value_enum(),
+            ValType::F32 => ctx.f32_type().const_zero().as_basic_value_enum(),
+            ValType::F64 => ctx.f64_type().const_zero().as_basic_value_enum(),
+            ValType::V128 => ctx
+                .i8_type()
+                .vec_type(16)
+                .const_zero()
+                .as_basic_value_enum(),
+            ValType::Ref(_) => ctx
+                .ptr_type(addr0())
+                .const_null()
+                .as_basic_value_enum(),
+        };
+        FuncTx::map(builder.build_store(allocas[i], zero))?;
+    }
+
+    let exit_bb = ctx.append_basic_block(func, "func.exit");
+    let mut tx = FuncTx {
+        ctx,
+        module,
+        builder,
+        func,
+        sig: sig.clone(),
+        plan,
+        funcs,
+        globals,
+        locals: allocas,
+        local_tys: local_tys.clone(),
+        stack: Vec::new(),
+        frames: vec![Frame {
+            kind: FrameKind::Function,
+            params: vec![],
+            results: sig.results.clone(),
+            branch_bb: exit_bb,
+            merge_bb: Some(exit_bb),
+            else_bb: None,
+            had_else: false,
+            dead_entered: false,
+            base_height: 0,
+            if_params: vec![],
+            merge_preds: vec![],
+            loop_phis: vec![],
+        }],
+        cur: Some(entry),
+        unreachable: false,
+    };
+    tx.run(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::{build_module_with_bodies, BuildStats};
+    use inkwell::OptimizationLevel;
+
+    /// Build a module and call `f` with the JIT-compiled `name`;
+    /// the execution engine (and its code) dies after `f` runs.
+    fn with_jit<F: Copy>(wat: &str, name: &str, f: impl FnOnce(F)) {
+        let bytes = wat::parse_str(wat).expect("assembles");
+        let plan = crate::plan::parse_plan(&bytes).expect("plan");
+        let ctx = Context::create();
+        let (module, stats) = build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
+        assert_eq!(stats.stubbed, 0, "unexpected stubs: {stats:?}");
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .expect("jit engine");
+        let addr = ee.get_function_address(name).expect("function");
+        let fun: F = unsafe { std::mem::transmute_copy(&addr) };
+        f(fun);
+    }
+
+    fn ir_and_stats(wat: &str) -> (String, BuildStats) {
+        let bytes = wat::parse_str(wat).expect("assembles");
+        let plan = crate::plan::parse_plan(&bytes).expect("plan");
+        let ctx = Context::create();
+        let (module, stats) = build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
+        (module.print_to_string().to_string(), stats)
+    }
+
+    #[test]
+    fn arith_and_masked_shifts() {
+        with_jit::<unsafe extern "C" fn(i32, i32) -> i32>(
+            r#"(module (func (export "f") (param i32 i32) (result i32)
+                  (i32.add (i32.mul (i32.add (local.get 0) (local.get 1))
+                                     (i32.xor (local.get 0) (local.get 1)))
+                           (i32.shl (local.get 0) (local.get 1)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(7, 3), 96); // 10*4 + 7<<3
+                assert_eq!(f(1, 33), 1090); // shift masked: 33&31=1
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i32, i32) -> i32>(
+            r#"(module (func (export "f") (param i32 i32) (result i32)
+                  (i32.add (i32.div_s (local.get 0) (local.get 1))
+                           (i32.rem_s (local.get 0) (local.get 1)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(17, 5), 5);
+                assert_eq!(f(-17, 5), -5); // -3 + -2 (truncation)
+            },
+        );
+    }
+
+    #[test]
+    fn clz_ctz_popcnt_rotl() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (i32.add (i32.add (i32.clz (local.get 0)) (i32.ctz (local.get 0)))
+                           (i32.popcnt (local.get 0)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(0), 64);
+                assert_eq!(f(1), 32); // 31 + 0 + 1
+                assert_eq!(f(0xF0), 32); // 24 + 4 + 4
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i32, i32) -> i32>(
+            r#"(module (func (export "f") (param i32 i32) (result i32)
+                  (i32.rotl (local.get 0) (local.get 1))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(0x1234_5678, 8), 0x3456_7812);
+                assert_eq!(f(1, 40), 256); // 40 & 31 = 8
+            },
+        );
+    }
+
+    #[test]
+    fn comparisons_and_eqz() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (i32.add (i32.eqz (local.get 0))
+                           (i32.lt_s (local.get 0) (i32.const 10)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(0), 2);
+                assert_eq!(f(5), 1);
+                assert_eq!(f(20), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn extend_and_reinterpret() {
+        with_jit::<unsafe extern "C" fn(i32) -> i64>(
+            r#"(module (func (export "f") (param i32) (result i64)
+                  (i64.extend_i32_s (i32.extend8_s (local.get 0)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(511), -1);
+                assert_eq!(f(127), 127);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(f32) -> i32>(
+            r#"(module (func (export "f") (param f32) (result i32)
+                  (i32.reinterpret_f32 (local.get 0))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(1.0), 0x3f80_0000);
+            },
+        );
+    }
+
+    #[test]
+    fn float_ops() {
+        with_jit::<unsafe extern "C" fn(f64, f64) -> f64>(
+            r#"(module (func (export "f") (param f64 f64) (result f64)
+                  (f64.add (f64.mul (local.get 0) (local.get 0)) (f64.sqrt (local.get 1)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(3.0, 16.0).to_bits(), 13.0f64.to_bits());
+            },
+        );
+        with_jit::<unsafe extern "C" fn(f64) -> f64>(
+            r#"(module (func (export "f") (param f64) (result f64)
+                  (f64.add (f64.nearest (local.get 0)) (f64.trunc (local.get 0)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(2.6), 5.0);
+                assert_eq!(f(-2.6), -5.0);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(f64, f64) -> f64>(
+            r#"(module (func (export "f") (param f64 f64) (result f64)
+                  (f64.min (local.get 0) (local.get 1))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(5.0, 2.0), 2.0);
+                assert!(f(f64::NAN, 1.0).is_nan()); // wasm min propagates NaN
+            },
+        );
+        with_jit::<unsafe extern "C" fn(f64) -> f64>(
+            r#"(module (func (export "f") (param f64) (result f64)
+                  (f64.copysign (f64.const 3) (local.get 0))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(-1.0), -3.0);
+                assert_eq!(f(1.0), 3.0);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i32) -> f32>(
+            r#"(module (func (export "f") (param i32) (result f32)
+                  (f32.convert_i32_s (local.get 0))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(42), 42.0f32);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(f32) -> f64>(
+            r#"(module (func (export "f") (param f32) (result f64)
+                  (f64.promote_f32 (local.get 0))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(1.5), 1.5f64);
+            },
+        );
+    }
+
+    #[test]
+    fn trunc_sat_saturates() {
+        with_jit::<unsafe extern "C" fn(f64) -> i32>(
+            r#"(module (func (export "f") (param f64) (result i32)
+                  (i32.trunc_sat_f64_s (local.get 0))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(42.9), 42);
+                assert_eq!(f(1e30), i32::MAX);
+                assert_eq!(f(-1e30), i32::MIN);
+                assert_eq!(f(f64::NAN), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn if_else_and_if_without_else() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (if (result i32) (local.get 0)
+                    (then (i32.const 111)) (else (i32.const 222)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(1), 111);
+                assert_eq!(f(0), 222);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i32, i32) -> i32>(
+            r#"(module (func (export "f") (param i32 i32) (result i32)
+                  (if (param i32) (result i32) (local.get 0) (local.get 1)
+                    (then (i32.const 1) (i32.add)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(7, 1), 8);
+                assert_eq!(f(7, 0), 7); // synthetic else path: params pass through
+            },
+        );
+    }
+
+    #[test]
+    fn block_br_phi_and_nested_outer_br() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (block $b (result i32)
+                    (br_if $b (i32.const 10) (local.get 0))
+                    (i32.const 20))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(1), 10); // br_if predecessor -> phi
+                assert_eq!(f(0), 20); // fall-through predecessor
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (block $outer (result i32)
+                    (block $inner (result i32)
+                      (br_if $outer (i32.const 77) (local.get 0))
+                      (i32.const 88))
+                    (i32.const 1) (i32.add))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(1), 77);
+                assert_eq!(f(0), 89);
+            },
+        );
+    }
+
+    #[test]
+    fn loop_with_locals_and_exit_block() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "sum") (param i32) (result i32) (local i32 i32)
+                  (block $exit
+                    (loop $loop
+                      (br_if $exit (i32.ge_s (local.get 2) (local.get 0)))
+                      (local.set 1 (i32.add (local.get 1) (local.get 2)))
+                      (local.set 2 (i32.add (local.get 2) (i32.const 1)))
+                      (br $loop)))
+                  (local.get 1)))"#,
+            "sum",
+            |f| unsafe {
+                assert_eq!(f(5), 10);
+                assert_eq!(f(0), 0);
+                assert_eq!(f(100), 4950);
+            },
+        );
+    }
+
+    #[test]
+    fn loop_with_params_backedge_phi() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "cd") (param i32) (result i32) (local i32 i32)
+                  (local.get 0)
+                  (loop (param i32) (result i32)
+                    (local.set 2)
+                    (local.set 1 (i32.add (local.get 1) (i32.const 1)))
+                    (if (result i32) (i32.eqz (local.get 2))
+                      (then (local.get 1))
+                      (else (i32.sub (local.get 2) (i32.const 1)) (br 1))))))"#,
+            "cd",
+            |f| unsafe {
+                assert_eq!(f(5), 6);
+                assert_eq!(f(0), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn br_table_dispatch() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (block $exit (result i32)
+                    (block $dflt
+                      (block $c2
+                        (block $c1
+                          (block $c0
+                            (br_table $c0 $c1 $c2 $dflt (local.get 0)))
+                          (i32.const 10) (br $exit))
+                        (i32.const 20) (br $exit))
+                      (i32.const 30) (br $exit))
+                    (i32.const 99))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(0), 10);
+                assert_eq!(f(1), 20);
+                assert_eq!(f(2), 30);
+                assert_eq!(f(9), 99);
+                assert_eq!(f(-1), 99);
+            },
+        );
+    }
+
+    #[test]
+    fn early_return_merges_at_exit() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (func (export "f") (param i32) (result i32)
+                  (if (i32.eqz (local.get 0)) (then (i32.const 5) (return)))
+                  (i32.const 9)))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(0), 5);
+                assert_eq!(f(1), 9);
+            },
+        );
+    }
+
+    #[test]
+    fn dead_code_after_br() {
+        with_jit::<unsafe extern "C" fn() -> i32>(
+            r#"(module (func (export "f") (result i32)
+                  (block $b (result i32)
+                    (br $b (i32.const 44))
+                    (unreachable)
+                    (i32.const 55))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(), 44);
+            },
+        );
+    }
+
+    #[test]
+    fn select_locals_and_globals() {
+        with_jit::<unsafe extern "C" fn(i32, i32, i32) -> i32>(
+            r#"(module (func (export "f") (param i32 i32 i32) (result i32) (local i32)
+                  (local.set 3 (i32.add (local.get 0) (local.get 1)))
+                  (select (local.get 3) (local.get 1) (local.get 2))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(10, 20, 1), 30);
+                assert_eq!(f(10, 20, 0), 20);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module (global $g (mut i32) (i32.const 5))
+                  (func (export "bump") (param i32) (result i32)
+                    (global.set $g (i32.add (global.get $g) (local.get 0)))
+                    (global.get $g)))"#,
+            "bump",
+            |f| unsafe {
+                assert_eq!(f(1), 6);
+                assert_eq!(f(2), 8); // global persists across calls
+            },
+        );
+    }
+
+    #[test]
+    fn direct_call_and_multi_result() {
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(
+            r#"(module
+                  (func $pair (param i32) (result i32 i64)
+                    (local.get 0) (i64.extend_i32_s (local.get 0)))
+                  (func (export "f") (param i32) (result i32) (local i64)
+                    (call $pair (local.get 0))
+                    (local.set 1)
+                    (i32.add (local.get 0) (i32.wrap_i64 (local.get 1)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(21), 42);
+                assert_eq!(f(-3), -6);
+            },
+        );
+    }
+
+    #[test]
+    fn unsupported_memory_op_stubs_and_counts() {
+        let (ir, stats) = ir_and_stats(
+            r#"(module (memory 1)
+                  (func (export "load") (result i32)
+                    (i32.load (i32.const 0))))"#,
+        );
+        assert_eq!(stats.translated, 0, "{stats:?}");
+        assert_eq!(stats.stubbed, 1, "{stats:?}");
+        assert_eq!(stats.unsupported, vec![("I32Load".to_string(), 1)], "{stats:?}");
+        assert!(ir.contains("unreachable"), "{ir}");
+    }
+
+    #[test]
+    fn import_call_is_direct() {
+        let (ir, stats) = ir_and_stats(
+            r#"(module (import "env" "log" (func (param i32)))
+                  (func (export "f") (param i32) (call 0 (local.get 0))))"#,
+        );
+        assert_eq!(stats.translated, 1, "{stats:?}");
+        assert!(ir.contains("call void @w2c_env_log("), "{ir}");
+    }
+}

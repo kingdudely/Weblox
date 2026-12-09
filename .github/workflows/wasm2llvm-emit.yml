@@ -1,6 +1,8 @@
 name: wasm2llvm-emit
 
-# Milestone 1 gate: inkwell skeleton emission (tools/wasm2llvm).
+# Milestone 1+2 gate: inkwell emission (tools/wasm2llvm) —
+# skeleton plus translated numeric/control bodies; bodies with
+# still-unsupported operators keep counted trapping stubs.
 # Fixture tests run on LLVM 19 (local dev version) and LLVM 23
 # (the Wasmer-bake-off version, feature-selectable in one crate).
 # The llvm19 job then emits the pinned module, proves the object's
@@ -76,6 +78,9 @@ jobs:
           # Fixture IR is covered by the unit tests above.
           /usr/bin/time -v "$bin" emit "$RUNNER_TEMP/WebClient.wasm" skeleton.o > emit-stats.txt 2> emit-time.txt
           cat emit-stats.txt
+          # Milestone 2: at least some real bodies must translate
+          # (the exact count is recorded per run in FINDINGS.md).
+          grep -E "^defined_funcs_translated [1-9]" emit-stats.txt
           grep -E "Elapsed|Maximum resident" emit-time.txt
           "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
           nm -u skeleton.o | awk '{print $NF}' | sort -u > undef.txt

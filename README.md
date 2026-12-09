@@ -209,6 +209,9 @@ here if it needs to be visible from the README).
   Milestone 1 skeleton emission has landed (pure-signature imports as
   external symbols, static globals/table/data init,
   `weblox_import_refs` link-gate scaffold; defined bodies still trap).
+  Milestone 2 landed next: scalar numeric ops + structured control
+  with SSA phis translate for real; bodies using memory/SIMD/EH ops
+  still stub (counted) until their milestones.
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

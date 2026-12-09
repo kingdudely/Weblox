@@ -1,4 +1,4 @@
-//! Milestone-1 skeleton emission over inkwell.
+//! Skeleton + milestone-2 body emission over inkwell.
 //!
 //! Shape (see `docs/WASM2LLVM.md`): pure wasm signatures (no vmctx,
 //! no hidden arguments) except multi-result functions, which return
@@ -9,8 +9,11 @@
 //! or defined) lives behind `weblox_memory_base`, a `ptr` variable
 //! defined (null) in the engine object that the host declares
 //! `extern` and assigns its mapping to before `weblox_init`.
-//! Defined functions are internal trapping stubs for now; real
-//! bodies arrive in milestone 2+.
+//! Defined functions are internal (`weblox_f<index>`): milestone 2
+//! translates numeric/control bodies for real (see `body.rs`); a
+//! body containing an unsupported operator keeps its trapping
+//! stub and is counted in `BuildStats`. Export wrappers forward
+//! to the real body/import.
 //!
 //! Two scaffolds make the link gate meaningful before real call
 //! sites exist:
@@ -18,8 +21,10 @@
 //!   takes the address of every imported function (and of the
 //!   memory-base variable). Without it, unreferenced declarations
 //!   would emit no relocations and the undefined-symbol gate would
-//!   pass vacuously. Remove once emitted call sites reference the
-//!   imports directly.
+//!   pass vacuously. Real call sites (milestone 2) reference many
+//!   imports directly, but functions still stubbed for unsupported
+//!   operators may be an import's only caller, so the scaffold
+//!   stays until every body translates.
 //! - export wrappers for functions (trapping, milestone 1) and
 //!   real LLVM aliases for memory/globals/tables/tags.
 //!
@@ -30,11 +35,12 @@
 //! milestone 3 adds checked memory ops; milestone-1 init trusts the
 //! module the way the census/plan parser already does.)
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::ffi::CString;
 use std::path::Path;
 
+use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::targets::{
@@ -42,10 +48,12 @@ use inkwell::targets::{
 };
 use inkwell::types::{AsTypeRef, BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, VectorType};
 use inkwell::values::{
-    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, PointerValue,
+    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, PointerValue, ValueKind,
 };
 use inkwell::{AddressSpace, OptimizationLevel};
-use wasmparser::{ExternalKind, ValType};
+use wasmparser::{ExternalKind, FunctionBody, Parser, Payload, ValType};
+
+use crate::body;
 
 use crate::plan::{ConstVal, DataSegKind, ElemItem, ElemSegKind, Plan, PlanImportKind, Sig};
 
@@ -68,7 +76,7 @@ fn addr0() -> AddressSpace {
     AddressSpace::from(0u16)
 }
 
-fn llvm_type<'ctx>(ctx: &'ctx Context, ty: &ValType) -> BasicTypeEnum<'ctx> {
+pub(crate) fn llvm_type<'ctx>(ctx: &'ctx Context, ty: &ValType) -> BasicTypeEnum<'ctx> {
     match ty {
         ValType::I32 => ctx.i32_type().into(),
         ValType::I64 => ctx.i64_type().into(),
@@ -193,9 +201,67 @@ fn map_builder<T, E: std::fmt::Display>(
     r.map_err(|e| e.to_string()).map_err(Into::into)
 }
 
-/// Build the skeleton LLVM module for a plan. The returned module
+/// Per-build body-translation tally: how many defined functions
+/// got real bodies, how many kept trapping stubs, and which
+/// unsupported operators caused the stubs (first unsupported
+/// operator per stubbed function, plus `translate-error`).
+#[derive(Debug, Default)]
+pub struct BuildStats {
+    pub translated: u32,
+    pub stubbed: u32,
+    /// (operator name, stubbed-function count), sorted by count
+    /// descending then name.
+    pub unsupported: Vec<(String, u32)>,
+}
+
+/// Collect raw function bodies from module bytes, in defined order.
+pub fn collect_bodies(bytes: &[u8]) -> Result<Vec<FunctionBody<'_>>> {
+    let mut bodies = Vec::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        if let Payload::CodeSectionEntry(body) = payload? {
+            bodies.push(body);
+        }
+    }
+    Ok(bodies)
+}
+
+fn make_stub<'ctx>(ctx: &'ctx Context, builder: &Builder<'ctx>, f: FunctionValue<'ctx>) {
+    for bb in f.get_basic_blocks() {
+        unsafe {
+            let _ = bb.delete();
+        }
+    }
+    let entry = ctx.append_basic_block(f, "entry");
+    builder.position_at_end(entry);
+    let _ = builder.build_unreachable();
+}
+
+/// Build the skeleton LLVM module for a plan (every defined
+/// function is a trapping stub; no bodies). The returned module
 /// borrows `ctx`; verify() has already run.
 pub fn build_module<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Module<'ctx>> {
+    Ok(build_module_inner(ctx, plan, None)?.0)
+}
+
+/// Build with real body translation for supported operators.
+/// Returns the module and the translation tally.
+pub fn build_module_with_bodies<'ctx, 'b>(
+    ctx: &'ctx Context,
+    plan: &Plan,
+    bytes: &'b [u8],
+) -> Result<(Module<'ctx>, BuildStats)>
+where
+    'b: 'ctx,
+{
+    let bodies = collect_bodies(bytes)?;
+    build_module_inner(ctx, plan, Some(&bodies))
+}
+
+fn build_module_inner<'ctx>(
+    ctx: &'ctx Context,
+    plan: &Plan,
+    bodies: Option<&[FunctionBody<'_>]>,
+) -> Result<(Module<'ctx>, BuildStats)> {
     let module = ctx.create_module("weblox");
     let ptr_ty = ctx.ptr_type(addr0());
     let builder = ctx.create_builder();
@@ -242,9 +308,6 @@ pub fn build_module<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Module<'ctx
             wasm_func_type(ctx, plan.sig_of_func(idx)?),
             Some(Linkage::Internal),
         );
-        let entry = ctx.append_basic_block(f, "entry");
-        builder.position_at_end(entry);
-        map_builder(builder.build_unreachable())?;
         funcs.push(f);
     }
 
@@ -358,6 +421,50 @@ pub fn build_module<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Module<'ctx
         }
     }
 
+    // Defined function bodies (milestone 2): translate supported
+    // bodies for real; unsupported ones keep a trapping stub and
+    // are counted. `bodies = None` is the milestone-1 skeleton
+    // path (all stubs).
+    let mut stats = BuildStats::default();
+    {
+        let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
+        let defined = plan.defined_func_start..plan.func_type_indices.len() as u32;
+        for idx in defined {
+            let f = funcs[idx as usize];
+            let sig = plan.sig_of_func(idx)?.clone();
+            let body = bodies.and_then(|bs| {
+                bs.get((idx - plan.defined_func_start) as usize)
+            });
+            match body {
+                None => {
+                    make_stub(ctx, &builder, f);
+                    stats.stubbed += 1;
+                }
+                Some(body) => match body::first_unsupported_op(body) {
+                    Some(op) => {
+                        *unsupported.entry(op).or_insert(0) += 1;
+                        make_stub(ctx, &builder, f);
+                        stats.stubbed += 1;
+                    }
+                    None => match body::translate_function(
+                        ctx, &module, f, &sig, body, plan, &funcs, &globals,
+                    ) {
+                        Ok(()) => stats.translated += 1,
+                        Err(e) => {
+                            eprintln!("wasm2llvm: func {idx} translate fallback: {e}");
+                            *unsupported.entry("translate-error".to_string()).or_insert(0) += 1;
+                            make_stub(ctx, &builder, f);
+                            stats.stubbed += 1;
+                        }
+                    },
+                },
+            }
+        }
+        let mut v: Vec<(String, u32)> = unsupported.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        stats.unsupported = v;
+    }
+
     // Exports: wrappers for functions, aliases for everything else.
     for export in &plan.exports {
         if !reserved.insert(export.name.clone()) {
@@ -377,7 +484,24 @@ pub fn build_module<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Module<'ctx
                 );
                 let entry = ctx.append_basic_block(f, "entry");
                 builder.position_at_end(entry);
-                map_builder(builder.build_unreachable())?;
+                let target = funcs
+                    .get(export.index as usize)
+                    .copied()
+                    .ok_or_else(|| format!("exported func {} out of range", export.index))?;
+                let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = f
+                    .get_params()
+                    .iter()
+                    .map(|p| (*p).into())
+                    .collect();
+                let call = map_builder(builder.build_call(target, &args, ""))?;
+                match call.try_as_basic_value() {
+                    ValueKind::Basic(v) => {
+                        map_builder(builder.build_return(Some(&v)))?;
+                    }
+                    ValueKind::Instruction(_) => {
+                        map_builder(builder.build_return(None))?;
+                    }
+                }
             }
             ExternalKind::Memory => {
                 if export.index != 0 {
@@ -484,7 +608,7 @@ pub fn build_module<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Module<'ctx
     module
         .verify()
         .map_err(|e| -> Box<dyn Error> { format!("LLVM module failed verification: {e}").into() })?;
-    Ok(module)
+    Ok((module, stats))
 }
 
 /// Write `module` as a relocatable object for `triple` (PIC),
@@ -522,7 +646,7 @@ pub fn emit_skeleton_file(
 ) -> Result<String> {
     let plan = crate::plan::parse_plan(bytes)?;
     let ctx = Context::create();
-    let module = build_module(&ctx, &plan)?;
+    let (module, stats) = build_module_with_bodies(&ctx, &plan, bytes)?;
 
     Target::initialize_all(&InitializationConfig::default());
     let triple_ref_owned: String = match &opts.triple {
@@ -549,10 +673,14 @@ pub fn emit_skeleton_file(
         .filter(|d| matches!(d.kind, DataSegKind::Active { .. }))
         .count();
     let mut out = String::new();
-    out.push_str("module weblox (milestone-1 skeleton)\n");
+    out.push_str("module weblox (milestone-2 bodies)\n");
     out.push_str(&format!("triple {triple_ref}\n"));
     out.push_str(&format!("imports_func {func_imports}\n"));
-    out.push_str(&format!("defined_func_stubs {}\n", plan.defined_funcs()));
+    out.push_str(&format!("defined_funcs_translated {}\n", stats.translated));
+    out.push_str(&format!("defined_funcs_stubbed {}\n", stats.stubbed));
+    for (op, n) in &stats.unsupported {
+        out.push_str(&format!("stubbed_unsupported {op} {n}\n"));
+    }
     out.push_str(&format!("exports {}\n", plan.exports.len()));
     out.push_str(&format!("globals {}\n", plan.globals.len()));
     out.push_str(&format!("tables {}\n", plan.tables.len()));
@@ -586,7 +714,8 @@ mod tests {
         let bytes = wat::parse_str(wat).expect("assembles");
         let plan = crate::plan::parse_plan(&bytes).expect("plan");
         let ctx = Context::create();
-        let module = build_module(&ctx, &plan).expect("build");
+        let (module, _stats) =
+            build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
         module.print_to_string().to_string()
     }
 
@@ -598,10 +727,12 @@ mod tests {
             ir.contains("declare i32 @wasi_snapshot_preview1_fd_write(i32, i32, i32, i32)"),
             "{ir}"
         );
-        // defined stub traps; export wrapper traps under the export name
+        // defined body translated (milestone 2); export wrapper
+        // under the export name forwards to it
         assert!(ir.contains("define internal i32 @weblox_f2("), "{ir}");
+        assert!(ir.contains("add i32"), "{ir}");
         assert!(ir.contains("define i32 @add("), "{ir}");
-        assert!(ir.contains("unreachable"), "{ir}");
+        assert!(ir.contains("call i32 @weblox_f2("), "{ir}");
         // memory base variable + imported-memory scaffold slots
         assert!(ir.contains("@weblox_memory_base = global ptr null"), "{ir}");
         assert!(ir.contains("@weblox_import_refs"), "{ir}");
@@ -659,7 +790,9 @@ mod tests {
         let bytes = wat::parse_str(TINY).expect("assembles");
         let plan = crate::plan::parse_plan(&bytes).expect("plan");
         let ctx = Context::create();
-        let module = build_module(&ctx, &plan).expect("build");
+        let (module, stats) =
+            build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
+        assert_eq!(stats.translated, 1, "{stats:?}");
         let path = std::env::temp_dir().join(format!(
             "wasm2llvm-emit-test-{}.o",
             std::process::id()

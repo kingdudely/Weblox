@@ -1,8 +1,9 @@
 # tools/wasm2llvm
 
 Our own direct WebAssembly → LLVM translator for Weblox. Status:
-**milestones 0–1 implemented 2026-12-09**: census/manifest plus the
-inkwell skeleton emitter (trapping stubs; real bodies next).
+**milestones 0–2 implemented 2026-12-09**: census/manifest, the
+inkwell skeleton emitter, and numeric/control body translation
+(bodies with still-unsupported operators keep counted stubs).
 Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
 `docs/FINDINGS.md` for measured numbers. This file is the entry point
 for humans and other AIs starting here.
@@ -73,7 +74,18 @@ build). Reproduce with
    sites land. Gate (`.github/workflows/wasm2llvm-emit.yml`):
    `nm -u` == 348 imports (+ `memcpy` iff active data), links
    against `stub-host` output. Multi-result = struct return.
-2. Numeric + structured control (phis at merges), locals/globals.
+2. **Numeric + structured control (done).** Full scalar i32/i64/
+   f32/f64 arithmetic (incl. saturating truncs, rotates via
+   `llvm.fshl/fshr`, min/max via `llvm.minimum/maximum`),
+   conversions/reinterprets/extends, locals (allocas; declared
+   locals zero-initialized) and globals, direct calls, and
+   block/loop/if with SSA phis at merges + loop-header phis for
+   loop params (`src/body.rs`). Unsupported operators
+   (memory/SIMD/atomics/EH/call_indirect/…) stub the *function*
+   (counted in the emit stats), never a partial body. Known gap:
+   div/rem-by-zero and trapping float→int conversions lower to
+   LLVM poison semantics pending explicit trap checks.
+   29 fixture tests, incl. JIT-executed control-flow cases.
 3. Memory loads/stores + bulk ops + host size/grow symbols.
 4. Tables + `call_indirect` (bounds + structural type-id check).
 5. SIMD subset from the census. 6. Atomics. 7. Tail calls.

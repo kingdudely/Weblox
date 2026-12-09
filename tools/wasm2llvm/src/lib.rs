@@ -19,6 +19,8 @@ pub mod parse;
 pub mod plan;
 
 #[cfg(any(feature = "llvm19", feature = "llvm23"))]
+pub mod body;
+#[cfg(any(feature = "llvm19", feature = "llvm23"))]
 pub mod emit;
 
 pub use parse::{census, manifest, Census, ImportInfo, ModuleInfo};

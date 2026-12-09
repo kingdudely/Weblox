@@ -1,9 +1,10 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–1 are
+Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–2 are
 implemented**: `tools/wasm2llvm` (this repo) contains the census +
-signature-manifest tool and the inkwell skeleton emitter described
-below (trapping defined-function stubs; real bodies are milestone 2+).
+signature-manifest tool, the inkwell skeleton emitter, and
+numeric/control body translation described below (bodies using
+still-unsupported operators keep counted trapping stubs).
 This file records the plan, the source locations and the
 measured facts that bound it, so the work can start without repeating the
 survey. Numbers are measured in this repository unless marked *estimate* or
@@ -238,6 +239,53 @@ fixture tests on LLVM 19 *and* 23, pinned-module skeleton object,
 iff active data exists), and the object must link against the
 generated stub host (`wasm2llvm stub-host`). Numbers from the
 first gate run are recorded in [`FINDINGS.md`](FINDINGS.md).
+
+## Milestone 2 bodies (implemented 2026-12-09)
+
+`src/body.rs` translates defined-function bodies over inkwell:
+one explicit frame stack per function, operand stack as SSA
+values, phis at block/if merges (collected from fall-through +
+branch predecessors; a single predecessor needs no phi), loop
+header phis for loop params seeded from the pre-header and
+completed by back-edges, dead-code tracking after
+`br`/`return`/`unreachable` until a merge with a real precedent
+revives reachability. Locals are allocas (declared locals
+zero-initialized — measured fixture failure when forgotten);
+mem2reg promotion is left to the optimizer pipeline (milestone
+9). Supported: full scalar i32/i64/f32/f64 ops incl. clz/ctz/
+popcnt and rotates (`llvm.fshl/fshr` with masked counts —
+oversized LLVM shifts are poison), saturating truncs
+(`llvm.fptosi.sat` overload order (result, arg) — fixture
+verified), float min/max/copysign via `llvm.minimum`/
+`llvm.maximum`/`llvm.copysign` (NaN-propagating, wasm-shaped),
+conversions/reinterprets/extends, `select`, locals/globals,
+direct `call` (multi-result struct results extracted), `br_table`,
+`ref.null/func/is_null`. Export wrappers now forward to the real
+body (or import) instead of trapping.
+
+Unsupported-operator policy: a pre-scan (`first_unsupported_op`)
+runs before any emission; a body containing one (memory ops →
+milestone 3, `call_indirect` → 4, SIMD → 5, atomics → 6, EH → 8)
+keeps its trapping stub and is counted in the emit stats as
+`stubbed_unsupported <op> <count>` (first unsupported op per
+function). A mid-translation error deletes partial blocks and
+falls back the same way (`translate-error`), so one body cannot
+poison the module build — the count makes such fallbacks visible
+in CI rather than silent. The `weblox_import_refs` scaffold
+stays: stubbed functions may still be an import's only caller,
+so the `nm` gate would otherwise under-report.
+
+Known semantic gaps at milestone 2 (explicit, gated later):
+integer div/rem by zero and trapping float→int conversions
+lower to LLVM instructions with poison (not trap) behaviour on
+overflow/zero — explicit trap checks ride with the
+memory-guard milestone. Fixture tests (29 total under
+`--features llvm19`, incl. 17 JIT-executed body tests) cover
+loops with params/locals, block/if phis, `br_table`, early
+return merging, dead code, globals, multi-result calls, and the
+unsupported-stub path; the full pinned module runs only in CI
+(`wasm2llvm-emit.yml` asserts at least one translated body —
+measured counts/timings in [`FINDINGS.md`](FINDINGS.md)).
 
 ## Work order
 
