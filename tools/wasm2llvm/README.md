@@ -1,11 +1,11 @@
 # tools/wasm2llvm
 
 Our own direct WebAssembly → LLVM translator for Weblox. Status:
-**milestones 0–4 implemented 2026-12-09**: census/manifest, the
+**milestones 0–5 implemented 2026-12-09**: census/manifest, the
 inkwell skeleton emitter, numeric/control body translation,
-checked memory/bulk-memory translation, and tables +
-`call_indirect` (bodies with still-unsupported operators keep
-counted stubs).
+checked memory/bulk-memory translation, tables +
+`call_indirect`, and the full regular SIMD set (bodies with
+still-unsupported operators keep counted stubs).
 Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
 `docs/FINDINGS.md` for measured numbers. This file is the entry point
 for humans and other AIs starting here.
@@ -119,7 +119,18 @@ build). Reproduce with
     translated (+11,290), zero `translate-error`, emit
     88.38 s / object 165,855,440 B — see FINDINGS. 45 fixture
     tests under llvm19 (8 new, incl. linked trap tests).
-5. SIMD subset from the census. 6. Atomics. 7. Tail calls.
+5. **SIMD (done).** The full regular fixed-width set over
+    `<16 x i8>` values bitcast to lane types: checked
+    load/store forms (extend/splat/zero/lane), shuffle,
+    swizzle, splat/extract/replace, all lane arithmetic
+    (saturating via `llvm.*.sat`, shifts masked mod lane
+    bits), cross-width extend/narrow/pairwise/extmul/dot/
+    q15, float intrinsics with NaN-propagating min/max, and
+    lane conversions. Relaxed-SIMD stays unsupported (0
+    sites pinned). Pinned gate: 96,374 translated (+8,863),
+    zero `translate-error`, emit 233.10 s / object
+    286,041,472 B — see FINDINGS. 50 fixture tests.
+6. Atomics. 7. Tail calls.
 8. EH (`try_table`/`throw` → native landing pads; DWARF first, COFF
    later — stock Wasmer panics on COFF, measured).
 9. Full module at full O3, six triples from Ubuntu, symbol manifests.

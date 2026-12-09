@@ -10,6 +10,51 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 5: full regular SIMD set; 96,374 bodies translate; emit 233 s / 9.1 GiB RSS / 286.0 MB object (2026-12-09)
+
+Measured in Weblox CI run `48367979798` (both jobs green;
+pinned module sha256 `89741c54...`):
+
+- **Bodies: 96,374 translated (61.7%), 59,920 stubbed** —
+  exactly +8,863 over milestone 4 (87,511). The stub histogram
+  now contains no SIMD line at all (the workflow asserts no
+  regular-SIMD op stubs a body): it is led by `TryTable`
+  37,636, then atomics (`I32AtomicRmwAdd` 11,343,
+  `I32AtomicLoad8U` 8,114, ...) and `Throw` 3 — milestones
+  6/8 territory. Zero `translate-error` fallbacks.
+- **Emission: 233.10 s wall, 9,086,256 KiB peak RSS, object
+  286,041,472 B** (opt level 0; milestone 4 was 88.38 s /
+  5,291,372 KiB / 165,855,440 B). SIMD roughly tripled emit
+  time and added ~70% object size: 699,952 vector sites now
+  emit real instructions plus a checked-load/store guard
+  sequence each. Undefined symbols unchanged at **359** —
+  the vector intrinsics (`llvm.ceil.v4f32`,
+  `llvm.sadd.sat.v16i8`, `llvm.minimum.v2f64`, ...) lowered
+  without new externs at the baseline triple. Defined
+  symbols 339,222; link gate PASS.
+- Implementation shape: v128 stays `<16 x i8>`; lane ops
+  bitcast to the lane vector type and back, cross-width ops
+  compose shufflevector halves with sext/zext/trunc and
+  clamp-selects, extract/insert chains only for scalar
+  results (bitmask/all_true) and swizzle's dynamic indices.
+  Relaxed-SIMD remains unsupported (0 sites in this build).
+  Two test-expectation bugs found along the way were ours,
+  not the translator's: `avgr_u` rounding needs the
+  `(a^b)&1` term on top of the floor-average identity, and
+  `q15mulr_sat_s(32767,32767)` is exactly 32766
+  (`(32767² + 2¹⁴) >> 15`), not a clamp case. The LLVM
+  verifier caught one real bug: shufflevector operands must
+  share a type, so the two zero-widening conversions use
+  extract/insert instead of shuffling against a wider zero.
+- 50 fixture tests under llvm19 (5 new: int lanes incl.
+  saturating/shift-mask/bitmask/popcnt, shuffle/swizzle/
+  bitselect, float lanes incl. NaN-propagating min and
+  pmin, cross-width incl. narrow clamp and q15, linked
+  SIMD memory incl. an out-of-bounds trap case); clippy
+  `-D warnings` clean on both feature sets. `cargo fmt`
+  was run on `body.rs` only (the rest of the crate was not
+  fmt-clean before and was left alone).
+
 ### wasm2llvm milestone 4: 87,511 bodies translate; descriptors cost 88 s / 5.3 GiB RSS / 165.9 MB object (2026-12-09)
 
 Measured in Weblox CI run `48364745168` (both jobs green;

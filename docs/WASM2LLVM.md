@@ -1,12 +1,12 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–4 are
+Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–5 are
 implemented**: `tools/wasm2llvm` (this repo) contains the census +
 signature-manifest tool, the inkwell skeleton emitter,
 numeric/control body translation, checked memory/bulk-memory
-translation, and tables + `call_indirect` described below
-(bodies using still-unsupported operators keep counted
-trapping stubs).
+translation, tables + `call_indirect`, and the regular SIMD
+set described below (bodies using still-unsupported operators
+keep counted trapping stubs).
 This file records the plan, the source locations and the
 measured facts that bound it, so the work can start without repeating the
 survey. Numbers are measured in this repository unless marked *estimate* or
@@ -266,9 +266,10 @@ direct `call` (multi-result struct results extracted), `br_table`,
 body (or import) instead of trapping.
 
 Unsupported-operator policy: a pre-scan (`first_unsupported_op`)
-runs before any emission; a body containing one (SIMD → 5,
-atomics → 6, EH → 8; memory ops landed in milestone 3 and
-tables/`call_indirect` in milestone 4, both below)
+runs before any emission; a body containing one (atomics → 6,
+EH → 8; memory ops landed in milestone 3, tables/
+`call_indirect` in milestone 4, and SIMD in milestone 5, all
+below)
 keeps its trapping stub and is counted in the emit stats as
 `stubbed_unsupported <op> <count>` (first unsupported op per
 function). A mid-translation error deletes partial blocks and
@@ -355,9 +356,9 @@ unaligned + sign extension, size/grow forwarding, fill/copy
 overlap, init/drop/active lengths, memory64, bounds-check IR).
 
 Still unsupported in this area: atomic loads/stores/RMWs
-(milestone 6), SIMD memory ops (milestone 5), multi-memory and
-GC-array memarg targets (stubbed by name via the pre-scan's
-memory-index guard).
+(milestone 6), multi-memory and GC-array memarg targets
+(stubbed by name via the pre-scan's memory-index guard).
+SIMD memory ops landed in milestone 5 (below).
 
 ## Milestone 4 tables + call_indirect (implemented 2026-12-09)
 
@@ -406,6 +407,65 @@ duplicate-type canonicalization, multi-result indirect,
 table64, get/set/fill, memmove-overlap copy, init/drop,
 grow, and linked-object trap tests for null/OOB/type
 mismatch).
+
+## Milestone 5 SIMD (implemented 2026-12-09)
+
+The full regular fixed-width SIMD set translates (`do_simd`
+in `src/body.rs`, wired into the operator loop ahead of the
+scalar match; the pre-scan's supported list grew in lockstep
+and its memory-index guard now covers the SIMD memarg ops).
+A v128 operand-stack value is the existing `<16 x i8>` LLVM
+type from milestone 1. Lane operations bitcast to the lane
+vector type (`<16 x i8>`, `<8 x i16>`, `<4 x i32>`,
+`<2 x i64>`, `<4 x f32>`, `<2 x f64>`), emit the native LLVM
+vector instruction, and bitcast back:
+
+- **Memory:** `v128.load/store` plus the 8x8/16x4/32x2
+  sign/zero-extending loads, splat loads, zero loads, and
+  load/store-lane forms — all through the milestone-3
+  checked-load path (range guard against `weblox_memory_len`,
+  alignment 1).
+- **Lanes:** splat (scalar truncated/splat-shuffled),
+  extract (with sign/zero-extension to i32 for sub-i32
+  lanes), replace (insertelement), `i8x16.shuffle`
+  (shufflevector with a constant mask), `i8x16.swizzle`
+  (dynamic index: per-lane select chains over extracted
+  bytes, out-of-range → 0).
+- **Integer lanes:** comparisons (icmp → i1 mask vector →
+  sext to lane width), add/sub/mul, saturating add/sub via
+  `llvm.{s,u}{add,sub}.sat.*`, min/max via icmp+select,
+  `avgr_u` via the overflow-free rounding form
+  `(a&b) + ((a^b)>>u 1) + ((a^b)&1)`, shifts (count masked
+  modulo lane bits, scalar-splatted to a vector shift),
+  abs/neg/popcnt, all_true/bitmask via lane-extract
+  reductions, and the v128 bitwise set incl. bitselect.
+- **Cross-width:** extend low/high (shuffle half + sext/
+  zext), extadd-pairwise (even/odd shuffles + extend +
+  add), extmul low/high, `i32x4.dot_i16x8_s`, narrow with
+  saturating clamp-selects before trunc, and
+  `i16x8.q15mulr_sat_s` (widen to i32, rounding add,
+  ashr 15, clamp, trunc).
+- **Float lanes:** add/sub/mul/div, ceil/floor/trunc/
+  nearest/abs/sqrt via the `llvm.*` intrinsics on vectors,
+  NaN-propagating min/max via `llvm.minimum/maximum`,
+  pmin/pmax via compare+select, comparisons via fcmp +
+  sext + bitcast, and the lane conversions (convert,
+  trunc_sat, promote-low, demote-zero, convert-low).
+
+Relaxed-SIMD operators remain unsupported and stub their
+containing function (zero sites in the pinned module,
+census); the old `V128Load` unsupported-fixture now uses a
+relaxed-swizzle stub case instead.
+
+Pinned-module gate (CI run `48367979798`, both jobs green):
+96,374 translated (+8,863), zero `translate-error`, no
+regular-SIMD stub lines (asserted in the workflow), emit
+233.10 s / 9,086,256 KiB RSS / object 286,041,472 B,
+undefined still 359 (vector intrinsics added no externs at
+the baseline triple). The stub histogram is now `TryTable`
+37,636, then atomics, then `Throw` 3. 50 fixture tests
+under llvm19 (5 new SIMD tests, incl. a linked-object
+memory test with an out-of-bounds v128 trap).
 
 ## Work order
 
