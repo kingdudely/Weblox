@@ -1,0 +1,12 @@
+[package]
+name = "rkhost"
+version = "0.2.0"
+edition = "2021"
+description = "Static host for the Weblox Isolated Web App bundle"
+
+[[bin]]
+name = "rkhost"
+path = "src/main.rs"
+
+[dependencies]
+tiny_http = "0.12"

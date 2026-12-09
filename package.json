@@ -1,0 +1,10 @@
+{
+  "name": "weblox-browser",
+  "private": true,
+  "scripts": {
+    "build": "bash tools/build_bundle.sh",
+    "check": "bash tools/check_browser.sh",
+    "dev": "cargo run --manifest-path app/rkhost/Cargo.toml -- --root iwa --port 8770",
+    "serve-static": "python3 -m http.server 8770 --directory build/static"
+  }
+}

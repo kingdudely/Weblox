@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="manifest" href="/.well-known/manifest.webmanifest">
+<meta http-equiv="Content-Security-Policy" content="base-uri 'none'; default-src 'self'; object-src 'none'; frame-src 'self' https:; connect-src 'self' https: wss: blob: data:; script-src 'self' https: 'wasm-unsafe-eval'; img-src 'self' https: blob: data:; media-src 'self' https: blob: data:; font-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; require-trusted-types-for 'script'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Weblox</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  #canvas{width:100vw;height:100vh;display:block;outline:none}
+  #input-container{position:absolute;left:0;top:0;width:0;height:0;overflow:hidden}
+  #input-input,#input-textarea{position:absolute;opacity:0}
+  dialog{border:1px solid #333;border-radius:12px;background:#111;color:#fff;width:min(680px,calc(100vw - 32px));font:14px system-ui,sans-serif}
+  dialog::backdrop{background:rgba(0,0,0,.82)}
+  dialog form{display:grid;gap:12px} dialog label{display:grid;gap:6px} dialog input,dialog textarea{box-sizing:border-box;width:100%;padding:9px;border:1px solid #444;border-radius:6px;background:#080808;color:#fff;font:inherit}
+  dialog textarea{min-height:96px} dialog menu{display:flex;justify-content:flex-end;gap:8px;margin:8px 0 0;padding:0} dialog button{padding:8px 14px;border:1px solid #444;border-radius:6px;background:#1a1a1a;color:#fff;cursor:pointer}
+</style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <div id="input-container"><textarea id="input-textarea"></textarea><input id="input-input"></div>
+
+  <dialog id="launch-dialog">
+    <form id="launch-form" method="dialog">
+      <h2 style="margin:0">Join a Roblox experience</h2>
+      <label>Raw launch string<textarea name="raw" placeholder="roblox-player:1+launchmode:play+gameinfo:...+placelauncherurl:..."></textarea></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <label>Place ID<input name="placeId" inputmode="numeric"></label>
+        <label>Job ID<input name="jobId"></label>
+      </div>
+      <label>gameinfo authentication ticket<input name="gameinfo" autocomplete="off"></label>
+      <label>Wisp server URL<input name="wisp" value="wss://wisp.mercurywork.shop/"></label>
+      <menu><button value="cancel" formnovalidate>Cancel</button><button id="launch-submit" value="join">Join</button></menu>
+    </form>
+  </dialog>
+
+  <div id="loading-overlay" style="display:none">
+    <div id="loading-icon-shell"></div><div id="loading-background-image"></div>
+    <div id="loading-experience-title"></div><div id="loading-experience-creator"></div>
+    <img id="loading-experience-icon" alt=""><span id="loading-verified-badge"></span>
+    <button id="loading-cancel">cancel</button><div id="loading-error-title"></div>
+    <div id="loading-error-message"></div><div id="loading-error-code"></div>
+    <button id="loading-error-leave">leave</button>
+  </div>
+  <div id="status" style="display:none"></div><div id="server" style="display:none"></div><div id="proxyenabled" style="display:none"></div>
+
+  <script src="/coi-serviceworker.js"></script>
+  <script src="/boot.js"></script>
+  <script src="/abi.js"></script>
+  <script src="/wisp-http.js"></script>
+  <script src="/rbx-net.js"></script>
+  <script src="/rupp.js"></script>
+  <script src="/ring.js"></script>
+  <script src="/auth.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

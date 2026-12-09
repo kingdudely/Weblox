@@ -1,0 +1,14 @@
+{
+  "name": "Roblox",
+  "short_name": "Roblox",
+  "description": "Weblox browser client.",
+  "version": "0.5.0",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
