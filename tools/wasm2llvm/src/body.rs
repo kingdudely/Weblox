@@ -1675,10 +1675,10 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             self.builder
                 .build_store(alloca.snap_slot, snap.as_basic_value_enum()),
         )?;
-        for i in 0..self.stack.len() {
-            let v = self.stack[i];
+        let stack_snapshot = self.stack.clone();
+        for (i, v) in stack_snapshot.iter().enumerate() {
             let slot = self.gep_i8(snap, (i as u64) * 16)?;
-            Self::map(self.builder.build_store(slot, v))?;
+            Self::map(self.builder.build_store(slot, *v))?;
         }
         // Register the handler node, then setjmp.
         let prev = self.eh_head_load()?;
@@ -1790,12 +1790,9 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             // operands onto the target's base stack).
             let target_base = self.frames[c.target].base_height;
             let mut restored: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(target_base);
-            for j in 0..target_base {
+            for (j, ty) in site.entry_tys.iter().enumerate().take(target_base) {
                 let slot = self.gep_i8(snap, (j as u64) * 16)?;
-                let v = Self::map(
-                    self.builder
-                        .build_load(site.entry_tys[j], slot, "eh.restore"),
-                )?;
+                let v = Self::map(self.builder.build_load(*ty, slot, "eh.restore"))?;
                 restored.push(v);
             }
             self.stack = restored;
