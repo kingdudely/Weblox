@@ -1,8 +1,8 @@
 name: wasm2llvm-emit
 
-# Milestone 1+2+3 gate: inkwell emission (tools/wasm2llvm) —
-# skeleton plus translated numeric/control/memory bodies; bodies
-# with still-unsupported operators keep counted trapping stubs.
+# Milestone 1+2+3+4 gate: inkwell emission (tools/wasm2llvm) —
+# skeleton plus translated numeric/control/memory/table bodies;
+# bodies with still-unsupported operators keep counted stubs.
 # Fixture tests run on LLVM 19 (local dev version) and LLVM 23
 # (the Wasmer-bake-off version, feature-selectable in one crate).
 # The llvm19 job then emits the pinned module, proves the object's
@@ -88,6 +88,12 @@ jobs:
           # Milestone 2: at least some real bodies must translate
           # (the exact count is recorded per run in FINDINGS.md).
           grep -E "^defined_funcs_translated [1-9]" emit-stats.txt
+          # Milestone 4: call_indirect translates (bounds + type
+          # check via descriptors), so no body may stub for it.
+          if grep -E "^stubbed_unsupported CallIndirect " emit-stats.txt; then
+            echo "call_indirect bodies still stubbed"
+            exit 1
+          fi
           "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
           nm -u skeleton.o | awk '{print $NF}' | sort -u > undef.txt
           nm --defined-only skeleton.o | awk '{print $NF}' | sort -u > defined.txt

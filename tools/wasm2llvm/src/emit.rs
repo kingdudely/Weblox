@@ -1,4 +1,4 @@
-//! Skeleton + milestone-2/3 body emission over inkwell.
+//! Skeleton + milestone-2/3/4 body emission over inkwell.
 //!
 //! Shape (see `docs/WASM2LLVM.md`): pure wasm signatures (no vmctx,
 //! no hidden arguments) except multi-result functions, which return
@@ -15,6 +15,16 @@
 //! `body.rs`); a body containing an unsupported operator keeps its
 //! trapping stub and is counted in `BuildStats`. Export wrappers
 //! forward to the real body/import.
+//!
+//! Milestone 4 (tables): a funcref value is a pointer to a
+//! per-function descriptor `weblox_desc<index>` holding
+//! `{ fn_ptr, canonical_type_id }` (type ids canonicalize
+//! structurally identical signatures, so duplicate type-section
+//! entries match). Tables are mutable descriptor-pointer arrays
+//! sized to their declared maximum when bounded (else their
+//! initial size), with an `i64` length variable per table;
+//! `call_indirect` checks bounds + null + descriptor type id
+//! before calling through the descriptor.
 //!
 //! Host memory contract (milestone 3): besides `weblox_memory_base`
 //! the host assigns `weblox_memory_len` (current length in *bytes*,
@@ -49,6 +59,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
+use std::rc::Rc;
 use std::ffi::CString;
 use std::path::Path;
 
@@ -100,7 +111,7 @@ pub(crate) fn llvm_type<'ctx>(ctx: &'ctx Context, ty: &ValType) -> BasicTypeEnum
     }
 }
 
-fn wasm_func_type<'ctx>(ctx: &'ctx Context, sig: &Sig) -> FunctionType<'ctx> {
+pub(crate) fn wasm_func_type<'ctx>(ctx: &'ctx Context, sig: &Sig) -> FunctionType<'ctx> {
     let params: Vec<BasicMetadataTypeEnum<'ctx>> = sig
         .params
         .iter()
@@ -134,14 +145,36 @@ fn func_ptr<'ctx>(funcs: &[FunctionValue<'ctx>], idx: u32) -> Result<PointerValu
         .ok_or_else(|| format!("func index {idx} out of range").into())
 }
 
+/// Canonical type id per type-section index: structurally
+/// identical signatures share an id (first occurrence wins), so
+/// `call_indirect` type checks are structural, not index-based.
+fn canonical_type_ids(types: &[Sig]) -> Vec<u32> {
+    let mut uniq: Vec<&Sig> = Vec::new();
+    types
+        .iter()
+        .map(|sig| {
+            if let Some(pos) = uniq.iter().position(|u| *u == sig) {
+                pos as u32
+            } else {
+                uniq.push(sig);
+                (uniq.len() - 1) as u32
+            }
+        })
+        .collect()
+}
+
 fn const_pointer<'ctx>(
     ctx: &'ctx Context,
     v: &ConstVal,
-    funcs: &[FunctionValue<'ctx>],
+    descs: &[PointerValue<'ctx>],
 ) -> Result<PointerValue<'ctx>> {
     match v {
         ConstVal::NullRef => Ok(ctx.ptr_type(addr0()).const_null()),
-        ConstVal::FuncRef(i) => func_ptr(funcs, *i),
+        // A funcref const is the function's descriptor pointer.
+        ConstVal::FuncRef(i) => descs
+            .get(*i as usize)
+            .copied()
+            .ok_or_else(|| format!("func index {i} out of range").into()),
         other => Err(format!(
             "expected ref const, got {}",
             other.kind_name()
@@ -153,7 +186,7 @@ fn const_pointer<'ctx>(
 fn const_value<'ctx>(
     ctx: &'ctx Context,
     v: &ConstVal,
-    funcs: &[FunctionValue<'ctx>],
+    descs: &[PointerValue<'ctx>],
 ) -> Result<BasicValueEnum<'ctx>> {
     Ok(match v {
         ConstVal::I32(x) => ctx
@@ -177,7 +210,7 @@ fn const_value<'ctx>(
             VectorType::const_vector(&elems).as_basic_value_enum()
         }
         ConstVal::NullRef | ConstVal::FuncRef(_) => {
-            const_pointer(ctx, v, funcs)?.as_basic_value_enum()
+            const_pointer(ctx, v, descs)?.as_basic_value_enum()
         }
     })
 }
@@ -355,6 +388,28 @@ fn build_module_inner<'ctx>(
         funcs.push(f);
     }
 
+    // Per-function descriptors (milestone 4): a funcref is a
+    // pointer to `{ fn_ptr, canonical_type_id }`. Descriptors
+    // reference the import/defined symbols directly, so they
+    // also keep every table-resident import relocatable.
+    let type_ids = Rc::new(canonical_type_ids(&plan.types));
+    let desc_ty = ctx.struct_type(&[ptr_ty.into(), ctx.i32_type().into()], false);
+    let mut descs: Vec<PointerValue<'ctx>> = Vec::with_capacity(funcs.len());
+    for (idx, f) in funcs.iter().enumerate() {
+        let name = format!("weblox_desc{idx}");
+        reserved.insert(name.clone());
+        let cid = type_ids[plan.func_type_indices[idx] as usize];
+        let gv = module.add_global(desc_ty, None, &name);
+        gv.set_linkage(Linkage::Internal);
+        gv.set_constant(true);
+        gv.set_alignment(8);
+        gv.set_initializer(&desc_ty.const_named_struct(&[
+            f.as_global_value().as_pointer_value().as_basic_value_enum(),
+            ctx.i32_type().const_int(cid as u64, false).as_basic_value_enum(),
+        ]));
+        descs.push(gv.as_pointer_value());
+    }
+
     // Defined globals with static initializers.
     let mut globals: Vec<GlobalValue<'ctx>> = Vec::with_capacity(plan.globals.len());
     for (i, g) in plan.globals.iter().enumerate() {
@@ -365,31 +420,43 @@ fn build_module_inner<'ctx>(
         if !g.mutable {
             gv.set_constant(true);
         }
-        gv.set_initializer(&const_value(ctx, &g.init, &funcs)?);
+        gv.set_initializer(&const_value(ctx, &g.init, &descs)?);
         globals.push(gv);
     }
 
-    // Tables: static initializer composed from the table init
-    // expression and every active elem segment, in order.
+    // Tables: mutable descriptor-pointer arrays whose static
+    // initializer is composed from the table init expression and
+    // every active elem segment, in order. The backing array is
+    // sized to the declared maximum when bounded (so
+    // `table.grow` has somewhere to write), else to the initial
+    // size; the current length lives in `weblox_table<i>_len`.
     let mut tables: Vec<GlobalValue<'ctx>> = Vec::with_capacity(plan.tables.len());
+    let mut table_states: Vec<body::TableState<'ctx>> = Vec::with_capacity(plan.tables.len());
     for (i, t) in plan.tables.iter().enumerate() {
         let name = format!("weblox_table{i}");
         reserved.insert(name.clone());
-        let n = u32::try_from(t.initial)
-            .map_err(|_| format!("table {i} initial size {} exceeds u32", t.initial))?;
-        if t.initial > 16_000_000 {
+        let capacity = t.maximum.unwrap_or(t.initial);
+        if capacity < t.initial {
             return Err(format!(
-                "table {i} initial size {} too large for the milestone-1 static \
-                 initializer (cap 16M; milestone 4 revisits)",
+                "table {i} maximum {capacity} below initial {} (invalid module?)",
                 t.initial
+            )
+            .into());
+        }
+        let n = u32::try_from(capacity)
+            .map_err(|_| format!("table {i} capacity {capacity} exceeds u32"))?;
+        if capacity > 16_000_000 {
+            return Err(format!(
+                "table {i} capacity {capacity} too large for the static backing \
+                 array (cap 16M)"
             )
             .into());
         }
         let fill = match &t.init {
             None => ctx.ptr_type(addr0()).const_null(),
-            Some(v) => const_pointer(ctx, v, &funcs)?,
+            Some(v) => const_pointer(ctx, v, &descs)?,
         };
-        let mut entries = vec![fill; t.initial as usize];
+        let mut entries = vec![fill; capacity as usize];
         for seg in &plan.elems {
             let ElemSegKind::Active { table, offset } = &seg.kind else {
                 continue;
@@ -400,12 +467,19 @@ fn build_module_inner<'ctx>(
             let base = offset.as_offset()? as usize;
             for (j, item) in seg.items.iter().enumerate() {
                 let pos = base + j;
-                let slot = entries.get_mut(pos).ok_or_else(|| {
-                    format!("elem segment writes table {i} slot {pos} beyond initial {} (invalid module?)", t.initial)
-                })?;
-                *slot = match item {
-                    ElemItem::Func(f) => func_ptr(&funcs, *f)?,
-                    ElemItem::Const(v) => const_pointer(ctx, v, &funcs)?,
+                if pos >= t.initial as usize {
+                    return Err(format!(
+                        "elem segment writes table {i} slot {pos} beyond initial {} (invalid module?)",
+                        t.initial
+                    )
+                    .into());
+                }
+                entries[pos] = match item {
+                    ElemItem::Func(f) => descs
+                        .get(*f as usize)
+                        .copied()
+                        .ok_or_else(|| format!("func index {f} out of range"))?,
+                    ElemItem::Const(v) => const_pointer(ctx, v, &descs)?,
                 };
             }
         }
@@ -414,6 +488,17 @@ fn build_module_inner<'ctx>(
         gv.set_alignment(8);
         gv.set_initializer(&ptr_ty.const_array(&entries));
         tables.push(gv);
+        let len_name = format!("weblox_table{i}_len");
+        reserved.insert(len_name.clone());
+        let len_gv = module.add_global(ctx.i64_type(), None, &len_name);
+        len_gv.set_linkage(Linkage::Internal);
+        len_gv.set_alignment(8);
+        len_gv.set_initializer(&ctx.i64_type().const_int(t.initial, false));
+        table_states.push(body::TableState {
+            ptr: gv,
+            len: len_gv,
+            capacity,
+        });
     }
 
     // Tags: external type-index cells (EH proper is milestone 8).
@@ -490,6 +575,81 @@ fn build_module_inner<'ctx>(
         gv.set_initializer(&ctx.i64_type().const_array(&lens));
         data_len_global = Some(gv);
     }
+    // Elem-segment storage for `table.init`/`elem.drop`: passive
+    // segments get a descriptor array + live length; active and
+    // declared segments start dropped (length 0, measured against
+    // a spec runtime: `table.init` from either traps for len > 0).
+    let mut elem_ptrs: Vec<PointerValue<'ctx>> = Vec::with_capacity(plan.elems.len());
+    let mut elem_len_global: Option<GlobalValue<'ctx>> = None;
+    if !plan.elems.is_empty() {
+        let mut dummy: Option<PointerValue<'ctx>> = None;
+        for (i, seg) in plan.elems.iter().enumerate() {
+            let passive_entries: Option<Vec<PointerValue<'ctx>>> =
+                if matches!(seg.kind, ElemSegKind::Passive) && !seg.items.is_empty() {
+                    let mut entries = Vec::with_capacity(seg.items.len());
+                    for item in &seg.items {
+                        entries.push(match item {
+                            ElemItem::Func(f) => descs
+                                .get(*f as usize)
+                                .copied()
+                                .ok_or_else(|| format!("func index {f} out of range"))?,
+                            ElemItem::Const(v) => const_pointer(ctx, v, &descs)?,
+                        });
+                    }
+                    Some(entries)
+                } else {
+                    None
+                };
+            match passive_entries {
+                Some(entries) => {
+                    let name = format!("weblox_elem{i}");
+                    reserved.insert(name.clone());
+                    let n = entries.len() as u32;
+                    let gv = module.add_global(ptr_ty.array_type(n), None, &name);
+                    gv.set_linkage(Linkage::Internal);
+                    gv.set_alignment(8);
+                    gv.set_initializer(&ptr_ty.const_array(&entries));
+                    elem_ptrs.push(gv.as_pointer_value());
+                }
+                None => {
+                    let d = *dummy.get_or_insert_with(|| {
+                        reserved.insert("weblox_elem_empty".to_string());
+                        let gv = module.add_global(ptr_ty.array_type(1), None, "weblox_elem_empty");
+                        gv.set_linkage(Linkage::Internal);
+                        gv.set_constant(true);
+                        gv.set_initializer(&ptr_ty.const_array(&[ptr_ty.const_null()]));
+                        gv.as_pointer_value()
+                    });
+                    elem_ptrs.push(d);
+                }
+            }
+        }
+        reserved.insert("weblox_elem_len".to_string());
+        let n = plan.elems.len() as u32;
+        let lens: Vec<_> = plan
+            .elems
+            .iter()
+            .map(|seg| {
+                let len = match &seg.kind {
+                    ElemSegKind::Passive => seg.items.len() as u64,
+                    _ => 0u64,
+                };
+                ctx.i64_type().const_int(len, false)
+            })
+            .collect();
+        let gv = module.add_global(ctx.i64_type().array_type(n), None, "weblox_elem_len");
+        gv.set_linkage(Linkage::Internal);
+        gv.set_alignment(8);
+        gv.set_initializer(&ctx.i64_type().const_array(&lens));
+        elem_len_global = Some(gv);
+    }
+    let table_ctx = body::TableCtx {
+        tables: table_states,
+        elem_ptrs,
+        elem_len: elem_len_global,
+        type_ids: type_ids.clone(),
+        desc_ty,
+    };
     let mem_ctx = body::MemoryCtx {
         base: mem_base,
         len: mem_len,
@@ -517,7 +677,7 @@ fn build_module_inner<'ctx>(
         }
     }
 
-    // Defined function bodies (milestones 2–3): translate supported
+    // Defined function bodies (milestones 2–4): translate supported
     // bodies for real; unsupported ones keep a trapping stub and
     // are counted. `bodies = None` is the milestone-1 skeleton
     // path (all stubs).
@@ -537,14 +697,24 @@ fn build_module_inner<'ctx>(
                     make_stub(ctx, &builder, f);
                     stats.stubbed += 1;
                 }
-                Some(body) => match body::first_unsupported_op(body) {
+                Some(body) => match body::first_unsupported_op(body, plan) {
                     Some(op) => {
                         *unsupported.entry(op).or_insert(0) += 1;
                         make_stub(ctx, &builder, f);
                         stats.stubbed += 1;
                     }
                     None => match body::translate_function(
-                        ctx, &module, f, &sig, body, plan, &funcs, &globals, &mem_ctx,
+                        ctx,
+                        &module,
+                        f,
+                        &sig,
+                        body,
+                        plan,
+                        &funcs,
+                        &descs,
+                        &globals,
+                        &mem_ctx,
+                        &table_ctx,
                     ) {
                         // Per-function verify: a dominance/phi bug in
                         // one body must not fail the whole module —
@@ -635,12 +805,13 @@ fn build_module_inner<'ctx>(
                 add_alias(&module, llvm_type(ctx, &ty.ty), gv, &export.name)?;
             }
             ExternalKind::Table => {
-                let t = plan
+                let _t = plan
                     .tables
                     .get(export.index as usize)
                     .ok_or_else(|| format!("exported table {} out of range", export.index))?;
                 let gv = &tables[export.index as usize];
-                add_alias(&module, ptr_ty.array_type(t.initial as u32).into(), gv, &export.name)?;
+                let capacity = table_ctx.tables[export.index as usize].capacity;
+                add_alias(&module, ptr_ty.array_type(capacity as u32).into(), gv, &export.name)?;
             }
             ExternalKind::Tag => {
                 let gv = tags
@@ -784,7 +955,7 @@ pub fn emit_skeleton_file(
         .filter(|d| matches!(d.kind, DataSegKind::Active { .. }))
         .count();
     let mut out = String::new();
-    out.push_str("module weblox (milestone-3 bodies)\n");
+    out.push_str("module weblox (milestone-4 bodies)\n");
     out.push_str(&format!("triple {triple_ref}\n"));
     out.push_str(&format!("imports_func {func_imports}\n"));
     out.push_str(&format!("defined_funcs_translated {}\n", stats.translated));
@@ -884,8 +1055,13 @@ mod tests {
                  (start $a))"#,
         );
         assert!(ir.contains("@weblox_table0"), "{ir}");
-        // slot 1 holds $b (func index 1): initializer references it
+        // slot 1 holds $b's descriptor; the descriptor holds $b
+        assert!(ir.contains("ptr @weblox_desc1"), "{ir}");
         assert!(ir.contains("ptr @weblox_f1"), "{ir}");
+        // table length starts at the initial size; the active
+        // elem segment is dropped (length 0)
+        assert!(ir.contains("@weblox_table0_len = internal global i64 2"), "{ir}");
+        assert!(ir.contains("@weblox_elem_len = internal global [1 x i64] zeroinitializer"), "{ir}");
         // init calls the start function ($a = index 0)
         assert!(ir.contains("call i32 @weblox_f0()"), "{ir}");
     }

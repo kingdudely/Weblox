@@ -1,6 +1,6 @@
-//! Milestone-2/3 function-body translation: numeric operators,
-//! structured control flow, checked scalar memory accesses, and
-//! bulk-memory operators over inkwell.
+//! Milestone-2/3/4 function-body translation: numeric operators,
+//! structured control flow, checked scalar memory accesses,
+//! bulk-memory operators, tables and `call_indirect` over inkwell.
 //!
 //! Shape (see `docs/WASM2LLVM.md`): one explicit frame stack per
 //! function. `Block`/`If` merges collect `(predecessor, values)`
@@ -34,6 +34,16 @@
 //! host's `weblox_memory_grow`. Guard-page elision of the checks
 //! is milestone-9 optimizer work.
 //!
+//! Milestone-4 tables: a funcref is a pointer to a per-function
+//! descriptor `{ fn_ptr, canonical_type_id }` (see `emit.rs`), so
+//! the type id travels with the reference through locals, globals
+//! and every table mutation (`set`/`fill`/`grow`/`copy`/`init`)
+//! instead of living in a parallel array that a runtime value
+//! could not update. `call_indirect` bounds-checks against the
+//! table length variable, traps on null, compares the descriptor
+//! type id against the call site's canonical id, then calls the
+//! descriptor's function pointer indirectly.
+//!
 //! Known semantic gaps (documented, gated): trapping float->int
 //! conversions and integer div/rem by zero still lower to the
 //! LLVM instructions whose overflow/zero behaviour is poison, not
@@ -45,15 +55,18 @@ use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::intrinsics::Intrinsic;
 use inkwell::module::Module;
-use inkwell::types::BasicTypeEnum;
+use inkwell::types::{BasicTypeEnum, StructType};
 use inkwell::values::{
     BasicValue, BasicValueEnum, FloatValue, FunctionValue, GlobalValue, IntValue, PhiValue,
     PointerValue, ValueKind,
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
-use wasmparser::{BlockType, FunctionBody, MemArg, MemArgTarget, Operator, ValType};
+use wasmparser::{
+    AbstractHeapType, BlockType, FunctionBody, HeapType, MemArg, MemArgTarget, Operator, RefType,
+    ValType,
+};
 
-use crate::emit::llvm_type;
+use crate::emit::{llvm_type, wasm_func_type};
 use crate::plan::{Plan, Sig};
 
 pub type TxResult<T> = Result<T, String>;
@@ -72,10 +85,24 @@ pub fn op_variant_name(op: &Operator) -> String {
         .to_string()
 }
 
+/// Whether a table element type can hold funcrefs (abstract
+/// `funcref` or a typed function reference). `call_indirect` is
+/// only supported on such tables.
+pub fn is_func_table_elem(ty: &RefType) -> bool {
+    matches!(
+        ty.heap_type(),
+        HeapType::Abstract {
+            ty: AbstractHeapType::Func,
+            ..
+        } | HeapType::Concrete(_)
+            | HeapType::Exact(_)
+    )
+}
+
 /// First unsupported operator in a body, if any. Kept in lockstep
 /// with the operator match in `FuncTx::run` — this list *is* the
-/// currently supported set (milestones 2–3).
-pub fn first_unsupported_op(body: &FunctionBody) -> Option<String> {
+/// currently supported set (milestones 2–4).
+pub fn first_unsupported_op(body: &FunctionBody, plan: &Plan) -> Option<String> {
     let mut ops = body.get_operators_reader().ok()?;
     while !ops.eof() {
         let op = ops.read().ok()?;
@@ -117,6 +144,43 @@ pub fn first_unsupported_op(body: &FunctionBody) -> Option<String> {
         if !mem_ok {
             return Some(op_variant_name(&op));
         }
+        // Table operators need the referenced table/segment to
+        // exist; `call_indirect` additionally needs a funcref
+        // table, and `table.grow` needs a declared maximum (the
+        // static backing array is sized to it — see emit.rs).
+        let table_ok = match &op {
+            Operator::CallIndirect { table_index, .. } => plan
+                .tables
+                .get(*table_index as usize)
+                .is_some_and(|t| is_func_table_elem(&t.elem_ty)),
+            Operator::TableGet { table }
+            | Operator::TableSet { table }
+            | Operator::TableSize { table }
+            | Operator::TableFill { table } => plan.tables.get(*table as usize).is_some(),
+            Operator::TableGrow { table } => plan
+                .tables
+                .get(*table as usize)
+                .is_some_and(|t| t.maximum.is_some()),
+            Operator::TableCopy {
+                dst_table,
+                src_table,
+            } => {
+                plan.tables.get(*dst_table as usize).is_some()
+                    && plan.tables.get(*src_table as usize).is_some()
+            }
+            Operator::TableInit {
+                elem_index,
+                table,
+            } => {
+                plan.tables.get(*table as usize).is_some()
+                    && plan.elems.get(*elem_index as usize).is_some()
+            }
+            Operator::ElemDrop { elem_index } => plan.elems.get(*elem_index as usize).is_some(),
+            _ => true,
+        };
+        if !table_ok {
+            return Some(op_variant_name(&op));
+        }
         let supported = matches!(
             op,
             Operator::Unreachable
@@ -131,6 +195,16 @@ pub fn first_unsupported_op(body: &FunctionBody) -> Option<String> {
                 | Operator::BrTable { .. }
                 | Operator::Return
                 | Operator::Call { .. }
+                | Operator::CallIndirect { .. }
+                // tables (milestone 4)
+                | Operator::TableGet { .. }
+                | Operator::TableSet { .. }
+                | Operator::TableSize { .. }
+                | Operator::TableGrow { .. }
+                | Operator::TableFill { .. }
+                | Operator::TableCopy { .. }
+                | Operator::TableInit { .. }
+                | Operator::ElemDrop { .. }
                 | Operator::Drop
                 | Operator::Select
                 | Operator::TypedSelect { .. }
@@ -414,6 +488,30 @@ pub struct MemoryCtx<'ctx> {
     pub data_ptrs: Vec<PointerValue<'ctx>>,
 }
 
+/// One table's engine state: the descriptor-pointer array (sized
+/// to the table's maximum when bounded, else to its initial size)
+/// and the current-length variable (bytes are elements here).
+#[derive(Clone, Copy)]
+pub struct TableState<'ctx> {
+    pub ptr: GlobalValue<'ctx>,
+    pub len: GlobalValue<'ctx>,
+    pub capacity: u64,
+}
+
+/// Engine table state handed to body translation: per-table
+/// arrays/lengths, per-elem-segment descriptor arrays and
+/// lengths (`weblox_elem_len`; active/declared segments are 0,
+/// their dropped post-instantiation state), the canonical type
+/// id per type-section index, and the descriptor struct type.
+#[derive(Clone)]
+pub struct TableCtx<'ctx> {
+    pub tables: Vec<TableState<'ctx>>,
+    pub elem_ptrs: Vec<PointerValue<'ctx>>,
+    pub elem_len: Option<GlobalValue<'ctx>>,
+    pub type_ids: std::rc::Rc<Vec<u32>>,
+    pub desc_ty: StructType<'ctx>,
+}
+
 struct FuncTx<'ctx, 'a> {
     ctx: &'ctx Context,
     module: &'a Module<'ctx>,
@@ -422,8 +520,10 @@ struct FuncTx<'ctx, 'a> {
     sig: Sig,
     plan: &'a Plan,
     funcs: &'a [FunctionValue<'ctx>],
+    descs: &'a [PointerValue<'ctx>],
     globals: &'a [GlobalValue<'ctx>],
     mem: MemoryCtx<'ctx>,
+    tables: TableCtx<'ctx>,
     locals: Vec<PointerValue<'ctx>>,
     local_tys: Vec<ValType>,
     stack: Vec<BasicValueEnum<'ctx>>,
@@ -1357,8 +1457,15 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             self.builder.build_int_compare(IntPredicate::ULE, eff, remain, ""),
         )?;
         let ok = Self::map(self.builder.build_and(len_le, eff_le, ""))?;
-        let ok_bb = self.append_bb("mem.ok");
-        let trap_bb = self.append_bb("mem.trap");
+        self.branch_unless(ok, "mem.ok", "mem.trap")
+    }
+
+    /// Branch to the ok block when `ok` holds, else to a trap
+    /// block (`llvm.trap` then `unreachable`); continues
+    /// positioned in the ok block.
+    fn branch_unless(&mut self, ok: IntValue<'ctx>, ok_name: &str, trap_name: &str) -> TxResult<()> {
+        let ok_bb = self.append_bb(ok_name);
+        let trap_bb = self.append_bb(trap_name);
         Self::map(self.builder.build_conditional_branch(ok, ok_bb, trap_bb))?;
         self.position(trap_bb);
         // llvm.trap, not bare unreachable: measured locally, an
@@ -1600,6 +1707,340 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         Ok(())
     }
 
+    // ----- milestone 4: tables + call_indirect -----
+
+    fn load_i64_global(&mut self, g: GlobalValue<'ctx>, name: &str) -> TxResult<IntValue<'ctx>> {
+        let v = Self::map(self.builder.build_load(self.ctx.i64_type(), g.as_pointer_value(), name))?;
+        match v {
+            BasicValueEnum::IntValue(i) => Ok(i),
+            _ => Err("i64 global load not int".to_string()),
+        }
+    }
+
+    fn table_state(&self, table: u32) -> TxResult<TableState<'ctx>> {
+        self.tables
+            .tables
+            .get(table as usize)
+            .copied()
+            .ok_or_else(|| format!("table {table} out of range"))
+    }
+
+    fn table_len_elems(&mut self, table: u32) -> TxResult<IntValue<'ctx>> {
+        let state = self.table_state(table)?;
+        self.load_i64_global(state.len, "table.len")
+    }
+
+    fn ptr_at(&mut self, base: PointerValue<'ctx>, idx: IntValue<'ctx>) -> TxResult<PointerValue<'ctx>> {
+        let ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.ptr_type(addr0()), base, &[idx], "")
+        };
+        Self::map(ptr)
+    }
+
+    fn load_ptr_at(&mut self, base: PointerValue<'ctx>, idx: IntValue<'ctx>) -> TxResult<PointerValue<'ctx>> {
+        let slot = self.ptr_at(base, idx)?;
+        let v = Self::map(self.builder.build_load(self.ctx.ptr_type(addr0()), slot, ""))?;
+        v.as_instruction_value()
+            .ok_or_else(|| "table load is not an instruction".to_string())?
+            .set_alignment(8)
+            .map_err(|e| e.to_string())?;
+        Ok(v.into_pointer_value())
+    }
+
+    fn store_ptr_at(
+        &mut self,
+        base: PointerValue<'ctx>,
+        idx: IntValue<'ctx>,
+        value: BasicValueEnum<'ctx>,
+    ) -> TxResult<()> {
+        let slot = self.ptr_at(base, idx)?;
+        let instr = Self::map(self.builder.build_store(slot, value))?;
+        instr.set_alignment(8).map_err(|e| e.to_string())
+    }
+
+    /// Push an i64 table-address value in the table's index type.
+    fn push_table_addr(&mut self, table: u32, v: IntValue<'ctx>) -> TxResult<()> {
+        let info = self
+            .plan
+            .tables
+            .get(table as usize)
+            .ok_or_else(|| format!("table {table} out of range"))?;
+        if info.table64 {
+            self.push(v.as_basic_value_enum());
+        } else {
+            let out = Self::map(self.builder.build_int_truncate(v, self.ctx.i32_type(), ""))?;
+            self.push(out.as_basic_value_enum());
+        }
+        Ok(())
+    }
+
+    fn do_table_size(&mut self, table: u32) -> TxResult<()> {
+        let len = self.table_len_elems(table)?;
+        self.push_table_addr(table, len)
+    }
+
+    fn guard_table_range(&mut self, table: u32, off: IntValue<'ctx>, len: IntValue<'ctx>) -> TxResult<()> {
+        let limit = self.table_len_elems(table)?;
+        self.guard_range_limit(off, len, limit)
+    }
+
+    fn do_table_get(&mut self, table: u32) -> TxResult<()> {
+        let idx = self.pop_addr_i64()?;
+        self.guard_table_range(table, idx, self.ctx.i64_type().const_int(1, false))?;
+        let state = self.table_state(table)?;
+        let v = self.load_ptr_at(state.ptr.as_pointer_value(), idx)?;
+        self.push(v.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn do_table_set(&mut self, table: u32) -> TxResult<()> {
+        let value = self.pop_val()?;
+        let idx = self.pop_addr_i64()?;
+        self.guard_table_range(table, idx, self.ctx.i64_type().const_int(1, false))?;
+        let state = self.table_state(table)?;
+        self.store_ptr_at(state.ptr.as_pointer_value(), idx, value)
+    }
+
+    /// Fill `len` table slots starting at `offset` with `value`
+    /// (a simple counted loop; the optimizer may unroll/vectorize).
+    fn fill_table_range(
+        &mut self,
+        state: TableState<'ctx>,
+        offset: IntValue<'ctx>,
+        len: IntValue<'ctx>,
+        value: BasicValueEnum<'ctx>,
+    ) -> TxResult<()> {
+        let pre = self.cur_bb()?;
+        let header = self.append_bb("table.loop.header");
+        let body = self.append_bb("table.loop.body");
+        let exit = self.append_bb("table.loop.exit");
+        Self::map(self.builder.build_unconditional_branch(header))?;
+        self.position(header);
+        let phi = Self::map(self.builder.build_phi(self.ctx.i64_type(), "table.loop.i"))?;
+        phi.add_incoming(&[(&self.ctx.i64_type().const_zero(), pre)]);
+        let i = match phi.as_basic_value() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => return Err("loop phi not int".to_string()),
+        };
+        let cond = Self::map(self.builder.build_int_compare(IntPredicate::ULT, i, len, ""))?;
+        Self::map(self.builder.build_conditional_branch(cond, body, exit))?;
+        self.position(body);
+        let idx = Self::map(self.builder.build_int_add(offset, i, ""))?;
+        self.store_ptr_at(state.ptr.as_pointer_value(), idx, value)?;
+        let next = Self::map(self.builder.build_int_add(i, self.ctx.i64_type().const_int(1, false), ""))?;
+        phi.add_incoming(&[(&next, body)]);
+        Self::map(self.builder.build_unconditional_branch(header))?;
+        self.position(exit);
+        Ok(())
+    }
+
+    fn do_table_fill(&mut self, table: u32) -> TxResult<()> {
+        let len = self.pop_addr_i64()?;
+        let value = self.pop_val()?;
+        let off = self.pop_addr_i64()?;
+        self.guard_table_range(table, off, len)?;
+        let state = self.table_state(table)?;
+        self.fill_table_range(state, off, len, value)
+    }
+
+    fn do_table_grow(&mut self, table: u32) -> TxResult<()> {
+        let delta = self.pop_addr_i64()?;
+        let value = self.pop_val()?;
+        let state = self.table_state(table)?;
+        let maximum = self
+            .plan
+            .tables
+            .get(table as usize)
+            .and_then(|t| t.maximum)
+            .ok_or_else(|| format!("table.grow on unbounded table {table}"))?;
+        let old = self.table_len_elems(table)?;
+        let room = Self::map(self.builder.build_int_sub(
+            self.ctx.i64_type().const_int(maximum, false),
+            old,
+            "",
+        ))?;
+        let fits = Self::map(self.builder.build_int_compare(IntPredicate::ULE, delta, room, ""))?;
+        let table64 = self
+            .plan
+            .tables
+            .get(table as usize)
+            .is_some_and(|t| t.table64);
+        let addr_ty = if table64 {
+            self.ctx.i64_type()
+        } else {
+            self.ctx.i32_type()
+        };
+        let fail_val = if table64 {
+            self.ctx.i64_type().const_int(u64::MAX, false)
+        } else {
+            self.ctx.i32_type().const_int(u32::MAX as u64, false)
+        };
+        let grow_bb = self.append_bb("table.grow.ok");
+        let fail_bb = self.append_bb("table.grow.fail");
+        let join_bb = self.append_bb("table.grow.join");
+        Self::map(self.builder.build_conditional_branch(fits, grow_bb, fail_bb))?;
+        // Failure path: result -1, table unchanged.
+        self.position(fail_bb);
+        Self::map(self.builder.build_unconditional_branch(join_bb))?;
+        // Success path: fill the new slots, bump the length,
+        // result is the previous length.
+        self.position(grow_bb);
+        self.fill_table_range(state, old, delta, value)?;
+        let after_fill = self.cur_bb()?;
+        let new_len = Self::map(self.builder.build_int_add(old, delta, ""))?;
+        Self::map(self.builder.build_store(state.len.as_pointer_value(), new_len))?;
+        let grow_val = if table64 {
+            old
+        } else {
+            Self::map(self.builder.build_int_truncate(old, self.ctx.i32_type(), ""))?
+        };
+        Self::map(self.builder.build_unconditional_branch(join_bb))?;
+        self.position(join_bb);
+        let phi = Self::map(self.builder.build_phi(addr_ty, "table.grow.result"))?;
+        phi.add_incoming(&[(&fail_val, fail_bb), (&grow_val, after_fill)]);
+        self.push(phi.as_basic_value());
+        Ok(())
+    }
+
+    fn do_table_copy(&mut self, dst_table: u32, src_table: u32) -> TxResult<()> {
+        let len = self.pop_addr_i64()?;
+        let src = self.pop_addr_i64()?;
+        let dst = self.pop_addr_i64()?;
+        self.guard_table_range(dst_table, dst, len)?;
+        self.guard_table_range(src_table, src, len)?;
+        let dst_state = self.table_state(dst_table)?;
+        let src_state = self.table_state(src_table)?;
+        let dst_ptr = self.ptr_at(dst_state.ptr.as_pointer_value(), dst)?;
+        let src_ptr = self.ptr_at(src_state.ptr.as_pointer_value(), src)?;
+        // Table copy has memmove (as-if-temporary) overlap
+        // semantics; element size is 8 on the 64-bit targets.
+        let bytes = Self::map(
+            self.builder
+                .build_int_mul(len, self.ctx.i64_type().const_int(8, false), ""),
+        )?;
+        Self::map(self.builder.build_memmove(dst_ptr, 8, src_ptr, 8, bytes))?;
+        Ok(())
+    }
+
+    fn elem_len_ptr(&mut self, elem_index: u32) -> TxResult<PointerValue<'ctx>> {
+        let g = self
+            .tables
+            .elem_len
+            .ok_or_else(|| format!("elem segment {elem_index} out of range"))?;
+        let idx = self.ctx.i64_type().const_int(elem_index as u64, false);
+        let ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i64_type(), g.as_pointer_value(), &[idx], "")
+        };
+        Self::map(ptr)
+    }
+
+    fn elem_segment_len(&mut self, elem_index: u32) -> TxResult<IntValue<'ctx>> {
+        let ptr = self.elem_len_ptr(elem_index)?;
+        let v = Self::map(self.builder.build_load(self.ctx.i64_type(), ptr, ""))?;
+        match v {
+            BasicValueEnum::IntValue(i) => Ok(i),
+            _ => Err("elem segment len load not int".to_string()),
+        }
+    }
+
+    fn do_table_init(&mut self, elem_index: u32, table: u32) -> TxResult<()> {
+        let len = self.pop_addr_i64()?;
+        let src = self.pop_addr_i64()?;
+        let dst = self.pop_addr_i64()?;
+        let seg_len = self.elem_segment_len(elem_index)?;
+        self.guard_range_limit(src, len, seg_len)?;
+        self.guard_table_range(table, dst, len)?;
+        let seg_ptr = *self
+            .tables
+            .elem_ptrs
+            .get(elem_index as usize)
+            .ok_or_else(|| format!("elem segment {elem_index} out of range"))?;
+        let state = self.table_state(table)?;
+        let src_ptr = self.ptr_at(seg_ptr, src)?;
+        let dst_ptr = self.ptr_at(state.ptr.as_pointer_value(), dst)?;
+        let bytes = Self::map(
+            self.builder
+                .build_int_mul(len, self.ctx.i64_type().const_int(8, false), ""),
+        )?;
+        Self::map(self.builder.build_memcpy(dst_ptr, 8, src_ptr, 8, bytes))?;
+        Ok(())
+    }
+
+    fn do_elem_drop(&mut self, elem_index: u32) -> TxResult<()> {
+        let ptr = self.elem_len_ptr(elem_index)?;
+        Self::map(
+            self.builder
+                .build_store(ptr, self.ctx.i64_type().const_zero()),
+        )?;
+        Ok(())
+    }
+
+    fn desc_field_ptr(&mut self, desc: PointerValue<'ctx>, field: u32) -> TxResult<PointerValue<'ctx>> {
+        Self::map(self.builder.build_struct_gep(self.tables.desc_ty, desc, field, ""))
+    }
+
+    fn do_call_indirect(&mut self, type_index: u32, table: u32) -> TxResult<()> {
+        let sig = self
+            .plan
+            .sig_of_type(type_index)
+            .map_err(|e| e.to_string())?
+            .clone();
+        let expected = *self
+            .tables
+            .type_ids
+            .get(type_index as usize)
+            .ok_or_else(|| format!("type {type_index} has no canonical id"))?;
+        if !self
+            .plan
+            .tables
+            .get(table as usize)
+            .is_some_and(|t| is_func_table_elem(&t.elem_ty))
+        {
+            return Err(format!("call_indirect on non-funcref table {table}"));
+        }
+        let index = self.pop_addr_i64()?;
+        let args = self.pop_n(sig.params.len())?;
+        let state = self.table_state(table)?;
+        self.guard_table_range(table, index, self.ctx.i64_type().const_int(1, false))?;
+        let desc = self.load_ptr_at(state.ptr.as_pointer_value(), index)?;
+        let is_null = Self::map(self.builder.build_is_null(desc, ""))?;
+        let not_null = Self::map(self.builder.build_not(is_null, ""))?;
+        self.branch_unless(not_null, "call_indirect.ok", "call_indirect.trap")?;
+        // Function pointer (field 0) and canonical type id (field 1).
+        let fn_slot = self.desc_field_ptr(desc, 0)?;
+        let fn_loaded = Self::map(
+            self.builder.build_load(self.ctx.ptr_type(addr0()), fn_slot, "call_indirect.fn"),
+        )?;
+        fn_loaded
+            .as_instruction_value()
+            .ok_or_else(|| "descriptor fn load is not an instruction".to_string())?
+            .set_alignment(8)
+            .map_err(|e| e.to_string())?;
+        let fn_ptr = fn_loaded.into_pointer_value();
+        let ty_slot = self.desc_field_ptr(desc, 1)?;
+        let ty_loaded = Self::map(self.builder.build_load(self.ctx.i32_type(), ty_slot, "call_indirect.ty"))?;
+        let actual = match ty_loaded {
+            BasicValueEnum::IntValue(v) => v,
+            _ => return Err("descriptor type load not int".to_string()),
+        };
+        let type_ok = Self::map(self.builder.build_int_compare(
+            IntPredicate::EQ,
+            actual,
+            self.ctx.i32_type().const_int(expected as u64, false),
+            "",
+        ))?;
+        self.branch_unless(type_ok, "call_indirect.ok2", "call_indirect.trap2")?;
+        let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            args.iter().map(|a| (*a).into()).collect();
+        let call = Self::map(
+            self.builder
+                .build_indirect_call(wasm_func_type(self.ctx, &sig), fn_ptr, &meta, ""),
+        )?;
+        self.push_call_results(&sig, call)
+    }
+
     fn run(&mut self, body: &FunctionBody) -> TxResult<()> {
         let mut ops = body
             .get_operators_reader()
@@ -1707,6 +2148,24 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                 Operator::Call { function_index } => {
                     self.do_call(function_index)?;
                 }
+                Operator::CallIndirect {
+                    type_index,
+                    table_index,
+                } => self.do_call_indirect(type_index, table_index)?,
+                Operator::TableGet { table } => self.do_table_get(table)?,
+                Operator::TableSet { table } => self.do_table_set(table)?,
+                Operator::TableSize { table } => self.do_table_size(table)?,
+                Operator::TableGrow { table } => self.do_table_grow(table)?,
+                Operator::TableFill { table } => self.do_table_fill(table)?,
+                Operator::TableCopy {
+                    dst_table,
+                    src_table,
+                } => self.do_table_copy(dst_table, src_table)?,
+                Operator::TableInit {
+                    elem_index,
+                    table,
+                } => self.do_table_init(elem_index, table)?,
+                Operator::ElemDrop { elem_index } => self.do_elem_drop(elem_index)?,
                 Operator::Drop => {
                     self.pop_val()?;
                 }
@@ -1778,12 +2237,13 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     self.push(v.as_basic_value_enum());
                 }
                 Operator::RefFunc { function_index } => {
-                    let f = self
-                        .funcs
+                    // A funcref is a descriptor pointer (see the
+                    // module docs): { fn_ptr, canonical_type_id }.
+                    let d = self
+                        .descs
                         .get(function_index as usize)
                         .ok_or_else(|| format!("func {function_index} out of range"))?;
-                    let v = f.as_global_value().as_pointer_value();
-                    self.push(v.as_basic_value_enum());
+                    self.push(d.as_basic_value_enum());
                 }
                 Operator::RefIsNull => {
                     let v = self.pop_val()?;
@@ -2135,6 +2595,16 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
             args.iter().map(|a| (*a).into()).collect();
         let call = Self::map(self.builder.build_call(callee, &meta, ""))?;
+        self.push_call_results(&sig, call)
+    }
+
+    /// Push a call's results (struct results are extracted).
+    /// Shared by direct and indirect calls.
+    fn push_call_results(
+        &mut self,
+        sig: &Sig,
+        call: inkwell::values::CallSiteValue<'ctx>,
+    ) -> TxResult<()> {
         match sig.results.len() {
             0 => Ok(()),
             1 => match call.try_as_basic_value() {
@@ -2178,8 +2648,10 @@ pub fn translate_function<'ctx>(
     body: &FunctionBody,
     plan: &Plan,
     funcs: &[FunctionValue<'ctx>],
+    descs: &[PointerValue<'ctx>],
     globals: &[GlobalValue<'ctx>],
     mem: &MemoryCtx<'ctx>,
+    tables: &TableCtx<'ctx>,
 ) -> TxResult<()> {
     let builder = ctx.create_builder();
     let entry = ctx.append_basic_block(func, "entry");
@@ -2241,8 +2713,10 @@ pub fn translate_function<'ctx>(
         sig: sig.clone(),
         plan,
         funcs,
+        descs,
         globals,
         mem: mem.clone(),
+        tables: tables.clone(),
         locals: allocas,
         local_tys: local_tys.clone(),
         stack: Vec::new(),
@@ -2298,6 +2772,22 @@ mod tests {
     /// it, and return stdout. `body` runs inside main() after
     /// `weblox_init()`, with `mem` (one zero page) available.
     fn run_linked(wat: &str, memory64: bool, decls: &str, body: &str) -> String {
+        let (stdout, status) = run_linked_inner(wat, memory64, decls, body);
+        assert!(
+            status.success(),
+            "gate failed status {status:?} stdout:\n{stdout}"
+        );
+        stdout
+    }
+
+    /// `run_linked` without the success assertion, for trap tests
+    /// (the driver must die by an `llvm.trap` signal).
+    fn run_linked_inner(
+        wat: &str,
+        memory64: bool,
+        decls: &str,
+        body: &str,
+    ) -> (String, std::process::ExitStatus) {
         use std::process::Command;
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -2356,14 +2846,8 @@ mod tests {
         );
         let out = Command::new(&exe).output().expect("gate runs");
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        assert!(
-            out.status.success(),
-            "gate failed status {:?} stdout:\n{stdout}\nstderr:\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
         let _ = std::fs::remove_dir_all(&dir);
-        stdout
+        (stdout, out.status)
     }
 
     fn ir_and_stats(wat: &str) -> (String, BuildStats) {
@@ -2915,6 +3399,229 @@ mod tests {
         assert!(ir.contains("align 1"), "{ir}");
         assert!(ir.contains("@llvm.memmove"), "{ir}");
         assert!(ir.contains("@llvm.memset"), "{ir}");
+    }
+
+    #[test]
+    fn call_indirect_dispatch_and_duplicate_type() {
+        // $inc is declared with $sig, $dbl with the structurally
+        // identical $sig_dup, and the call site uses $sig_dup:
+        // canonical (structural) type ids must match all of these.
+        with_jit::<unsafe extern "C" fn(i32, i32) -> i32>(
+            r#"(module
+                  (type $sig (func (param i32) (result i32)))
+                  (type $sig_dup (func (param i32) (result i32)))
+                  (table 2 funcref)
+                  (func $inc (type $sig) (i32.add (local.get 0) (i32.const 1)))
+                  (func $dbl (type $sig_dup) (i32.mul (local.get 0) (i32.const 2)))
+                  (elem (i32.const 0) $inc $dbl)
+                  (func (export "f") (param i32 i32) (result i32)
+                    (call_indirect (type $sig_dup) (local.get 1) (local.get 0))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(0, 41), 42);
+                assert_eq!(f(1, 21), 42);
+            },
+        );
+        // Multi-result indirect call: struct results extracted.
+        with_jit::<unsafe extern "C" fn() -> i32>(
+            r#"(module
+                  (table 1 funcref)
+                  (func $pair (result i32 i64) (i32.const 20) (i64.const 22))
+                  (elem (i32.const 0) $pair)
+                  (func (export "f") (result i32) (local i64)
+                    (call_indirect (result i32 i64) (i32.const 0))
+                    (local.set 0)
+                    (i32.add (i32.wrap_i64 (local.get 0)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(), 42);
+            },
+        );
+    }
+
+    #[test]
+    fn call_indirect_table64() {
+        const WAT: &str = r#"(module
+              (table i64 2 funcref)
+              (func $inc (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))
+              (elem (i64.const 0) $inc)
+              (func (export "f") (param i64) (result i32)
+                (call_indirect (param i32) (result i32) (i32.const 41) (local.get 0)))
+              (func (export "size") (result i64) (table.size)))"#;
+        with_jit::<unsafe extern "C" fn(i64) -> i32>(WAT, "f", |f| unsafe {
+            assert_eq!(f(0), 42);
+        });
+        with_jit::<unsafe extern "C" fn() -> i64>(WAT, "size", |f| unsafe {
+            assert_eq!(f(), 2);
+        });
+    }
+
+    #[test]
+    fn table_get_set_fill() {
+        with_jit::<unsafe extern "C" fn() -> i32>(
+            r#"(module
+                  (table 4 funcref)
+                  (func $a (result i32) (i32.const 10))
+                  (func $b (result i32) (i32.const 20))
+                  (elem (i32.const 0) $a)
+                  (elem declare func $b)
+                  (func $get (param i32) (result i32)
+                    (local.get 0) (local.tee 0) (table.get) (drop)
+                    (local.get 0) (call_indirect (result i32)))
+                  (func (export "f") (result i32)
+                    (table.set (i32.const 1) (ref.func $b))
+                    (table.fill (i32.const 2) (ref.func $a) (i32.const 2))
+                    (i32.add (i32.add (call $get (i32.const 0)) (call $get (i32.const 1)))
+                             (i32.add (call $get (i32.const 2)) (call $get (i32.const 3))))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(), 50);
+            },
+        );
+    }
+
+    #[test]
+    fn table_copy_overlap_is_memmove() {
+        // dst > src with overlap: memmove semantics copy the
+        // original $c into slot 3 (a forward loop would put $a).
+        with_jit::<unsafe extern "C" fn() -> i32>(
+            r#"(module
+                  (table 6 funcref)
+                  (func $a (result i32) (i32.const 1))
+                  (func $b (result i32) (i32.const 2))
+                  (func $c (result i32) (i32.const 3))
+                  (elem (i32.const 0) $a $b $c)
+                  (func (export "f") (result i32)
+                    (table.copy (i32.const 1) (i32.const 0) (i32.const 3))
+                    (call_indirect (result i32) (i32.const 3))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(), 3);
+            },
+        );
+    }
+
+    #[test]
+    fn table_init_and_elem_drop() {
+        with_jit::<unsafe extern "C" fn() -> i32>(
+            r#"(module
+                  (table 5 funcref)
+                  (func $a (result i32) (i32.const 10))
+                  (func $b (result i32) (i32.const 20))
+                  (elem $seg func $a $b)
+                  (func (export "f") (result i32)
+                    (table.init $seg (i32.const 1) (i32.const 0) (i32.const 2))
+                    (elem.drop $seg)
+                    (table.init $seg (i32.const 3) (i32.const 0) (i32.const 0))
+                    (i32.add (call_indirect (result i32) (i32.const 1))
+                             (call_indirect (result i32) (i32.const 2)))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(), 30);
+            },
+        );
+    }
+
+    #[test]
+    fn table_grow_and_size() {
+        const WAT: &str = r#"(module
+              (table 2 4 funcref)
+              (global $grew (mut i32) (i32.const 0))
+              (func $a (result i32) (i32.const 10))
+              (elem (i32.const 0) $a)
+              (func (export "f") (result i32)
+                (if (i32.eqz (global.get $grew))
+                  (then (global.set $grew (i32.const 1))
+                        (drop (table.grow (ref.func $a) (i32.const 2)))))
+                (i32.add (i32.mul (table.size) (i32.const 100))
+                         (call_indirect (result i32) (i32.const 3)))))"#;
+        with_jit::<unsafe extern "C" fn() -> i32>(WAT, "f", |f| unsafe {
+            assert_eq!(f(), 410); // size 4 * 100 + slot3 (10)
+            assert_eq!(f(), 410); // grow-once guard: no regrow
+        });
+        // Growing past the maximum returns -1 and changes nothing.
+        with_jit::<unsafe extern "C" fn() -> i32>(
+            r#"(module
+                  (table 2 2 funcref)
+                  (func $a (result i32) (i32.const 10))
+                  (elem declare func $a)
+                  (func (export "f") (result i32)
+                    (table.grow (ref.func $a) (i32.const 1))))"#,
+            "f",
+            |f| unsafe {
+                assert_eq!(f(), -1);
+            },
+        );
+    }
+
+    #[test]
+    fn call_indirect_traps_linked() {
+        // Null slot.
+        let (_out, status) = run_linked_inner(
+            r#"(module (memory 1) (table 2 funcref)
+                  (func $a (result i32) (i32.const 7))
+                  (elem (i32.const 0) $a)
+                  (func (export "f") (param i32) (result i32)
+                    (call_indirect (result i32) (local.get 0))))"#,
+            false,
+            "int32_t f(int32_t);",
+            "printf(\"v %d\\n\", f(1));",
+        );
+        assert!(!status.success(), "null call_indirect must trap");
+        // Out-of-bounds index.
+        let (_out, status) = run_linked_inner(
+            r#"(module (memory 1) (table 2 funcref)
+                  (func $a (result i32) (i32.const 7))
+                  (elem (i32.const 0) $a)
+                  (func (export "f") (param i32) (result i32)
+                    (call_indirect (result i32) (local.get 0))))"#,
+            false,
+            "int32_t f(int32_t);",
+            "printf(\"v %d\\n\", f(99));",
+        );
+        assert!(!status.success(), "oob call_indirect must trap");
+        // Type mismatch: slot holds (i32)->i32, call site wants (i64)->i32.
+        let (_out, status) = run_linked_inner(
+            r#"(module (memory 1) (table 1 funcref)
+                  (type $want (func (param i64) (result i32)))
+                  (func $a (param i32) (result i32) (i32.const 7))
+                  (elem (i32.const 0) $a)
+                  (func (export "f") (param i32) (result i32)
+                    (call_indirect (type $want)
+                      (i64.extend_i32_u (local.get 0)) (i32.const 0))))"#,
+            false,
+            "int32_t f(int32_t);",
+            "printf(\"v %d\\n\", f(1));",
+        );
+        assert!(!status.success(), "type-mismatched call_indirect must trap");
+    }
+
+    #[test]
+    fn call_indirect_ir_and_unbounded_grow_stub() {
+        let (ir, stats) = ir_and_stats(
+            r#"(module (table 2 4 funcref)
+                  (func $a (result i32) (i32.const 10))
+                  (elem (i32.const 0) $a)
+                  (func (export "f") (result i32)
+                    (drop (table.grow (ref.func $a) (i32.const 1)))
+                    (call_indirect (result i32) (i32.const 0))))"#,
+        );
+        assert_eq!(stats.translated, 2, "{stats:?}");
+        assert!(ir.contains("@weblox_desc0"), "{ir}");
+        assert!(ir.contains("@weblox_table0_len"), "{ir}");
+        assert!(ir.contains("icmp eq i32"), "{ir}");
+        // Unbounded grow stays unsupported (counted stub).
+        let (_ir, stats) = ir_and_stats(
+            r#"(module (table 2 funcref)
+                  (func (export "f") (result i32)
+                    (table.grow (ref.null func) (i32.const 1))))"#,
+        );
+        assert_eq!(stats.stubbed, 1, "{stats:?}");
+        assert_eq!(
+            stats.unsupported,
+            vec![("TableGrow".to_string(), 1)],
+            "{stats:?}"
+        );
     }
 
     #[test]
