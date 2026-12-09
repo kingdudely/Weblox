@@ -10,6 +10,40 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm translate-error root cause: return/br stack truncation destroyed below-frame values; 90 → 0 (2026-12-09)
+
+Measured in Weblox CI run `48360151256` (both jobs green;
+pinned module sha256 `89741c54...`): **76,221 translated**
+(exactly the previous 76,131 + 90), **no `translate-error`
+line in the stats at all**, emit 30.43 s / 3,950,204 KiB RSS /
+object 118,324,504 B.
+
+Root cause is two bugs of one class in `src/body.rs`, found by
+extracting single failing bodies from the pinned module
+(parse-only locally; synthetic modules with the original
+type/import/global sections copied verbatim plus placeholder
+bodies, translated with the normal emitter):
+
+- `do_return` cleared the whole operand stack. A value
+  computed before an enclosing `if`/block whose taken path
+  returns early is live on the merging path (func 146746:
+  underflow at the merge; func 137999 from milestone 2: a
+  wrong-path `select` value used in the merge block tripped
+  LLVM dominance verification).
+- `do_br` truncated to the *target* frame's base. A `br` to an
+  outer block from inside nested blocks destroyed values
+  below intermediate frames that merge through other
+  predecessors (func 112922: "expected i32/i64 operand" — a
+  leftover value sat in the lost value's slot).
+
+Fix: both truncate only to the innermost frame's base (as
+`unreachable`/`br_table` already did); each enclosing `End`
+truncates to its own base when resolving. Regression fixtures
+(name the two JIT tests in `body.rs`) fail with the old
+`stack.clear()` restored. This also resolves the two
+milestone-2 translate-errors (funcs 151141 and 137999) named
+in the milestone-2 entry below.
+
 ### wasm2llvm milestone 3: 76,131 bodies translate; explicit guards cost 29.48 s / 3.9 GiB RSS / 117.7 MB object (2026-12-09)
 
 Measured in Weblox CI run `48357803862` (`.github/workflows/
@@ -34,10 +68,9 @@ sha256 `89741c54...`; both jobs green, LLVM 23 fixtures included):
   (39 plain "operand stack underflow", 6 "expected i32/i64
   operand", the rest `pop_n`/peek underflows) plus the first 3
   LLVM-verify failures (logging is capped at 3); the remaining
-  ~34 of the 90 are unlogged verify fallbacks. Patterns still
-  unidentified — this is now the top translator-correctness
-  open item (the milestone-2 pair, funcs 151141/137999, is in
-  the same families).
+  ~34 of the 90 are unlogged verify fallbacks. (Root-caused
+  after this run — two operand-stack truncation bugs, return
+  and br; see the entry above. Fixed: 90 → 0.)
 - Undefined symbols: **359 = 348 imports + `memcpy, memmove,
   memset` (bulk intrinsics) + `ceil, ceilf, floor, floorf,
   rint, rintf, trunc, truncf`** (the symmetric `rint/truncf`
@@ -72,9 +105,9 @@ sha256 `89741c54...`; both jobs green, LLVM 23 fixtures included):
 - **Only 2 translate-error fallbacks** (per-function verify +
   stub fallback): func 151141 (operand stack underflow) and
   func 137999 (LLVM verify: a `select` result did not dominate
-  a use in a merge block). Both patterns are still unidentified
-  — fixtures pass; root-causing them is open work, the fallback
-  keeps them visible as a count instead of a build failure.
+  a use in a merge block). (Both later root-caused to the
+  return/br stack-truncation bugs in the 2026-12-09 entry at
+  the top of this file and fixed there.)
 - Undefined symbols: **354 = 348 imports + `ceil, ceilf, floor,
   floorf, rintf, trunc`** — LLVM's baseline-triple libm lowering
   of the float rounding intrinsics (host links libm; the gate

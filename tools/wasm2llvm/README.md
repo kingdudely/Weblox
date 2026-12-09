@@ -103,7 +103,9 @@ build). Reproduce with
    Memory fixtures use a linked-object C-driver harness —
    MCJIT ignores `add_global_mapping` for defined globals
    (measured), so JIT tests cannot set the engine variables.
-   35 fixture tests under llvm19.
+   37 fixture tests under llvm19 (incl. the return/br
+   below-frame-value regressions that took pinned-module
+   translate-errors from 90 to 0 — see FINDINGS).
 4. Tables + `call_indirect` (bounds + structural type-id check).
 5. SIMD subset from the census. 6. Atomics. 7. Tail calls.
 8. EH (`try_table`/`throw` → native landing pads; DWARF first, COFF
