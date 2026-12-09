@@ -17,7 +17,11 @@ homepage = "https://github.com/kingdudely/Weblox"
 #   llvm19 - local dev + CI gate (LLVM 19 from apt.llvm.org)
 #   llvm23 - matches the Wasmer 7.6 pipeline measured in the bake-off
 llvm19 = ["dep:inkwell", "inkwell/llvm19-1-prefer-dynamic"]
-llvm23 = ["dep:inkwell", "inkwell/llvm23-1-prefer-static"]
+# prefer-dynamic: prefer-static needs libPolly packaged next to
+# LLVM (run 48339116216 failed on it); revisiting static linking is
+# a packaging decision for the shipped translator binary, not
+# milestone 1.
+llvm23 = ["dep:inkwell", "inkwell/llvm23-1-prefer-dynamic"]
 
 [dependencies]
 wasmparser = "0.264"
