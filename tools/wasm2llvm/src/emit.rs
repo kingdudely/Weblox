@@ -9,11 +9,12 @@
 //! or defined) lives behind `weblox_memory_base`, a `ptr` variable
 //! defined (null) in the engine object that the host declares
 //! `extern` and assigns its mapping to before `weblox_init`.
-//! Defined functions are internal (`weblox_f<index>`): milestone 2
-//! translates numeric/control bodies for real and milestone 3 adds
-//! checked scalar loads/stores plus the bulk-memory operators (see
-//! `body.rs`); a body containing an unsupported operator keeps its
-//! trapping stub and is counted in `BuildStats`. Export wrappers
+//! Defined functions are internal (`weblox_f<index>`): milestones
+//! 2–6 translate numeric/control bodies, checked memory + bulk
+//! ops, tables/`call_indirect`, the regular SIMD set, and atomics
+//! for real (see `body.rs`); a body containing an unsupported
+//! operator keeps its trapping stub and is counted in
+//! `BuildStats`. Export wrappers
 //! forward to the real body/import.
 //!
 //! Milestone 4 (tables): a funcref value is a pointer to a
@@ -35,6 +36,21 @@
 //! update base/len before returning, a failed one must leave both
 //! unchanged. Bounds checks read the len variable, so no call is
 //! needed per access.
+//!
+//! Host atomic contract (milestone 6): `memory.atomic.wait32/
+//! wait64/notify` forward to host functions (address is always
+//! `u64` — the engine has already bounds/alignment-checked the
+//! effective address in its own memory):
+//! - `weblox_mem_atomic_notify(addr, count) -> woken_count`
+//! - `weblox_mem_atomic_wait32(addr, expected_i32, timeout_ns)`
+//!   and `..._wait64(addr, expected_i64, timeout_ns)` ->
+//!   `0` woken, `1` not-equal, `2` timed out
+//!
+//! `timeout_ns` is a signed nanosecond count, negative =
+//! infinite; the host re-reads the word at `addr` via
+//! `weblox_memory_base` and parks per its own fibre/thread
+//! policy). Wait on a non-shared memory never reaches the
+//! host — the engine traps first.
 //!
 //! Two scaffolds make the link gate meaningful before real call
 //! sites exist:
@@ -362,6 +378,42 @@ fn build_module_inner<'ctx>(
         None
     };
 
+    // Host atomic wait/notify (milestone 6): declarations only —
+    // a memory whose bodies never wait/notify emits no relocation
+    // for them (same as grow above). Address is always i64 (the
+    // engine checked it against its own memory); see the module
+    // docs for the contract.
+    let (mem_atomic_notify, mem_atomic_wait32, mem_atomic_wait64): (
+        Option<FunctionValue<'ctx>>,
+        Option<FunctionValue<'ctx>>,
+        Option<FunctionValue<'ctx>>,
+    ) = if plan.memory.is_some() {
+        let i32_ty = ctx.i32_type();
+        let i64_ty = ctx.i64_type();
+        reserved.insert("weblox_mem_atomic_notify".to_string());
+        reserved.insert("weblox_mem_atomic_wait32".to_string());
+        reserved.insert("weblox_mem_atomic_wait64".to_string());
+        (
+            Some(module.add_function(
+                "weblox_mem_atomic_notify",
+                i32_ty.fn_type(&[i64_ty.into(), i32_ty.into()], false),
+                Some(Linkage::External),
+            )),
+            Some(module.add_function(
+                "weblox_mem_atomic_wait32",
+                i32_ty.fn_type(&[i64_ty.into(), i32_ty.into(), i64_ty.into()], false),
+                Some(Linkage::External),
+            )),
+            Some(module.add_function(
+                "weblox_mem_atomic_wait64",
+                i32_ty.fn_type(&[i64_ty.into(), i64_ty.into(), i64_ty.into()], false),
+                Some(Linkage::External),
+            )),
+        )
+    } else {
+        (None, None, None)
+    };
+
     // Functions: imports external, defined internal trapping stubs.
     let mut funcs: Vec<FunctionValue<'ctx>> = Vec::with_capacity(plan.func_type_indices.len());
     for imp in &plan.imports {
@@ -656,6 +708,9 @@ fn build_module_inner<'ctx>(
         grow: mem_grow,
         data_len: data_len_global,
         data_ptrs: data_ptrs.clone(),
+        atomic_notify: mem_atomic_notify,
+        atomic_wait32: mem_atomic_wait32,
+        atomic_wait64: mem_atomic_wait64,
     };
 
     // Import-reference scaffold (see module docs).
@@ -1019,6 +1074,19 @@ mod tests {
         assert!(ir.contains("@weblox_memory_base = global ptr null"), "{ir}");
         assert!(ir.contains("@weblox_memory_len = global i64 0"), "{ir}");
         assert!(ir.contains("declare i32 @weblox_memory_grow(i32)"), "{ir}");
+        // milestone-6 host atomic contract (always-i64 address)
+        assert!(
+            ir.contains("declare i32 @weblox_mem_atomic_notify(i64, i32)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("declare i32 @weblox_mem_atomic_wait32(i64, i32, i64)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("declare i32 @weblox_mem_atomic_wait64(i64, i64, i64)"),
+            "{ir}"
+        );
         // data length table: active segment dropped (0), passive "bye" (3)
         assert!(ir.contains("[2 x i64] [i64 0, i64 3]"), "{ir}");
         assert!(ir.contains("@weblox_import_refs"), "{ir}");

@@ -635,6 +635,12 @@ pub fn render_stub_host(plan: &Plan) -> Result<String> {
         out.push_str(&format!(
             "{addr_ty} weblox_memory_grow({addr_ty} delta) {{ (void)delta; return -1; }}\n"
         ));
+        // Milestone-6 host atomics, link-gate stubs: notify wakes
+        // nobody (0) and wait always reports a timeout (2). The
+        // real host owns the parking semantics (see emit.rs).
+        out.push_str("int32_t weblox_mem_atomic_notify(uint64_t addr, int32_t count) { (void)addr; (void)count; return 0; }\n");
+        out.push_str("int32_t weblox_mem_atomic_wait32(uint64_t addr, int32_t expected, int64_t timeout) { (void)addr; (void)expected; (void)timeout; return 2; }\n");
+        out.push_str("int32_t weblox_mem_atomic_wait64(uint64_t addr, int64_t expected, int64_t timeout) { (void)addr; (void)expected; (void)timeout; return 2; }\n");
     }
     out.push('\n');
 
@@ -772,6 +778,9 @@ mod tests {
             c.contains("int32_t weblox_memory_grow(int32_t delta) { (void)delta; return -1; }"),
             "{c}"
         );
+        assert!(c.contains("int32_t weblox_mem_atomic_notify(uint64_t addr, int32_t count)"), "{c}");
+        assert!(c.contains("int32_t weblox_mem_atomic_wait32(uint64_t addr, int32_t expected, int64_t timeout)"), "{c}");
+        assert!(c.contains("int32_t weblox_mem_atomic_wait64(uint64_t addr, int64_t expected, int64_t timeout)"), "{c}");
         assert!(c.contains("void w2c_env_log(int32_t a0)"), "{c}");
         assert!(
             c.contains("int32_t wasi_snapshot_preview1_fd_write(int32_t a0, int32_t a1, int32_t a2, int32_t a3)"),

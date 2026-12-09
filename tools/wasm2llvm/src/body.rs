@@ -52,11 +52,23 @@
 //! remain unsupported and stub their containing function
 //! (zero sites in the pinned module).
 //!
+//! Milestone-6 atomics: the full threads-proposal memory set
+//! (atomic loads/stores, RMW add/sub/and/or/xor/xchg/cmpxchg at
+//! every width, `memory.atomic.notify/wait32/wait64`,
+//! `atomic.fence`) lowers to LLVM atomic instructions at
+//! `seq_cst` ordering (the wasm2c-oracle ordering, measured
+//! 2026-12-09) behind the milestone-3 bounds guard plus a
+//! natural-alignment guard (unaligned atomics trap, as in
+//! V8/wasm2c). Wait/notify forward to host functions
+//! `weblox_mem_atomic_*` (see `emit.rs` host contract); wait
+//! on a non-shared memory traps after the range/alignment
+//! guards (Node/V8 oracle). GC/table/global atomic operators
+//! stay unsupported.
+//!
 //! Known semantic gaps (documented, gated): trapping float->int
 //! conversions and integer div/rem by zero still lower to the
 //! LLVM instructions whose overflow/zero behaviour is poison, not
-//! a trap (explicit checks are future work); atomic operators
-//! remain unsupported (milestone 6).
+//! a trap (explicit checks are future work).
 
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
@@ -68,10 +80,10 @@ use inkwell::values::{
     BasicValue, BasicValueEnum, FloatValue, FunctionValue, GlobalValue, IntValue, PhiValue,
     PointerValue, ValueKind, VectorValue,
 };
-use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
+use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate};
 use wasmparser::{
-    AbstractHeapType, BlockType, FunctionBody, HeapType, MemArg, MemArgTarget, Operator, RefType,
-    ValType,
+    AbstractHeapType, BlockType, FunctionBody, HeapType, MemArg, MemArgTarget, Operator,
+    Ordering as WasmOrdering, RefType, ValType,
 };
 
 use crate::emit::{llvm_type, wasm_func_type};
@@ -105,8 +117,9 @@ pub fn is_func_table_elem(ty: &RefType) -> bool {
 }
 
 /// First unsupported operator in a body, if any. Kept in lockstep
-/// with the operator match in `FuncTx::run` — this list *is* the
-/// currently supported set (milestones 2–4).
+/// with the operator match in `FuncTx::run` (plus the `do_simd` /
+/// `do_atomic` dispatches) — this list *is* the currently
+/// supported set (milestones 2–6).
 pub fn first_unsupported_op(body: &FunctionBody, plan: &Plan) -> Option<String> {
     let mut ops = body.get_operators_reader().ok()?;
     while !ops.eof() {
@@ -159,7 +172,74 @@ pub fn first_unsupported_op(body: &FunctionBody, plan: &Plan) -> Option<String> 
             | Operator::V128Store8Lane { memarg, .. }
             | Operator::V128Store16Lane { memarg, .. }
             | Operator::V128Store32Lane { memarg, .. }
-            | Operator::V128Store64Lane { memarg, .. } => {
+            | Operator::V128Store64Lane { memarg, .. }
+            // atomics (milestone 6)
+            | Operator::MemoryAtomicNotify { memarg }
+            | Operator::MemoryAtomicWait32 { memarg }
+            | Operator::MemoryAtomicWait64 { memarg }
+            | Operator::I32AtomicLoad { memarg }
+            | Operator::I64AtomicLoad { memarg }
+            | Operator::I32AtomicLoad8U { memarg }
+            | Operator::I32AtomicLoad16U { memarg }
+            | Operator::I64AtomicLoad8U { memarg }
+            | Operator::I64AtomicLoad16U { memarg }
+            | Operator::I64AtomicLoad32U { memarg }
+            | Operator::I32AtomicStore { memarg }
+            | Operator::I64AtomicStore { memarg }
+            | Operator::I32AtomicStore8 { memarg }
+            | Operator::I32AtomicStore16 { memarg }
+            | Operator::I64AtomicStore8 { memarg }
+            | Operator::I64AtomicStore16 { memarg }
+            | Operator::I64AtomicStore32 { memarg }
+            | Operator::I32AtomicRmwAdd { memarg }
+            | Operator::I64AtomicRmwAdd { memarg }
+            | Operator::I32AtomicRmw8AddU { memarg }
+            | Operator::I32AtomicRmw16AddU { memarg }
+            | Operator::I64AtomicRmw8AddU { memarg }
+            | Operator::I64AtomicRmw16AddU { memarg }
+            | Operator::I64AtomicRmw32AddU { memarg }
+            | Operator::I32AtomicRmwSub { memarg }
+            | Operator::I64AtomicRmwSub { memarg }
+            | Operator::I32AtomicRmw8SubU { memarg }
+            | Operator::I32AtomicRmw16SubU { memarg }
+            | Operator::I64AtomicRmw8SubU { memarg }
+            | Operator::I64AtomicRmw16SubU { memarg }
+            | Operator::I64AtomicRmw32SubU { memarg }
+            | Operator::I32AtomicRmwAnd { memarg }
+            | Operator::I64AtomicRmwAnd { memarg }
+            | Operator::I32AtomicRmw8AndU { memarg }
+            | Operator::I32AtomicRmw16AndU { memarg }
+            | Operator::I64AtomicRmw8AndU { memarg }
+            | Operator::I64AtomicRmw16AndU { memarg }
+            | Operator::I64AtomicRmw32AndU { memarg }
+            | Operator::I32AtomicRmwOr { memarg }
+            | Operator::I64AtomicRmwOr { memarg }
+            | Operator::I32AtomicRmw8OrU { memarg }
+            | Operator::I32AtomicRmw16OrU { memarg }
+            | Operator::I64AtomicRmw8OrU { memarg }
+            | Operator::I64AtomicRmw16OrU { memarg }
+            | Operator::I64AtomicRmw32OrU { memarg }
+            | Operator::I32AtomicRmwXor { memarg }
+            | Operator::I64AtomicRmwXor { memarg }
+            | Operator::I32AtomicRmw8XorU { memarg }
+            | Operator::I32AtomicRmw16XorU { memarg }
+            | Operator::I64AtomicRmw8XorU { memarg }
+            | Operator::I64AtomicRmw16XorU { memarg }
+            | Operator::I64AtomicRmw32XorU { memarg }
+            | Operator::I32AtomicRmwXchg { memarg }
+            | Operator::I64AtomicRmwXchg { memarg }
+            | Operator::I32AtomicRmw8XchgU { memarg }
+            | Operator::I32AtomicRmw16XchgU { memarg }
+            | Operator::I64AtomicRmw8XchgU { memarg }
+            | Operator::I64AtomicRmw16XchgU { memarg }
+            | Operator::I64AtomicRmw32XchgU { memarg }
+            | Operator::I32AtomicRmwCmpxchg { memarg }
+            | Operator::I64AtomicRmwCmpxchg { memarg }
+            | Operator::I32AtomicRmw8CmpxchgU { memarg }
+            | Operator::I32AtomicRmw16CmpxchgU { memarg }
+            | Operator::I64AtomicRmw8CmpxchgU { memarg }
+            | Operator::I64AtomicRmw16CmpxchgU { memarg }
+            | Operator::I64AtomicRmw32CmpxchgU { memarg } => {
                 matches!(memarg.target, MemArgTarget::Memory(0))
             }
             Operator::MemorySize { mem }
@@ -653,6 +733,74 @@ pub fn first_unsupported_op(body: &FunctionBody, plan: &Plan) -> Option<String> 
                 | Operator::F64x2ConvertLowI32x4U
                 | Operator::F32x4DemoteF64x2Zero
                 | Operator::F64x2PromoteLowF32x4
+                // atomics (milestone 6; GC/table/global atomics stay unsupported)
+                | Operator::MemoryAtomicNotify { .. }
+                | Operator::MemoryAtomicWait32 { .. }
+                | Operator::MemoryAtomicWait64 { .. }
+                | Operator::AtomicFence { .. }
+                | Operator::I32AtomicLoad { .. }
+                | Operator::I64AtomicLoad { .. }
+                | Operator::I32AtomicLoad8U { .. }
+                | Operator::I32AtomicLoad16U { .. }
+                | Operator::I64AtomicLoad8U { .. }
+                | Operator::I64AtomicLoad16U { .. }
+                | Operator::I64AtomicLoad32U { .. }
+                | Operator::I32AtomicStore { .. }
+                | Operator::I64AtomicStore { .. }
+                | Operator::I32AtomicStore8 { .. }
+                | Operator::I32AtomicStore16 { .. }
+                | Operator::I64AtomicStore8 { .. }
+                | Operator::I64AtomicStore16 { .. }
+                | Operator::I64AtomicStore32 { .. }
+                | Operator::I32AtomicRmwAdd { .. }
+                | Operator::I64AtomicRmwAdd { .. }
+                | Operator::I32AtomicRmw8AddU { .. }
+                | Operator::I32AtomicRmw16AddU { .. }
+                | Operator::I64AtomicRmw8AddU { .. }
+                | Operator::I64AtomicRmw16AddU { .. }
+                | Operator::I64AtomicRmw32AddU { .. }
+                | Operator::I32AtomicRmwSub { .. }
+                | Operator::I64AtomicRmwSub { .. }
+                | Operator::I32AtomicRmw8SubU { .. }
+                | Operator::I32AtomicRmw16SubU { .. }
+                | Operator::I64AtomicRmw8SubU { .. }
+                | Operator::I64AtomicRmw16SubU { .. }
+                | Operator::I64AtomicRmw32SubU { .. }
+                | Operator::I32AtomicRmwAnd { .. }
+                | Operator::I64AtomicRmwAnd { .. }
+                | Operator::I32AtomicRmw8AndU { .. }
+                | Operator::I32AtomicRmw16AndU { .. }
+                | Operator::I64AtomicRmw8AndU { .. }
+                | Operator::I64AtomicRmw16AndU { .. }
+                | Operator::I64AtomicRmw32AndU { .. }
+                | Operator::I32AtomicRmwOr { .. }
+                | Operator::I64AtomicRmwOr { .. }
+                | Operator::I32AtomicRmw8OrU { .. }
+                | Operator::I32AtomicRmw16OrU { .. }
+                | Operator::I64AtomicRmw8OrU { .. }
+                | Operator::I64AtomicRmw16OrU { .. }
+                | Operator::I64AtomicRmw32OrU { .. }
+                | Operator::I32AtomicRmwXor { .. }
+                | Operator::I64AtomicRmwXor { .. }
+                | Operator::I32AtomicRmw8XorU { .. }
+                | Operator::I32AtomicRmw16XorU { .. }
+                | Operator::I64AtomicRmw8XorU { .. }
+                | Operator::I64AtomicRmw16XorU { .. }
+                | Operator::I64AtomicRmw32XorU { .. }
+                | Operator::I32AtomicRmwXchg { .. }
+                | Operator::I64AtomicRmwXchg { .. }
+                | Operator::I32AtomicRmw8XchgU { .. }
+                | Operator::I32AtomicRmw16XchgU { .. }
+                | Operator::I64AtomicRmw8XchgU { .. }
+                | Operator::I64AtomicRmw16XchgU { .. }
+                | Operator::I64AtomicRmw32XchgU { .. }
+                | Operator::I32AtomicRmwCmpxchg { .. }
+                | Operator::I64AtomicRmwCmpxchg { .. }
+                | Operator::I32AtomicRmw8CmpxchgU { .. }
+                | Operator::I32AtomicRmw16CmpxchgU { .. }
+                | Operator::I64AtomicRmw8CmpxchgU { .. }
+                | Operator::I64AtomicRmw16CmpxchgU { .. }
+                | Operator::I64AtomicRmw32CmpxchgU { .. }
         );
         if !supported {
             return Some(op_variant_name(&op));
@@ -740,7 +888,9 @@ enum FloatUnary {
 /// Engine memory state handed to body translation: the
 /// host-assigned base/len variables, the host grow function, and
 /// the per-segment data table (lengths array + blob pointers).
-/// All `None`/empty when the module declares no memory.
+/// All `None`/empty when the module declares no memory. The
+/// `atomic_*` host functions implement `memory.atomic.wait*` /
+/// `notify` (milestone 6; see the host contract in `emit.rs`).
 #[derive(Clone)]
 pub struct MemoryCtx<'ctx> {
     pub base: Option<GlobalValue<'ctx>>,
@@ -748,6 +898,9 @@ pub struct MemoryCtx<'ctx> {
     pub grow: Option<FunctionValue<'ctx>>,
     pub data_len: Option<GlobalValue<'ctx>>,
     pub data_ptrs: Vec<PointerValue<'ctx>>,
+    pub atomic_notify: Option<FunctionValue<'ctx>>,
+    pub atomic_wait32: Option<FunctionValue<'ctx>>,
+    pub atomic_wait64: Option<FunctionValue<'ctx>>,
 }
 
 /// One table's engine state: the descriptor-pointer array (sized
@@ -2007,6 +2160,524 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                 .build_store(ptr, self.ctx.i64_type().const_zero()),
         )?;
         Ok(())
+    }
+
+    // ----- milestone 6: atomics -----
+    //
+    // Every atomic access is `seq_cst` — the ordering wasm2c's
+    // shared-memory helpers use (`atomic_load`/`atomic_store`/
+    // fetch-*/compare-exchange-strong, measured in its output
+    // 2026-12-09) and the existing host `load_word` uses
+    // (`__ATOMIC_SEQ_CST`). Bounds are checked first, then
+    // natural alignment (both trap; V8 reports out-of-bounds
+    // first when both fail — Node oracle 2026-12-09). Sub-word
+    // operands truncate to the access width; results
+    // zero-extend to the instruction's i32/i64 result type.
+
+    fn guard_align(&mut self, eff: IntValue<'ctx>, bytes: u64) -> TxResult<()> {
+        if bytes <= 1 {
+            return Ok(());
+        }
+        let mask = Self::map(self.builder.build_and(
+            eff,
+            self.ctx.i64_type().const_int(bytes - 1, false),
+            "",
+        ))?;
+        let ok = Self::map(self.builder.build_int_compare(
+            IntPredicate::EQ,
+            mask,
+            self.ctx.i64_type().const_zero(),
+            "",
+        ))?;
+        self.branch_unless(ok, "atomic.ok", "atomic.trap")
+    }
+
+    fn guard_range_align(&mut self, eff: IntValue<'ctx>, bytes: u64) -> TxResult<()> {
+        self.guard_range(eff, self.ctx.i64_type().const_int(bytes, false))?;
+        self.guard_align(eff, bytes)
+    }
+
+    /// Resize an integer to `bits`: truncate when wider,
+    /// zero-extend when narrower, unchanged when equal.
+    fn resize_int(&mut self, v: IntValue<'ctx>, bits: u32) -> TxResult<IntValue<'ctx>> {
+        let cur = v.get_type().get_bit_width();
+        if cur == bits {
+            Ok(v)
+        } else if cur > bits {
+            Self::map(
+                self.builder
+                    .build_int_truncate(v, self.int_ty_bits(bits), ""),
+            )
+        } else {
+            Self::map(
+                self.builder
+                    .build_int_z_extend(v, self.int_ty_bits(bits), ""),
+            )
+        }
+    }
+
+    fn push_atomic_result(&mut self, v: IntValue<'ctx>, result_bits: u32) -> TxResult<()> {
+        let out = self.resize_int(v, result_bits)?;
+        self.push(out.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn do_atomic_load(
+        &mut self,
+        memarg: &MemArg,
+        result_bits: u32,
+        access_bits: u32,
+    ) -> TxResult<()> {
+        let bytes = u64::from(access_bits / 8);
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range_align(eff, bytes)?;
+        let ptr = self.mem_ptr(eff)?;
+        let loaded = Self::map(self.builder.build_load(
+            self.int_ty_bits(access_bits),
+            ptr,
+            "atomic.load",
+        ))?;
+        // Natural alignment is claimed to the optimizer: sound
+        // because guard_align trapped on every other path.
+        let instr = loaded
+            .as_instruction_value()
+            .ok_or_else(|| "atomic load is not an instruction".to_string())?;
+        instr
+            .set_alignment(bytes as u32)
+            .map_err(|e| e.to_string())?;
+        instr
+            .set_atomic_ordering(AtomicOrdering::SequentiallyConsistent)
+            .map_err(|e| e.to_string())?;
+        let v = Self::expect_int(loaded)?;
+        self.push_atomic_result(v, result_bits)
+    }
+
+    fn do_atomic_store(&mut self, memarg: &MemArg, access_bits: u32) -> TxResult<()> {
+        let bytes = u64::from(access_bits / 8);
+        let value = self.pop_int()?;
+        let value = self.resize_int(value, access_bits)?;
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range_align(eff, bytes)?;
+        let ptr = self.mem_ptr(eff)?;
+        let instr = Self::map(self.builder.build_store(ptr, value))?;
+        instr
+            .set_alignment(bytes as u32)
+            .map_err(|e| e.to_string())?;
+        instr
+            .set_atomic_ordering(AtomicOrdering::SequentiallyConsistent)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn do_atomic_rmw(
+        &mut self,
+        memarg: &MemArg,
+        op: AtomicRMWBinOp,
+        result_bits: u32,
+        access_bits: u32,
+    ) -> TxResult<()> {
+        let bytes = u64::from(access_bits / 8);
+        let operand = self.pop_int()?;
+        let operand = self.resize_int(operand, access_bits)?;
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range_align(eff, bytes)?;
+        let ptr = self.mem_ptr(eff)?;
+        // No alignment operand exists for atomicrmw in the LLVM
+        // C API; LLVM assumes the pointee's ABI alignment, which
+        // guard_align just enforced on this path.
+        let old = Self::map(self.builder.build_atomicrmw(
+            op,
+            ptr,
+            operand,
+            AtomicOrdering::SequentiallyConsistent,
+        ))?;
+        self.push_atomic_result(old, result_bits)
+    }
+
+    fn do_atomic_cmpxchg(
+        &mut self,
+        memarg: &MemArg,
+        result_bits: u32,
+        access_bits: u32,
+    ) -> TxResult<()> {
+        let bytes = u64::from(access_bits / 8);
+        let replacement = self.pop_int()?;
+        let expected = self.pop_int()?;
+        let replacement = self.resize_int(replacement, access_bits)?;
+        let expected = self.resize_int(expected, access_bits)?;
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range_align(eff, bytes)?;
+        let ptr = self.mem_ptr(eff)?;
+        let res = Self::map(self.builder.build_cmpxchg(
+            ptr,
+            expected,
+            replacement,
+            AtomicOrdering::SequentiallyConsistent,
+            AtomicOrdering::SequentiallyConsistent,
+        ))?;
+        // Field 0 is the value previously in memory (the wasm
+        // result) on both success and failure — Node oracle
+        // 2026-12-09 (a failed cmpxchg returns the current
+        // value, not the expected operand).
+        let old = Self::map(self.builder.build_extract_value(res, 0, ""))?;
+        let old = Self::expect_int(old)?;
+        self.push_atomic_result(old, result_bits)
+    }
+
+    fn do_atomic_notify(&mut self, memarg: &MemArg) -> TxResult<()> {
+        let notify = self
+            .mem
+            .atomic_notify
+            .ok_or_else(|| "atomic notify without memory".to_string())?;
+        let count = self.pop_int()?;
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range_align(eff, 4)?;
+        let call = Self::map(
+            self.builder
+                .build_call(notify, &[eff.into(), count.into()], ""),
+        )?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(v) => {
+                self.push(v);
+                Ok(())
+            }
+            ValueKind::Instruction(_) => Err("notify returned void".to_string()),
+        }
+    }
+
+    fn do_atomic_wait(&mut self, memarg: &MemArg, access_bits: u32) -> TxResult<()> {
+        let bytes = u64::from(access_bits / 8);
+        let host = if access_bits == 32 {
+            self.mem.atomic_wait32
+        } else {
+            self.mem.atomic_wait64
+        }
+        .ok_or_else(|| "atomic wait without memory".to_string())?;
+        let timeout = self.pop_int()?;
+        let expected = self.pop_int()?;
+        let eff = self.effective_addr(memarg)?;
+        self.guard_range_align(eff, bytes)?;
+        // Wait traps on a non-shared memory (spec; Node oracle
+        // 2026-12-09: it traps even when the value differs, but
+        // after the bounds/alignment traps above). The
+        // constant-false branch keeps the trap-block shape of
+        // the other guards; the host call is emitted in the
+        // dynamically unreachable ok block.
+        let shared = self.plan.memory.as_ref().is_some_and(|m| m.ty.shared);
+        if !shared {
+            let one = self.ctx.i64_type().const_int(1, false);
+            let never = Self::map(
+                self.builder
+                    .build_int_compare(IntPredicate::NE, one, one, ""),
+            )?;
+            self.branch_unless(never, "wait.shared-ok", "wait.shared-trap")?;
+        }
+        let call = Self::map(self.builder.build_call(
+            host,
+            &[eff.into(), expected.into(), timeout.into()],
+            "",
+        ))?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(v) => {
+                self.push(v);
+                Ok(())
+            }
+            ValueKind::Instruction(_) => Err("wait returned void".to_string()),
+        }
+    }
+
+    /// Milestone-6 atomic dispatch. Returns `true` when the
+    /// operator was handled here; GC/table/global atomic
+    /// operators (and everything non-atomic) fall through to
+    /// the generic unsupported error. Wired into `run` next to
+    /// `do_simd`; the pre-scan list is kept in lockstep.
+    #[allow(clippy::too_many_lines)]
+    fn do_atomic(&mut self, op: &Operator) -> TxResult<bool> {
+        use Operator::*;
+        Ok(match op {
+            MemoryAtomicNotify { memarg } => {
+                self.do_atomic_notify(memarg)?;
+                true
+            }
+            MemoryAtomicWait32 { memarg } => {
+                self.do_atomic_wait(memarg, 32)?;
+                true
+            }
+            MemoryAtomicWait64 { memarg } => {
+                self.do_atomic_wait(memarg, 64)?;
+                true
+            }
+            AtomicFence { ordering } => {
+                let ord = match ordering {
+                    WasmOrdering::AcqRel => AtomicOrdering::AcquireRelease,
+                    WasmOrdering::SeqCst => AtomicOrdering::SequentiallyConsistent,
+                };
+                Self::map(self.builder.build_fence(ord, false, ""))?;
+                true
+            }
+            // loads (result bits, access bits)
+            I32AtomicLoad { memarg } => {
+                self.do_atomic_load(memarg, 32, 32)?;
+                true
+            }
+            I64AtomicLoad { memarg } => {
+                self.do_atomic_load(memarg, 64, 64)?;
+                true
+            }
+            I32AtomicLoad8U { memarg } => {
+                self.do_atomic_load(memarg, 32, 8)?;
+                true
+            }
+            I32AtomicLoad16U { memarg } => {
+                self.do_atomic_load(memarg, 32, 16)?;
+                true
+            }
+            I64AtomicLoad8U { memarg } => {
+                self.do_atomic_load(memarg, 64, 8)?;
+                true
+            }
+            I64AtomicLoad16U { memarg } => {
+                self.do_atomic_load(memarg, 64, 16)?;
+                true
+            }
+            I64AtomicLoad32U { memarg } => {
+                self.do_atomic_load(memarg, 64, 32)?;
+                true
+            }
+            // stores (access bits)
+            I32AtomicStore { memarg } => {
+                self.do_atomic_store(memarg, 32)?;
+                true
+            }
+            I64AtomicStore { memarg } => {
+                self.do_atomic_store(memarg, 64)?;
+                true
+            }
+            I32AtomicStore8 { memarg } => {
+                self.do_atomic_store(memarg, 8)?;
+                true
+            }
+            I32AtomicStore16 { memarg } => {
+                self.do_atomic_store(memarg, 16)?;
+                true
+            }
+            I64AtomicStore8 { memarg } => {
+                self.do_atomic_store(memarg, 8)?;
+                true
+            }
+            I64AtomicStore16 { memarg } => {
+                self.do_atomic_store(memarg, 16)?;
+                true
+            }
+            I64AtomicStore32 { memarg } => {
+                self.do_atomic_store(memarg, 32)?;
+                true
+            }
+            // rmw add
+            I32AtomicRmwAdd { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Add, 32, 32)?;
+                true
+            }
+            I64AtomicRmwAdd { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Add, 64, 64)?;
+                true
+            }
+            I32AtomicRmw8AddU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Add, 32, 8)?;
+                true
+            }
+            I32AtomicRmw16AddU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Add, 32, 16)?;
+                true
+            }
+            I64AtomicRmw8AddU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Add, 64, 8)?;
+                true
+            }
+            I64AtomicRmw16AddU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Add, 64, 16)?;
+                true
+            }
+            I64AtomicRmw32AddU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Add, 64, 32)?;
+                true
+            }
+            // rmw sub
+            I32AtomicRmwSub { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Sub, 32, 32)?;
+                true
+            }
+            I64AtomicRmwSub { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Sub, 64, 64)?;
+                true
+            }
+            I32AtomicRmw8SubU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Sub, 32, 8)?;
+                true
+            }
+            I32AtomicRmw16SubU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Sub, 32, 16)?;
+                true
+            }
+            I64AtomicRmw8SubU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Sub, 64, 8)?;
+                true
+            }
+            I64AtomicRmw16SubU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Sub, 64, 16)?;
+                true
+            }
+            I64AtomicRmw32SubU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Sub, 64, 32)?;
+                true
+            }
+            // rmw and
+            I32AtomicRmwAnd { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::And, 32, 32)?;
+                true
+            }
+            I64AtomicRmwAnd { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::And, 64, 64)?;
+                true
+            }
+            I32AtomicRmw8AndU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::And, 32, 8)?;
+                true
+            }
+            I32AtomicRmw16AndU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::And, 32, 16)?;
+                true
+            }
+            I64AtomicRmw8AndU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::And, 64, 8)?;
+                true
+            }
+            I64AtomicRmw16AndU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::And, 64, 16)?;
+                true
+            }
+            I64AtomicRmw32AndU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::And, 64, 32)?;
+                true
+            }
+            // rmw or
+            I32AtomicRmwOr { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Or, 32, 32)?;
+                true
+            }
+            I64AtomicRmwOr { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Or, 64, 64)?;
+                true
+            }
+            I32AtomicRmw8OrU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Or, 32, 8)?;
+                true
+            }
+            I32AtomicRmw16OrU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Or, 32, 16)?;
+                true
+            }
+            I64AtomicRmw8OrU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Or, 64, 8)?;
+                true
+            }
+            I64AtomicRmw16OrU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Or, 64, 16)?;
+                true
+            }
+            I64AtomicRmw32OrU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Or, 64, 32)?;
+                true
+            }
+            // rmw xor
+            I32AtomicRmwXor { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xor, 32, 32)?;
+                true
+            }
+            I64AtomicRmwXor { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xor, 64, 64)?;
+                true
+            }
+            I32AtomicRmw8XorU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xor, 32, 8)?;
+                true
+            }
+            I32AtomicRmw16XorU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xor, 32, 16)?;
+                true
+            }
+            I64AtomicRmw8XorU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xor, 64, 8)?;
+                true
+            }
+            I64AtomicRmw16XorU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xor, 64, 16)?;
+                true
+            }
+            I64AtomicRmw32XorU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xor, 64, 32)?;
+                true
+            }
+            // rmw xchg
+            I32AtomicRmwXchg { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xchg, 32, 32)?;
+                true
+            }
+            I64AtomicRmwXchg { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xchg, 64, 64)?;
+                true
+            }
+            I32AtomicRmw8XchgU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xchg, 32, 8)?;
+                true
+            }
+            I32AtomicRmw16XchgU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xchg, 32, 16)?;
+                true
+            }
+            I64AtomicRmw8XchgU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xchg, 64, 8)?;
+                true
+            }
+            I64AtomicRmw16XchgU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xchg, 64, 16)?;
+                true
+            }
+            I64AtomicRmw32XchgU { memarg } => {
+                self.do_atomic_rmw(memarg, AtomicRMWBinOp::Xchg, 64, 32)?;
+                true
+            }
+            // rmw cmpxchg
+            I32AtomicRmwCmpxchg { memarg } => {
+                self.do_atomic_cmpxchg(memarg, 32, 32)?;
+                true
+            }
+            I64AtomicRmwCmpxchg { memarg } => {
+                self.do_atomic_cmpxchg(memarg, 64, 64)?;
+                true
+            }
+            I32AtomicRmw8CmpxchgU { memarg } => {
+                self.do_atomic_cmpxchg(memarg, 32, 8)?;
+                true
+            }
+            I32AtomicRmw16CmpxchgU { memarg } => {
+                self.do_atomic_cmpxchg(memarg, 32, 16)?;
+                true
+            }
+            I64AtomicRmw8CmpxchgU { memarg } => {
+                self.do_atomic_cmpxchg(memarg, 64, 8)?;
+                true
+            }
+            I64AtomicRmw16CmpxchgU { memarg } => {
+                self.do_atomic_cmpxchg(memarg, 64, 16)?;
+                true
+            }
+            I64AtomicRmw32CmpxchgU { memarg } => {
+                self.do_atomic_cmpxchg(memarg, 64, 32)?;
+                true
+            }
+            _ => false,
+        })
     }
 
     // ----- milestone 4: tables + call_indirect -----
@@ -4362,6 +5033,9 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             if self.do_simd(&op)? {
                 continue;
             }
+            if self.do_atomic(&op)? {
+                continue;
+            }
             match op {
                 Operator::Unreachable => {
                     Self::map(self.builder.build_unreachable())?;
@@ -5140,12 +5814,20 @@ mod tests {
             .to_string();
         crate::emit::write_object(&module, &triple, 0, &obj).expect("object");
         let addr_ty = if memory64 { "int64_t" } else { "int32_t" };
+        // The harness wait functions never park: they return 1
+        // (not-equal) or 2 (timeout) per the current guest word,
+        // so tests only exercise wait's non-blocking outcomes
+        // (timeout 0, or value already different). Notify wakes
+        // nobody (no waiters exist in the harness).
         let driver = format!(
             "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\
              extern void *weblox_memory_base;\nextern uint64_t weblox_memory_len;\n\
              {addr_ty} weblox_memory_grow({addr_ty} d) {{ (void)d; return -1; }}\n\
              void weblox_init(void);\n\
              static unsigned char *mem;\n\
+             int32_t weblox_mem_atomic_notify(uint64_t addr, int32_t count) {{ (void)addr; (void)count; return 0; }}\n\
+             int32_t weblox_mem_atomic_wait32(uint64_t addr, int32_t expected, int64_t timeout) {{ (void)timeout; uint32_t cur; memcpy(&cur, mem + addr, 4); return cur != (uint32_t)expected ? 1 : 2; }}\n\
+             int32_t weblox_mem_atomic_wait64(uint64_t addr, int64_t expected, int64_t timeout) {{ (void)timeout; uint64_t cur; memcpy(&cur, mem + addr, 8); return cur != (uint64_t)expected ? 1 : 2; }}\n\
              {decls}\n\
              int main(void) {{\n\
                mem = calloc(1, 65536);\n\
@@ -6389,5 +7071,232 @@ mod tests {
         );
         assert_eq!(stats.translated, 1, "{stats:?}");
         assert!(ir.contains("call void @w2c_env_log("), "{ir}");
+    }
+
+    const ATOMIC_WAT: &str = r#"(module (memory 1 1 shared)
+          (func (export "fence") (atomic.fence))
+          (func (export "ld") (param i32) (result i32) (i32.atomic.load (local.get 0)))
+          (func (export "st") (param i32 i32) (i32.atomic.store (local.get 0) (local.get 1)))
+          (func (export "add") (param i32 i32) (result i32) (i32.atomic.rmw.add (local.get 0) (local.get 1)))
+          (func (export "sub") (param i32 i32) (result i32) (i32.atomic.rmw.sub (local.get 0) (local.get 1)))
+          (func (export "band") (param i32 i32) (result i32) (i32.atomic.rmw.and (local.get 0) (local.get 1)))
+          (func (export "bor") (param i32 i32) (result i32) (i32.atomic.rmw.or (local.get 0) (local.get 1)))
+          (func (export "bxor") (param i32 i32) (result i32) (i32.atomic.rmw.xor (local.get 0) (local.get 1)))
+          (func (export "xchg") (param i32 i32) (result i32) (i32.atomic.rmw.xchg (local.get 0) (local.get 1)))
+          (func (export "cas") (param i32 i32 i32) (result i32) (i32.atomic.rmw.cmpxchg (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "ld8") (param i32) (result i32) (i32.atomic.load8_u (local.get 0)))
+          (func (export "st8") (param i32 i32) (i32.atomic.store8 (local.get 0) (local.get 1)))
+          (func (export "add8") (param i32 i32) (result i32) (i32.atomic.rmw8.add_u (local.get 0) (local.get 1)))
+          (func (export "cas8") (param i32 i32 i32) (result i32) (i32.atomic.rmw8.cmpxchg_u (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "ld16u") (param i32) (result i32) (i32.atomic.load16_u (local.get 0)))
+          (func (export "cas16") (param i32 i32 i32) (result i32) (i32.atomic.rmw16.cmpxchg_u (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "ld64") (param i32) (result i64) (i64.atomic.load (local.get 0)))
+          (func (export "st64") (param i32 i64) (i64.atomic.store (local.get 0) (local.get 1)))
+          (func (export "add64") (param i32 i64) (result i64) (i64.atomic.rmw.add (local.get 0) (local.get 1)))
+          (func (export "add32u64") (param i32 i64) (result i64) (i64.atomic.rmw32.add_u (local.get 0) (local.get 1))))"#;
+
+    #[test]
+    fn atomic_load_store_rmw_linked() {
+        // Each printf's calls are sequenced into separate
+        // statements: C argument evaluation order is unspecified
+        // and an RMW mutates what a following ld would read.
+        let out = run_linked(
+            ATOMIC_WAT,
+            false,
+            "void fence(void);\n\
+             int32_t ld(int32_t); void st(int32_t, int32_t);\n\
+             int32_t add(int32_t, int32_t); int32_t sub(int32_t, int32_t);\n\
+             int32_t band(int32_t, int32_t); int32_t bor(int32_t, int32_t);\n\
+             int32_t bxor(int32_t, int32_t); int32_t xchg(int32_t, int32_t);\n\
+             int32_t cas(int32_t, int32_t, int32_t);\n\
+             int32_t ld8(int32_t); void st8(int32_t, int32_t);\n\
+             int32_t add8(int32_t, int32_t); int32_t cas8(int32_t, int32_t, int32_t);\n\
+             int32_t ld16u(int32_t); int32_t cas16(int32_t, int32_t, int32_t);\n\
+             int64_t ld64(int32_t); void st64(int32_t, int64_t);\n\
+             int64_t add64(int32_t, int64_t); int64_t add32u64(int32_t, int64_t);",
+            r#"fence();
+               st(0, 10);
+               { int v = ld(0); printf("ld %d\n", v); }
+               { int o = add(0, 5); int v = ld(0); printf("add %d %d\n", o, v); }
+               { int o = sub(0, 3); int v = ld(0); printf("sub %d %d\n", o, v); }
+               { int o = band(0, 10); int v = ld(0); printf("and %d %d\n", o, v); }
+               { int o = bor(0, 7); int v = ld(0); printf("or %d %d\n", o, v); }
+               { int o = bxor(0, 15); int v = ld(0); printf("xor %d %d\n", o, v); }
+               { int o = xchg(0, 77); int v = ld(0); printf("xchg %d %d\n", o, v); }
+               { int o = cas(0, 77, 99); int v = ld(0); printf("casok %d %d\n", o, v); }
+               { int o = cas(0, 77, 7); int v = ld(0); printf("casfail %d %d\n", o, v); }
+               st64(8, 0x1122334455667788LL);
+               { long long v = ld64(8); printf("ld64 %llx\n", (unsigned long long)v); }
+               { long long o = add64(8, 8); long long v = ld64(8);
+                 printf("add64 %llx %llx\n", (unsigned long long)o, (unsigned long long)v); }
+               { int o = add8(8, 128); int v9 = ld8(9); printf("add8 %d b9 %d\n", o, v9); }
+               { int o = cas8(8, 16, 200); int v = ld8(8); printf("cas8ok %d %d\n", o, v); }
+               { int o = cas8(8, 16, 7); int v = ld8(8); printf("cas8fail %d %d\n", o, v); }
+               { int o = cas16(8, 0x77c8, 0x1234); int v = ld16u(8);
+                 printf("cas16 %d %x\n", o, v); }
+               { long long o = add32u64(8, 1); printf("add32 %llx\n", (unsigned long long)o); }
+               { st8(16, 0x1AB); int v = ld8(16); printf("st8 %d\n", v); }"#,
+        );
+        assert_eq!(
+            out,
+            "ld 10\n\
+             add 10 15\n\
+             sub 15 12\n\
+             and 12 8\n\
+             or 8 15\n\
+             xor 15 0\n\
+             xchg 0 77\n\
+             casok 77 99\n\
+             casfail 99 99\n\
+             ld64 1122334455667788\n\
+             add64 1122334455667788 1122334455667790\n\
+             add8 144 b9 119\n\
+             cas8ok 16 200\n\
+             cas8fail 200 200\n\
+             cas16 30664 1234\n\
+             add32 55661234\n\
+             st8 171\n"
+        );
+        // cas16: old = 0x77c8 = 30664 (printed decimal), stored
+        // 0x1234 (printed hex).
+        let (_ir, stats) = ir_and_stats(ATOMIC_WAT);
+        assert_eq!(stats.translated, 20, "{stats:?}");
+        assert_eq!(stats.stubbed, 0, "{stats:?}");
+    }
+
+    #[test]
+    fn atomic_wait_notify_linked() {
+        // Harness host wait never parks (see run_linked_inner):
+        // equal+timeout0 -> 2, not-equal -> 1, notify -> 0.
+        let out = run_linked(
+            r#"(module (memory 1 1 shared)
+                  (func (export "wait32") (param i32 i32 i64) (result i32)
+                    (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2)))
+                  (func (export "wait64") (param i32 i64 i64) (result i32)
+                    (memory.atomic.wait64 (local.get 0) (local.get 1) (local.get 2)))
+                  (func (export "notify") (param i32 i32) (result i32)
+                    (memory.atomic.notify (local.get 0) (local.get 1)))
+                  (func (export "wait32off") (param i32 i32 i64) (result i32)
+                    (memory.atomic.wait32 offset=4 (local.get 0) (local.get 1) (local.get 2))))"#,
+            false,
+            "int32_t wait32(int32_t, int32_t, int64_t);\n\
+             int32_t wait64(int32_t, int64_t, int64_t);\n\
+             int32_t notify(int32_t, int32_t);\n\
+             int32_t wait32off(int32_t, int32_t, int64_t);",
+            r#"{ uint32_t v = 0x11223344; memcpy(mem, &v, 4);
+                  uint32_t w = 777; memcpy(mem + 4, &w, 4);
+                  uint64_t u = 12345; memcpy(mem + 8, &u, 8); }
+               printf("w32eq %d\n", wait32(0, 0x11223344, 0));
+               printf("w32ne %d\n", wait32(0, 99, 0));
+               printf("w32neinf %d\n", wait32(0, 99, -1));
+               printf("w32off %d\n", wait32off(0, 777, 0));
+               printf("w64eq %d\n", wait64(8, 12345, 0));
+               printf("w64ne %d\n", wait64(8, 1, 0));
+               printf("notify %d\n", notify(0, 3));"#,
+        );
+        assert_eq!(
+            out,
+            "w32eq 2\nw32ne 1\nw32neinf 1\nw32off 2\nw64eq 2\nw64ne 1\nnotify 0\n"
+        );
+    }
+
+    #[test]
+    fn atomic_traps_linked() {
+        // Each case must die via the guard trap blocks (no
+        // success exit, and the driver's printf never runs).
+        let cases: &[(&str, &str, &str)] = &[
+            // unaligned i32 atomic load (addr 2)
+            (
+                r#"(module (memory 1 1 shared)
+                      (func (export "f") (param i32) (result i32)
+                        (i32.atomic.load (local.get 0))))"#,
+                "int32_t f(int32_t);",
+                "printf(\"v %d\\n\", f(2));",
+            ),
+            // unaligned i64 atomic rmw (addr 4)
+            (
+                r#"(module (memory 1 1 shared)
+                      (func (export "f") (param i32 i64) (result i64)
+                        (i64.atomic.rmw.add (local.get 0) (local.get 1))))"#,
+                "int64_t f(int32_t, int64_t);",
+                "printf(\"v %lld\\n\", (long long)f(4, 1));",
+            ),
+            // out-of-bounds atomic store (aligned, one past end)
+            (
+                r#"(module (memory 1 1 shared)
+                      (func (export "f") (param i32 i32)
+                        (i32.atomic.store (local.get 0) (local.get 1))))"#,
+                "void f(int32_t, int32_t);",
+                "f(65536, 1); printf(\"survived\\n\");",
+            ),
+            // unaligned wait32 (addr 2)
+            (
+                r#"(module (memory 1 1 shared)
+                      (func (export "f") (param i32 i32 i64) (result i32)
+                        (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2))))"#,
+                "int32_t f(int32_t, int32_t, int64_t);",
+                "printf(\"v %d\\n\", f(2, 0, 0));",
+            ),
+            // wait32 on a non-shared memory traps even when the
+            // value would not match (Node oracle 2026-12-09)
+            (
+                r#"(module (memory 1)
+                      (func (export "f") (param i32 i32 i64) (result i32)
+                        (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2))))"#,
+                "int32_t f(int32_t, int32_t, int64_t);",
+                "printf(\"v %d\\n\", f(0, 99, 0));",
+            ),
+            // notify crossing the end (65533 + 4 > 65536)
+            (
+                r#"(module (memory 1 1 shared)
+                      (func (export "f") (param i32 i32) (result i32)
+                        (memory.atomic.notify (local.get 0) (local.get 1))))"#,
+                "int32_t f(int32_t, int32_t);",
+                "printf(\"v %d\\n\", f(65533, 1));",
+            ),
+        ];
+        for (wat, decls, body) in cases {
+            let (out, status) = run_linked_inner(wat, false, decls, body);
+            assert!(!status.success(), "atomic trap case must fail: {wat}");
+            assert!(
+                !out.contains("survived") && !out.starts_with("v "),
+                "trap case printed a result: {out:?} for {wat}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_ir_seq_cst_and_guards() {
+        let (ir, stats) = ir_and_stats(
+            r#"(module (memory 1 1 shared)
+                  (func (export "f") (param i32 i32 i32) (result i32)
+                    (atomic.fence)
+                    (i32.atomic.store (local.get 0) (local.get 1))
+                    (drop (i32.atomic.rmw.add (local.get 0) (local.get 1)))
+                    (i32.add
+                      (i32.atomic.load (local.get 0))
+                      (i32.atomic.rmw.cmpxchg
+                        (local.get 0) (local.get 1) (local.get 2))))
+                  (func (export "w") (param i32 i32 i64) (result i32)
+                    (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2))))"#,
+        );
+        assert_eq!(stats.translated, 2, "{stats:?}");
+        assert_eq!(stats.stubbed, 0, "{stats:?}");
+        assert!(ir.contains("load atomic i32"), "{ir}");
+        assert!(ir.contains("store atomic i32"), "{ir}");
+        assert!(ir.contains("atomicrmw"), "{ir}");
+        assert!(ir.contains("cmpxchg"), "{ir}");
+        assert!(ir.contains("fence seq_cst"), "{ir}");
+        assert!(ir.contains("seq_cst"), "{ir}");
+        // natural alignment claimed on the atomic load/store
+        assert!(ir.contains("align 4"), "{ir}");
+        // bounds guard + alignment guard trap blocks
+        assert!(ir.contains("mem.trap"), "{ir}");
+        assert!(ir.contains("atomic.trap"), "{ir}");
+        // wait forwards to the host contract
+        assert!(
+            ir.contains("@weblox_mem_atomic_wait32(i64, i32, i64)"),
+            "{ir}"
+        );
     }
 }
