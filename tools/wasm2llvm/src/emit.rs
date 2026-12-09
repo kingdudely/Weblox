@@ -52,6 +52,22 @@
 //! policy). Wait on a non-shared memory never reaches the
 //! host — the engine traps first.
 //!
+//! Host EH contract (milestone 8): none beyond libc. `try_table`
+//! registers a handler node (previous-handler pointer + setjmp
+//! buffer) on the engine-internal `weblox_eh_head` stack and
+//! snapshots the operand stack to a malloc'd buffer; `throw`
+//! mallocs an exnref object `{ tag, nargs, 16-byte slots }`,
+//! publishes it in `weblox_eh_current`, and longjmps to the
+//! nearest handler, whose landing block matches the tag against
+//! its catch clauses (restoring the snapshot prefix below the
+//! target label plus the tag operands) or re-longjmps outward.
+//! Uncaught exceptions trap. The whole mechanism is
+//! setjmp/longjmp/malloc/free — no personality routine and no
+//! C++ runtime in the final link. (Snapshot buffers of handler
+//! frames that a longjmp skips over are leaked; handler-stack
+//! pops run on every structured exit — br/br_if/br_table/return/
+//! fall-through — via trampolines where the exit is conditional.)
+//!
 //! Two scaffolds make the link gate meaningful before real call
 //! sites exist:
 //! - `weblox_import_refs`: an external array whose initializer
@@ -553,7 +569,9 @@ fn build_module_inner<'ctx>(
         });
     }
 
-    // Tags: external type-index cells (EH proper is milestone 8).
+    // Tags: external type-index cells (the export alias target;
+    // exception identity itself is the tag *index*, carried in
+    // the exnref object — see the EH contract in the module docs).
     let mut tags: Vec<GlobalValue<'ctx>> = Vec::with_capacity(plan.tags.len());
     for (i, type_idx) in plan.tags.iter().enumerate() {
         let name = format!("weblox_tag{i}");
@@ -562,6 +580,67 @@ fn build_module_inner<'ctx>(
         gv.set_initializer(&ctx.i32_type().const_int(*type_idx as u64, false));
         tags.push(gv);
     }
+
+    // Exception-handling state (milestone 8): the handler stack
+    // head and the in-flight exnref, as engine-internal globals,
+    // plus libc setjmp/longjmp/malloc/free declarations (the
+    // whole EH mechanism lives in libc — no personality routine,
+    // no C++ runtime). The exnref object layout is
+    // `{ tag: i32, nargs: i32, slots: [16 x i8] * exn_slots }`
+    // with exn_slots = the widest tag signature in the module
+    // (each wasm value fits a 16-byte slot). Only created when
+    // the module declares tags; a tagless module's try_table
+    // catches stay unsupported (counted stubs).
+    let eh_ctx: Option<body::EhCtx<'ctx>> = if plan.tags.is_empty() {
+        None
+    } else {
+        reserved.insert("weblox_eh_head".to_string());
+        reserved.insert("weblox_eh_current".to_string());
+        let head = module.add_global(ptr_ty, None, "weblox_eh_head");
+        head.set_linkage(Linkage::Internal);
+        head.set_initializer(&ptr_ty.const_null());
+        let current = module.add_global(ptr_ty, None, "weblox_eh_current");
+        current.set_linkage(Linkage::Internal);
+        current.set_initializer(&ptr_ty.const_null());
+        let i32_ty = ctx.i32_type();
+        let i64_ty = ctx.i64_type();
+        let mut declare = |name: &str, ty: inkwell::types::FunctionType<'ctx>| {
+            reserved.insert(name.to_string());
+            match module.get_function(name) {
+                Some(f) => f,
+                None => module.add_function(name, ty, Some(Linkage::External)),
+            }
+        };
+        let setjmp = declare("setjmp", i32_ty.fn_type(&[ptr_ty.into()], false));
+        let longjmp = declare(
+            "longjmp",
+            ctx.void_type().fn_type(&[ptr_ty.into(), i32_ty.into()], false),
+        );
+        let malloc = declare("malloc", ptr_ty.fn_type(&[i64_ty.into()], false));
+        let free = declare(
+            "free",
+            ctx.void_type().fn_type(&[ptr_ty.into()], false),
+        );
+        let exn_slots = plan
+            .tags
+            .iter()
+            .filter_map(|t| plan.sig_of_type(*t).ok())
+            .map(|s| s.params.len() as u32)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let node_ty = ctx.struct_type(&[ptr_ty.into(), ptr_ty.into()], false);
+        Some(body::EhCtx {
+            head,
+            current,
+            setjmp,
+            longjmp,
+            malloc,
+            free,
+            node_ty,
+            exn_slots,
+        })
+    };
 
     // Data segment blobs (passive ones are referenced from
     // milestone 3's segment table; active ones from weblox_init).
@@ -770,6 +849,7 @@ fn build_module_inner<'ctx>(
                         &globals,
                         &mem_ctx,
                         &table_ctx,
+                        eh_ctx.as_ref(),
                     ) {
                         // Per-function verify: a dominance/phi bug in
                         // one body must not fail the whole module —
@@ -1010,7 +1090,7 @@ pub fn emit_skeleton_file(
         .filter(|d| matches!(d.kind, DataSegKind::Active { .. }))
         .count();
     let mut out = String::new();
-    out.push_str("module weblox (milestone-6 bodies)\n");
+    out.push_str("module weblox (milestone-8 bodies)\n");
     out.push_str(&format!("triple {triple_ref}\n"));
     out.push_str(&format!("imports_func {func_imports}\n"));
     out.push_str(&format!("defined_funcs_translated {}\n", stats.translated));

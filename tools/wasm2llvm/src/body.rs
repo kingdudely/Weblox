@@ -65,6 +65,24 @@
 //! guards (Node/V8 oracle). GC/table/global atomic operators
 //! stay unsupported.
 //!
+//! Milestone-8 EH: `try_table`/`throw`/`throw_ref` (the current
+//! exception-handling proposal) lower to a libc setjmp/longjmp
+//! handler stack (see `emit.rs` for the runtime shape). Each
+//! try_table snapshots its operand stack to a malloc'd buffer
+//! and registers a handler node; the landing block matches the
+//! in-flight exnref's tag against the catch clauses, restores
+//! (snapshot prefix below the target label + tag operands) and
+//! branches, or pops itself and longjmps outward. Handler pops
+//! run on every structured exit — fall-through, br (direct),
+//! br_if/br_table (per-target trampolines, so the fall-through
+//! path keeps its handler), and return. `rethrow` and the old
+//! try/catch proposal stay unsupported. Semantics oracle:
+//! Deno/V8 15 on 2026-12-09 (catch delivers only the tag
+//! operands to the target label — below-try values are
+//! discarded; label depth 0 = innermost enclosing block, the
+//! try_table itself not counted; throw_ref of null traps and
+//! is not catchable).
+//!
 //! Known semantic gaps (documented, gated): trapping float->int
 //! conversions and integer div/rem by zero still lower to the
 //! LLVM instructions whose overflow/zero behaviour is poison, not
@@ -82,8 +100,8 @@ use inkwell::values::{
 };
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate};
 use wasmparser::{
-    AbstractHeapType, BlockType, FunctionBody, HeapType, MemArg, MemArgTarget, Operator,
-    Ordering as WasmOrdering, RefType, ValType,
+    AbstractHeapType, BlockType, Catch, FunctionBody, HeapType, MemArg, MemArgTarget, Operator,
+    Ordering as WasmOrdering, RefType, TryTable as WasmTryTable, ValType,
 };
 
 use crate::emit::{llvm_type, wasm_func_type};
@@ -286,6 +304,25 @@ pub fn first_unsupported_op(body: &FunctionBody, plan: &Plan) -> Option<String> 
         if !table_ok {
             return Some(op_variant_name(&op));
         }
+        // EH (milestone 8) needs declared tags (the EhCtx exists
+        // only then) and in-range tag indices.
+        let eh_ok = match &op {
+            Operator::Throw { tag_index } => (*tag_index as usize) < plan.tags.len(),
+            Operator::ThrowRef => !plan.tags.is_empty(),
+            Operator::TryTable { try_table } => {
+                !plan.tags.is_empty()
+                    && try_table.catches.iter().all(|c| match c {
+                        Catch::One { tag, .. } | Catch::OneRef { tag, .. } => {
+                            (*tag as usize) < plan.tags.len()
+                        }
+                        Catch::All { .. } | Catch::AllRef { .. } => true,
+                    })
+            }
+            _ => true,
+        };
+        if !eh_ok {
+            return Some(op_variant_name(&op));
+        }
         let supported = matches!(
             op,
             Operator::Unreachable
@@ -301,6 +338,10 @@ pub fn first_unsupported_op(body: &FunctionBody, plan: &Plan) -> Option<String> 
                 | Operator::Return
                 | Operator::Call { .. }
                 | Operator::CallIndirect { .. }
+                // EH (milestone 8; rethrow/old try-catch stay out)
+                | Operator::TryTable { .. }
+                | Operator::Throw { .. }
+                | Operator::ThrowRef
                 // tables (milestone 4)
                 | Operator::TableGet { .. }
                 | Operator::TableSet { .. }
@@ -815,6 +856,67 @@ enum FrameKind {
     Block,
     Loop,
     If,
+    TryTable,
+}
+
+/// One catch clause of a try_table, with its label depth already
+/// resolved to an absolute frame index (depths count enclosing
+/// blocks only — the try_table itself is not counted, measured
+/// on the binary + Deno/V8 oracle 2026-12-09).
+#[derive(Clone, Copy)]
+enum EhCatchKind {
+    One(u32),
+    OneRef(u32),
+    All,
+    AllRef,
+}
+
+#[derive(Clone)]
+struct EhCatch {
+    kind: EhCatchKind,
+    target: usize,
+}
+
+/// Per-try_table runtime state (milestone 8): the handler node
+/// alloca `{ prev, jmpbuf }`, the jmp_buf alloca, the snapshot
+/// pointer slot, the landing (dispatch) block, the operand
+/// types at entry (for snapshot restore loads), and the catch
+/// clauses with resolved targets.
+#[derive(Clone)]
+struct EhSite<'ctx> {
+    node: PointerValue<'ctx>,
+    snap_slot: PointerValue<'ctx>,
+    dispatch_bb: BasicBlock<'ctx>,
+    entry_tys: Vec<BasicTypeEnum<'ctx>>,
+    catches: Vec<EhCatch>,
+}
+
+/// EH runtime state handed to body translation (milestone 8):
+/// the handler-stack head and in-flight exnref globals, the
+/// libc setjmp/longjmp/malloc/free declarations, the handler
+/// node struct type, and the exnref slot count (widest tag
+/// signature). `None` when the module declares no tags.
+#[derive(Clone)]
+pub struct EhCtx<'ctx> {
+    pub head: GlobalValue<'ctx>,
+    pub current: GlobalValue<'ctx>,
+    pub setjmp: FunctionValue<'ctx>,
+    pub longjmp: FunctionValue<'ctx>,
+    pub malloc: FunctionValue<'ctx>,
+    pub free: FunctionValue<'ctx>,
+    pub node_ty: StructType<'ctx>,
+    pub exn_slots: u32,
+}
+
+/// Entry-block allocas for one try_table site (preallocated in
+/// `translate_function`, which knows the site count from a body
+/// pre-scan; allocas must live in the entry block to be valid
+/// across setjmp/longjmp).
+#[derive(Clone, Copy)]
+struct EhAlloca<'ctx> {
+    node: PointerValue<'ctx>,
+    jmpbuf: PointerValue<'ctx>,
+    snap_slot: PointerValue<'ctx>,
 }
 
 struct Frame<'ctx> {
@@ -842,6 +944,8 @@ struct Frame<'ctx> {
     merge_preds: Vec<(BasicBlock<'ctx>, Vec<BasicValueEnum<'ctx>>)>,
     /// Loop only: header phis for the loop params.
     loop_phis: Vec<PhiValue<'ctx>>,
+    /// TryTable only: handler registration to pop on every exit.
+    eh: Option<EhSite<'ctx>>,
 }
 
 #[derive(Clone, Copy)]
@@ -939,6 +1043,9 @@ struct FuncTx<'ctx, 'a> {
     globals: &'a [GlobalValue<'ctx>],
     mem: MemoryCtx<'ctx>,
     tables: TableCtx<'ctx>,
+    eh: Option<EhCtx<'ctx>>,
+    eh_allocas: Vec<EhAlloca<'ctx>>,
+    eh_next: usize,
     locals: Vec<PointerValue<'ctx>>,
     local_tys: Vec<ValType>,
     stack: Vec<BasicValueEnum<'ctx>>,
@@ -1092,6 +1199,9 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
 
     fn do_br(&mut self, depth: u32) -> TxResult<()> {
         let idx = self.frame_index(depth)?;
+        // Exit any try_tables between here and the target
+        // (innermost first) before branching out.
+        self.eh_pop_exits(idx)?;
         let target = self.record_branch(idx)?;
         Self::map(self.builder.build_unconditional_branch(target))?;
         // Truncate only to the innermost frame's base, not the
@@ -1108,6 +1218,8 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
     }
 
     fn do_return(&mut self) -> TxResult<()> {
+        // Leaving the function exits every try_table.
+        self.eh_pop_exits(0)?;
         let vals = self.peek_n(self.sig.results.len())?;
         let from = self.cur_bb()?;
         let target = self.frames[0].branch_bb;
@@ -1200,6 +1312,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                 if_params: vec![],
                 merge_preds: vec![],
                 loop_phis: vec![],
+                eh: None,
             });
             return Ok(());
         }
@@ -1223,6 +1336,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             if_params: vec![],
             merge_preds: vec![],
             loop_phis: vec![],
+            eh: None,
         });
         Ok(())
     }
@@ -1251,6 +1365,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                 if_params: vec![],
                 merge_preds: vec![],
                 loop_phis: vec![],
+                eh: None,
             });
             return Ok(());
         }
@@ -1281,6 +1396,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             if_params: vec![],
             merge_preds: vec![],
             loop_phis: phis,
+            eh: None,
         });
         Ok(())
     }
@@ -1308,6 +1424,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                 if_params: zeros,
                 merge_preds: vec![],
                 loop_phis: vec![],
+                eh: None,
             });
             return Ok(());
         }
@@ -1342,8 +1459,533 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             if_params: vals,
             merge_preds: vec![],
             loop_phis: vec![],
+            eh: None,
         });
         Ok(())
+    }
+
+    // ---- Milestone 8 EH: setjmp/longjmp handler stack ----
+    // Runtime shape (see emit.rs): `weblox_eh_head` is a linked
+    // stack of handler nodes { prev, jmpbuf } registered by
+    // try_table entries; `weblox_eh_current` holds the in-flight
+    // exnref { tag, nargs, 16-byte slots }. A throw publishes the
+    // exnref and longjmps to the head node; each landing block
+    // (in the try_table's own function) either matches a catch
+    // (restore snapshot prefix below the target + tag operands,
+    // branch) or pops itself and longjmps outward. Every
+    // structured exit from a try region pops its node (and frees
+    // its snapshot): fall-through, br, br_if/br_table (via
+    // per-target trampolines), and return.
+
+    fn value_type(v: &BasicValueEnum<'ctx>) -> BasicTypeEnum<'ctx> {
+        match v {
+            BasicValueEnum::IntValue(x) => x.get_type().into(),
+            BasicValueEnum::FloatValue(x) => x.get_type().into(),
+            BasicValueEnum::PointerValue(x) => x.get_type().into(),
+            BasicValueEnum::VectorValue(x) => x.get_type().into(),
+            BasicValueEnum::StructValue(x) => x.get_type().into(),
+            BasicValueEnum::ArrayValue(x) => x.get_type().into(),
+            BasicValueEnum::ScalableVectorValue(x) => x.get_type().into(),
+        }
+    }
+
+    fn gep_i8(&mut self, base: PointerValue<'ctx>, off: u64) -> TxResult<PointerValue<'ctx>> {
+        let idx = self.ctx.i64_type().const_int(off, false);
+        Self::map(unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i8_type(), base, &[idx], "eh.gep")
+        })
+    }
+
+    fn call_fn(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        args: &[BasicValueEnum<'ctx>],
+    ) -> TxResult<inkwell::values::CallSiteValue<'ctx>> {
+        let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            args.iter().map(|a| (*a).into()).collect();
+        Self::map(self.builder.build_call(f, &meta, ""))
+    }
+
+    /// `llvm.trap` + `unreachable` in the current block.
+    fn trap_now(&mut self) -> TxResult<()> {
+        let trap = Intrinsic::find("llvm.trap")
+            .ok_or_else(|| "unknown intrinsic llvm.trap".to_string())?;
+        let decl = trap
+            .get_declaration(self.module, &[])
+            .ok_or_else(|| "cannot declare llvm.trap".to_string())?;
+        Self::map(self.builder.build_call(decl, &[], ""))?;
+        Self::map(self.builder.build_unreachable())?;
+        Ok(())
+    }
+
+    fn eh_ctx(&self) -> TxResult<EhCtx<'ctx>> {
+        self.eh
+            .clone()
+            .ok_or_else(|| "EH operator without EH context (no tags?)".to_string())
+    }
+
+    fn eh_head_load(&mut self) -> TxResult<PointerValue<'ctx>> {
+        let eh = self.eh_ctx()?;
+        let v = Self::map(self.builder.build_load(
+            self.ctx.ptr_type(addr0()),
+            eh.head.as_pointer_value(),
+            "eh.head",
+        ))?;
+        Ok(v.into_pointer_value())
+    }
+
+    fn eh_head_store(&mut self, v: PointerValue<'ctx>) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        Self::map(
+            self.builder
+                .build_store(eh.head.as_pointer_value(), v.as_basic_value_enum()),
+        )?;
+        Ok(())
+    }
+
+    fn eh_node_field(
+        &mut self,
+        node: PointerValue<'ctx>,
+        idx: u32,
+    ) -> TxResult<PointerValue<'ctx>> {
+        let eh = self.eh_ctx()?;
+        Self::map(
+            self.builder
+                .build_struct_gep(eh.node_ty, node, idx, "eh.node"),
+        )
+    }
+
+    fn eh_load_ptr(&mut self, ptr: PointerValue<'ctx>) -> TxResult<PointerValue<'ctx>> {
+        let v = Self::map(
+            self.builder
+                .build_load(self.ctx.ptr_type(addr0()), ptr, "eh.load"),
+        )?;
+        Ok(v.into_pointer_value())
+    }
+
+    /// Pop one handler registration: head = node.prev, free the
+    /// snapshot. Sites must pop innermost-first (stack order).
+    fn eh_pop_site(&mut self, site: &EhSite<'ctx>) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        let prevf = self.eh_node_field(site.node, 0)?;
+        let prev = self.eh_load_ptr(prevf)?;
+        self.eh_head_store(prev)?;
+        let snap = self.eh_load_ptr(site.snap_slot)?;
+        self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
+        Ok(())
+    }
+
+    /// Handler sites exited by branching to frame `target_idx`
+    /// (innermost first): every try_table frame at or above the
+    /// target. Branching to a loop header keeps tries *below*
+    /// the loop (none — the loop frame itself is never a try).
+    fn eh_exits(&self, target_idx: usize) -> Vec<EhSite<'ctx>> {
+        let start = target_idx.min(self.frames.len());
+        self.frames[start..]
+            .iter()
+            .rev()
+            .filter_map(|f| f.eh.clone())
+            .collect()
+    }
+
+    fn eh_pop_exits(&mut self, target_idx: usize) -> TxResult<()> {
+        for site in self.eh_exits(target_idx) {
+            self.eh_pop_site(&site)?;
+        }
+        Ok(())
+    }
+
+    fn enter_try_table(&mut self, tt: &WasmTryTable) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        let (params, results) = self.resolve_blocktype(&tt.ty)?;
+        if self.unreachable {
+            let base = self.stack.len();
+            let body = self.append_bb("try.body");
+            let merge = self.append_bb("try.merge");
+            self.position(body);
+            for p in &params {
+                let z = self.zero_of(p);
+                self.push(z);
+            }
+            self.frames.push(Frame {
+                kind: FrameKind::TryTable,
+                params,
+                results,
+                branch_bb: merge,
+                merge_bb: Some(merge),
+                else_bb: None,
+                had_else: false,
+                dead_entered: true,
+                base_height: base,
+                if_params: vec![],
+                merge_preds: vec![],
+                loop_phis: vec![],
+                eh: None,
+            });
+            return Ok(());
+        }
+        if self.stack.len() < params.len() {
+            return Err("operand stack underflow at try_table".to_string());
+        }
+        let base = self.stack.len() - params.len();
+        let entry_tys: Vec<BasicTypeEnum<'ctx>> = self.stack.iter().map(Self::value_type).collect();
+        // Catch label depths count enclosing blocks only (the
+        // try_table itself is not counted — measured): target
+        // frame index = (index the try frame will occupy) - 1 - depth.
+        let try_idx = self.frames.len();
+        let mut catches: Vec<EhCatch> = Vec::with_capacity(tt.catches.len());
+        for c in &tt.catches {
+            let (kind, label) = match c {
+                Catch::One { tag, label } => (EhCatchKind::One(*tag), *label),
+                Catch::OneRef { tag, label } => (EhCatchKind::OneRef(*tag), *label),
+                Catch::All { label } => (EhCatchKind::All, *label),
+                Catch::AllRef { label } => (EhCatchKind::AllRef, *label),
+            };
+            if label as usize >= try_idx {
+                return Err(format!("catch label depth {label} out of range"));
+            }
+            catches.push(EhCatch {
+                kind,
+                target: try_idx - 1 - label as usize,
+            });
+        }
+        let alloca = *self
+            .eh_allocas
+            .get(self.eh_next)
+            .ok_or_else(|| "eh alloca exhausted (pre-scan miscount)".to_string())?;
+        self.eh_next += 1;
+        // Snapshot the whole operand stack (tag operands are
+        // delivered from the exn object, not the snapshot; the
+        // snapshot only restores the prefix below the target).
+        let snap_size = (self.stack.len() as u64 * 16).max(16);
+        let snap_call = self.call_fn(
+            eh.malloc,
+            &[self
+                .ctx
+                .i64_type()
+                .const_int(snap_size, false)
+                .as_basic_value_enum()],
+        )?;
+        let snap = match snap_call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+            _ => return Err("malloc did not return a pointer".to_string()),
+        };
+        Self::map(
+            self.builder
+                .build_store(alloca.snap_slot, snap.as_basic_value_enum()),
+        )?;
+        for i in 0..self.stack.len() {
+            let v = self.stack[i];
+            let slot = self.gep_i8(snap, (i as u64) * 16)?;
+            Self::map(self.builder.build_store(slot, v))?;
+        }
+        // Register the handler node, then setjmp.
+        let prev = self.eh_head_load()?;
+        let prevf = self.eh_node_field(alloca.node, 0)?;
+        Self::map(self.builder.build_store(prevf, prev.as_basic_value_enum()))?;
+        let jbf = self.eh_node_field(alloca.node, 1)?;
+        Self::map(
+            self.builder
+                .build_store(jbf, alloca.jmpbuf.as_basic_value_enum()),
+        )?;
+        self.eh_head_store(alloca.node)?;
+        let sj = self.call_fn(eh.setjmp, &[alloca.jmpbuf.as_basic_value_enum()])?;
+        let res = match sj.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(v)) => v,
+            _ => return Err("setjmp did not return i32".to_string()),
+        };
+        let cond = Self::map(self.builder.build_int_compare(
+            IntPredicate::NE,
+            res,
+            self.ctx.i32_type().const_zero(),
+            "eh.setjmp",
+        ))?;
+        let body = self.append_bb("try.body");
+        let merge = self.append_bb("try.merge");
+        let dispatch = self.append_bb("eh.dispatch");
+        Self::map(self.builder.build_conditional_branch(cond, dispatch, body))?;
+        self.position(body);
+        let site = EhSite {
+            node: alloca.node,
+            snap_slot: alloca.snap_slot,
+            dispatch_bb: dispatch,
+            entry_tys,
+            catches,
+        };
+        self.frames.push(Frame {
+            kind: FrameKind::TryTable,
+            params,
+            results,
+            branch_bb: merge,
+            merge_bb: Some(merge),
+            else_bb: None,
+            had_else: false,
+            dead_entered: false,
+            base_height: base,
+            if_params: vec![],
+            merge_preds: vec![],
+            loop_phis: vec![],
+            eh: Some(site),
+        });
+        Ok(())
+    }
+
+    /// Emit the landing (dispatch) block chain for one try_table
+    /// site. Called from `handle_end` with translator state
+    /// saved/restored around it; the try frame is already popped,
+    /// so catch targets are still valid frame indices.
+    fn emit_eh_dispatch(&mut self, site: &EhSite<'ctx>) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        let saved_stack = self.stack.clone();
+        let saved_cur = self.cur;
+        let saved_unreach = self.unreachable;
+        self.position(site.dispatch_bb);
+        let exn = {
+            let v = Self::map(self.builder.build_load(
+                self.ctx.ptr_type(addr0()),
+                eh.current.as_pointer_value(),
+                "eh.exn",
+            ))?;
+            v.into_pointer_value()
+        };
+        let tagp = self.gep_i8(exn, 0)?;
+        let tagv = Self::map(self.builder.build_load(self.ctx.i32_type(), tagp, "eh.tag"))?
+            .into_int_value();
+        let nomatch_bb = self.append_bb("eh.nomatch");
+        if site.catches.is_empty() {
+            Self::map(self.builder.build_unconditional_branch(nomatch_bb))?;
+        }
+        for (i, c) in site.catches.iter().enumerate() {
+            let land_bb = self.append_bb("eh.land");
+            let next_bb = if i + 1 < site.catches.len() {
+                self.append_bb("eh.test")
+            } else {
+                nomatch_bb
+            };
+            match c.kind {
+                EhCatchKind::One(tag) | EhCatchKind::OneRef(tag) => {
+                    let eq = Self::map(self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        tagv,
+                        self.ctx.i32_type().const_int(tag as u64, false),
+                        "eh.match",
+                    ))?;
+                    Self::map(self.builder.build_conditional_branch(eq, land_bb, next_bb))?;
+                }
+                EhCatchKind::All | EhCatchKind::AllRef => {
+                    Self::map(self.builder.build_unconditional_branch(land_bb))?;
+                }
+            }
+            self.position(land_bb);
+            // Pop this registration before branching out: throws
+            // in the target's continuation belong to outer handlers.
+            let prevf = self.eh_node_field(site.node, 0)?;
+            let prev = self.eh_load_ptr(prevf)?;
+            self.eh_head_store(prev)?;
+            let snap = self.eh_load_ptr(site.snap_slot)?;
+            // Restore the snapshot prefix below the target frame;
+            // below-try values between target base and try base
+            // are discarded (oracle: catch delivers only the tag
+            // operands onto the target's base stack).
+            let target_base = self.frames[c.target].base_height;
+            let mut restored: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(target_base);
+            for j in 0..target_base {
+                let slot = self.gep_i8(snap, (j as u64) * 16)?;
+                let v = Self::map(
+                    self.builder
+                        .build_load(site.entry_tys[j], slot, "eh.restore"),
+                )?;
+                restored.push(v);
+            }
+            self.stack = restored;
+            let wants_ref = matches!(c.kind, EhCatchKind::OneRef(_) | EhCatchKind::AllRef);
+            let tag = match c.kind {
+                EhCatchKind::One(t) | EhCatchKind::OneRef(t) => Some(t),
+                _ => None,
+            };
+            if let Some(tag) = tag {
+                let type_idx = *self
+                    .plan
+                    .tags
+                    .get(tag as usize)
+                    .ok_or_else(|| format!("catch tag {tag} out of range"))?;
+                let sig = self.plan.sig_of_type(type_idx).map_err(|e| e.to_string())?;
+                for (k, ty) in sig.params.iter().enumerate() {
+                    let slot = self.gep_i8(exn, 8 + (k as u64) * 16)?;
+                    let v = Self::map(self.builder.build_load(self.ty(ty), slot, "eh.payload"))?;
+                    self.push(v);
+                }
+            }
+            if wants_ref {
+                self.push(exn.as_basic_value_enum());
+            }
+            self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
+            let target = self.record_branch(c.target)?;
+            Self::map(self.builder.build_unconditional_branch(target))?;
+            self.position(next_bb);
+        }
+        // No clause matched: pop, free, and longjmp outward (or
+        // trap when the handler stack empties — uncaught).
+        self.position(nomatch_bb);
+        let prevf = self.eh_node_field(site.node, 0)?;
+        let prev = self.eh_load_ptr(prevf)?;
+        self.eh_head_store(prev)?;
+        let snap = self.eh_load_ptr(site.snap_slot)?;
+        self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
+        let head2 = self.eh_head_load()?;
+        let is_null = Self::map(self.builder.build_is_null(head2, ""))?;
+        let trap_bb = self.append_bb("eh.uncaught");
+        let lj_bb = self.append_bb("eh.rerun");
+        Self::map(
+            self.builder
+                .build_conditional_branch(is_null, trap_bb, lj_bb),
+        )?;
+        self.position(trap_bb);
+        self.trap_now()?;
+        self.position(lj_bb);
+        let jbf = self.eh_node_field(head2, 1)?;
+        let jb = self.eh_load_ptr(jbf)?;
+        self.call_fn(
+            eh.longjmp,
+            &[
+                jb.as_basic_value_enum(),
+                self.ctx
+                    .i32_type()
+                    .const_int(1, false)
+                    .as_basic_value_enum(),
+            ],
+        )?;
+        Self::map(self.builder.build_unreachable())?;
+        // Restore translator state (dispatch blocks are already
+        // terminated; the fall-through path continues untouched).
+        self.stack = saved_stack;
+        self.unreachable = saved_unreach;
+        if let Some(bb) = saved_cur {
+            self.position(bb);
+        }
+        Ok(())
+    }
+
+    /// Shared throw tail: longjmp to the head handler (or trap
+    /// when the stack is empty — the exnref escapes to the host).
+    /// Marks the current path unreachable like `br`. The
+    /// in-flight exnref is in `weblox_eh_current` (caller sets).
+    fn eh_throw_current(&mut self) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        let head = self.eh_head_load()?;
+        let is_null = Self::map(self.builder.build_is_null(head, ""))?;
+        let trap_bb = self.append_bb("eh.uncaught");
+        let lj_bb = self.append_bb("eh.longjmp");
+        Self::map(
+            self.builder
+                .build_conditional_branch(is_null, trap_bb, lj_bb),
+        )?;
+        self.position(trap_bb);
+        self.trap_now()?;
+        self.position(lj_bb);
+        let jbf = self.eh_node_field(head, 1)?;
+        let jb = self.eh_load_ptr(jbf)?;
+        self.call_fn(
+            eh.longjmp,
+            &[
+                jb.as_basic_value_enum(),
+                self.ctx
+                    .i32_type()
+                    .const_int(1, false)
+                    .as_basic_value_enum(),
+            ],
+        )?;
+        Self::map(self.builder.build_unreachable())?;
+        let base = self.frames.last().map(|f| f.base_height).unwrap_or(0);
+        self.stack.truncate(base);
+        self.unreachable = true;
+        Ok(())
+    }
+
+    fn do_throw(&mut self, tag_index: u32) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        let type_idx = *self
+            .plan
+            .tags
+            .get(tag_index as usize)
+            .ok_or_else(|| format!("throw tag {tag_index} out of range"))?;
+        let sig = self
+            .plan
+            .sig_of_type(type_idx)
+            .map_err(|e| e.to_string())?
+            .clone();
+        if sig.params.len() as u32 > eh.exn_slots {
+            return Err("throw tag wider than exnref slots".to_string());
+        }
+        let args = self.pop_n(sig.params.len())?;
+        let size = 8 + 16 * eh.exn_slots.max(1) as u64;
+        let call = self.call_fn(
+            eh.malloc,
+            &[self
+                .ctx
+                .i64_type()
+                .const_int(size, false)
+                .as_basic_value_enum()],
+        )?;
+        let obj = match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+            _ => return Err("malloc did not return a pointer".to_string()),
+        };
+        let tagp = self.gep_i8(obj, 0)?;
+        Self::map(
+            self.builder.build_store(
+                tagp,
+                self.ctx
+                    .i32_type()
+                    .const_int(tag_index as u64, false)
+                    .as_basic_value_enum(),
+            ),
+        )?;
+        let np = self.gep_i8(obj, 4)?;
+        Self::map(
+            self.builder.build_store(
+                np,
+                self.ctx
+                    .i32_type()
+                    .const_int(args.len() as u64, false)
+                    .as_basic_value_enum(),
+            ),
+        )?;
+        for (k, v) in args.iter().enumerate() {
+            let slot = self.gep_i8(obj, 8 + (k as u64) * 16)?;
+            Self::map(self.builder.build_store(slot, *v))?;
+        }
+        Self::map(
+            self.builder
+                .build_store(eh.current.as_pointer_value(), obj.as_basic_value_enum()),
+        )?;
+        self.eh_throw_current()
+    }
+
+    fn do_throw_ref(&mut self) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        let v = self.pop_val()?;
+        let p = match v {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => return Err("throw_ref on non-pointer".to_string()),
+        };
+        // Null exnref traps (and is not catchable — oracle).
+        let is_null = Self::map(self.builder.build_is_null(p, ""))?;
+        let trap_bb = self.append_bb("throw_ref.trap");
+        let ok_bb = self.append_bb("throw_ref.ok");
+        Self::map(
+            self.builder
+                .build_conditional_branch(is_null, trap_bb, ok_bb),
+        )?;
+        self.position(trap_bb);
+        self.trap_now()?;
+        self.position(ok_bb);
+        Self::map(
+            self.builder
+                .build_store(eh.current.as_pointer_value(), p.as_basic_value_enum()),
+        )?;
+        self.eh_throw_current()
     }
 
     fn handle_else(&mut self) -> TxResult<()> {
@@ -1425,16 +2067,27 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     }
                 }
             }
-            FrameKind::Block | FrameKind::Function => {
+            FrameKind::Block | FrameKind::TryTable | FrameKind::Function => {
                 let merge = frame
                     .merge_bb
                     .ok_or_else(|| "block without merge block".to_string())?;
+                let eh_site = frame.eh.clone();
                 let mut preds = frame.merge_preds;
                 if !self.unreachable && !frame.dead_entered {
+                    // Fall-through exits the try region: pop its
+                    // handler before branching to the merge.
+                    if let Some(site) = &eh_site {
+                        self.eh_pop_site(site)?;
+                    }
                     let vals = self.peek_n(frame.results.len())?;
                     let from = self.cur_bb()?;
                     preds.push((from, vals));
                     Self::map(self.builder.build_unconditional_branch(merge))?;
+                }
+                // Landing blocks exist even when the fall-through
+                // is dead (exceptions can still land here).
+                if let Some(site) = &eh_site {
+                    self.emit_eh_dispatch(site)?;
                 }
                 self.position(merge);
                 if preds.is_empty() {
@@ -5017,6 +5670,10 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     self.enter_if(blockty)?;
                     continue;
                 }
+                Operator::TryTable { try_table } => {
+                    self.enter_try_table(try_table)?;
+                    continue;
+                }
                 Operator::Else => {
                     self.handle_else()?;
                     continue;
@@ -5054,9 +5711,23 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                         "",
                     ))?;
                     let idx = self.frame_index(relative_depth)?;
-                    let target = self.record_branch(idx)?;
+                    let exits = self.eh_exits(idx);
                     let fall = self.append_bb("br_if.fall");
-                    Self::map(self.builder.build_conditional_branch(cond1, target, fall))?;
+                    if exits.is_empty() {
+                        let target = self.record_branch(idx)?;
+                        Self::map(self.builder.build_conditional_branch(cond1, target, fall))?;
+                    } else {
+                        // Taken path exits try regions: pop handlers
+                        // in a trampoline; the fall-through keeps them.
+                        let pop_bb = self.append_bb("br_if.ehpop");
+                        Self::map(self.builder.build_conditional_branch(cond1, pop_bb, fall))?;
+                        self.position(pop_bb);
+                        for site in &exits {
+                            self.eh_pop_site(site)?;
+                        }
+                        let target = self.record_branch(idx)?;
+                        Self::map(self.builder.build_unconditional_branch(target))?;
+                    }
                     self.position(fall);
                 }
                 Operator::BrTable { targets } => {
@@ -5069,33 +5740,43 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     depths.push(default);
                     // One record per distinct target frame: a
                     // switch terminator is a single predecessor.
+                    // Targets that exit try regions get a per-target
+                    // trampoline (pops + branch) as the switch edge;
+                    // other targets edge straight from this block.
+                    let orig_bb = self.cur_bb()?;
                     let mut seen: Vec<u32> = Vec::new();
-                    let mut case_bbs: Vec<BasicBlock<'ctx>> = Vec::new();
-                    let mut default_bb: Option<BasicBlock<'ctx>> = None;
-                    for (i, d) in depths.iter().enumerate() {
-                        let is_default = i == depths.len() - 1;
+                    let mut eff_bb: Vec<BasicBlock<'ctx>> = Vec::with_capacity(depths.len());
+                    for d in depths.iter() {
                         let idx = self.frame_index(*d)?;
-                        let bb = self.frames[idx].branch_bb;
-                        if is_default {
-                            default_bb = Some(bb);
-                        } else {
-                            case_bbs.push(bb);
+                        if seen.contains(d) {
+                            eff_bb.push(eff_bb[seen.iter().position(|x| x == d).unwrap()]);
+                            continue;
                         }
-                        if !seen.contains(d) {
-                            seen.push(*d);
+                        seen.push(*d);
+                        let exits = self.eh_exits(idx);
+                        if exits.is_empty() {
                             self.record_branch(idx)?;
+                            eff_bb.push(self.frames[idx].branch_bb);
+                        } else {
+                            let tramp = self.append_bb("br_table.ehpop");
+                            self.position(tramp);
+                            for site in &exits {
+                                self.eh_pop_site(site)?;
+                            }
+                            let target = self.record_branch(idx)?;
+                            Self::map(self.builder.build_unconditional_branch(target))?;
+                            self.position(orig_bb);
+                            eff_bb.push(tramp);
                         }
                     }
-                    let cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = case_bbs
+                    let default_bb = *eff_bb.last().expect("br_table default");
+                    let cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = eff_bb[..eff_bb.len() - 1]
                         .iter()
                         .enumerate()
                         .map(|(i, bb)| (self.ctx.i32_type().const_int(i as u64, false), *bb))
                         .collect();
-                    Self::map(self.builder.build_switch(
-                        index,
-                        default_bb.expect("br_table default"),
-                        &cases,
-                    ))?;
+                    self.position(orig_bb);
+                    Self::map(self.builder.build_switch(index, default_bb, &cases))?;
                     let base = self.frames.last().map(|f| f.base_height).unwrap_or(0);
                     self.stack.truncate(base);
                     self.unreachable = true;
@@ -5108,6 +5789,8 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     type_index,
                     table_index,
                 } => self.do_call_indirect(type_index, table_index)?,
+                Operator::Throw { tag_index } => self.do_throw(tag_index)?,
+                Operator::ThrowRef => self.do_throw_ref()?,
                 Operator::TableGet { table } => self.do_table_get(table)?,
                 Operator::TableSet { table } => self.do_table_set(table)?,
                 Operator::TableSize { table } => self.do_table_size(table)?,
@@ -5661,6 +6344,7 @@ pub fn translate_function<'ctx>(
     globals: &[GlobalValue<'ctx>],
     mem: &MemoryCtx<'ctx>,
     tables: &TableCtx<'ctx>,
+    eh: Option<&EhCtx<'ctx>>,
 ) -> TxResult<()> {
     let builder = ctx.create_builder();
     let entry = ctx.append_basic_block(func, "entry");
@@ -5708,6 +6392,37 @@ pub fn translate_function<'ctx>(
         FuncTx::map(builder.build_store(allocas[i], zero))?;
     }
 
+    // EH site allocas (milestone 8): one handler node + jmp_buf
+    // + snapshot slot per try_table in the body, allocated here
+    // in the entry block (allocas elsewhere are not valid across
+    // setjmp/longjmp). The site count comes from a quick
+    // operator pre-scan; dead-code sites simply go unused.
+    let mut eh_allocas: Vec<EhAlloca<'ctx>> = Vec::new();
+    if let Some(eh_ctx) = eh {
+        let mut sites = 0usize;
+        {
+            let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
+            while !ops.eof() {
+                let op = ops.read().map_err(|e| e.to_string())?;
+                if matches!(op, Operator::TryTable { .. }) {
+                    sites += 1;
+                }
+            }
+        }
+        let jmpbuf_ty: BasicTypeEnum<'ctx> = ctx.i8_type().array_type(256).into();
+        for i in 0..sites {
+            let node = FuncTx::map(builder.build_alloca(eh_ctx.node_ty, &format!("eh{i}.node")))?;
+            let jmpbuf = FuncTx::map(builder.build_alloca(jmpbuf_ty, &format!("eh{i}.jmpbuf")))?;
+            let snap_slot =
+                FuncTx::map(builder.build_alloca(ctx.ptr_type(addr0()), &format!("eh{i}.snap")))?;
+            eh_allocas.push(EhAlloca {
+                node,
+                jmpbuf,
+                snap_slot,
+            });
+        }
+    }
+
     let exit_bb = ctx.append_basic_block(func, "func.exit");
     let mut tx = FuncTx {
         ctx,
@@ -5721,6 +6436,9 @@ pub fn translate_function<'ctx>(
         globals,
         mem: mem.clone(),
         tables: tables.clone(),
+        eh: eh.cloned(),
+        eh_allocas,
+        eh_next: 0,
         locals: allocas,
         local_tys: local_tys.clone(),
         stack: Vec::new(),
@@ -5737,6 +6455,7 @@ pub fn translate_function<'ctx>(
             if_params: vec![],
             merge_preds: vec![],
             loop_phis: vec![],
+            eh: None,
         }],
         cur: Some(entry),
         unreachable: false,
@@ -7298,5 +8017,249 @@ mod tests {
             ir.contains("@weblox_mem_atomic_wait32(i64, i32, i64)"),
             "{ir}"
         );
+    }
+
+    /// EH fixtures run on the linked harness (setjmp/longjmp
+    /// across JIT frames is not the shape under test; the object
+    /// path is). Expected values are the Deno/V8 15 oracle results
+    /// for the same modules, measured 2026-12-09.
+    #[test]
+    fn eh_basic_linked() {
+        let out = run_linked(
+            r#"(module (memory 1)
+              (tag $t (param i32))
+              (tag $v (param i32))
+              (func $thrower (param i32) (throw $t (local.get 0)))
+              (func (export "basic") (result i32)
+                (block $outer (result i32)
+                  (try_table (result i32) (catch $t $outer)
+                    (throw $t (i32.const 41)))
+                  (drop) (i32.const 0)))
+              (func (export "below") (param i32) (result i32)
+                (block $o (result i32)
+                  (local.get 0)
+                  (try_table (catch $t $o) (throw $t (i32.const 41)))
+                  (unreachable)))
+              (func (export "crossfn") (result i32)
+                (block $o (result i32)
+                  (try_table (catch $t $o) (call $thrower (i32.const 63)))
+                  (unreachable)))
+              (func (export "normal") (result i32)
+                (block $done (result i32)
+                  (block $x
+                    (i32.const 30)
+                    (try_table (param i32) (result i32) (catch_all $x)
+                      (i32.const 12) (i32.add))
+                    (drop))
+                  (i32.const 42)))
+              (func (export "nomatch") (result i32)
+                (block $done (result i32)
+                  (block $x
+                    (try_table (catch_all $x)
+                      (block $mid (result i32)
+                        (try_table (catch $v $mid) (throw $t (i32.const 9)))
+                        (i32.const 100))
+                      (drop)
+                      (br $done (i32.const 100))))
+                    (i32.const 77)))
+              (func (export "ref") (result i32)
+                (block $h (result i32 exnref)
+                  (try_table (catch_ref $t $h) (throw $t (i32.const 55)))
+                  (unreachable))
+                (drop))
+              (func (export "rethrow") (result i32)
+                (block $final (result i32)
+                  (block $h (result i32 exnref)
+                    (try_table (catch_ref $t $h) (throw $t (i32.const 55)))
+                    (unreachable))
+                  (try_table (param exnref) (result i32) (catch $t $final)
+                    (throw_ref))
+                  (drop) (drop) (i32.const 0)))
+              (func (export "brkills") (result i32)
+                (block $done (result i32)
+                  (try_table (result i32) (catch $t $done)
+                    (block $in
+                      (try_table (catch_all $in) (br $in) (unreachable))
+                      (unreachable))
+                    (throw $t (i32.const 88)))
+                  (drop) (i32.const 0))))"#,
+            false,
+            "int32_t basic(void); int32_t below(int32_t); int32_t crossfn(void);\n\
+             int32_t normal(void); int32_t nomatch(void); int32_t ref(void);\n\
+             int32_t rethrow(void); int32_t brkills(void);",
+            "printf(\"basic %d\\n\", basic());\n\
+             printf(\"below %d\\n\", below(1));\n\
+             printf(\"crossfn %d\\n\", crossfn());\n\
+             printf(\"normal %d\\n\", normal());\n\
+             printf(\"nomatch %d\\n\", nomatch());\n\
+             printf(\"ref %d\\n\", ref());\n\
+             printf(\"rethrow %d\\n\", rethrow());\n\
+             printf(\"brkills %d\\n\", brkills());",
+        );
+        assert_eq!(
+            out,
+            "basic 41\nbelow 41\ncrossfn 63\nnormal 42\nnomatch 77\nref 55\nrethrow 55\nbrkills 88\n"
+        );
+    }
+
+    /// Handler-pop paths: br_if (taken and not), br_table to an
+    /// exiting and a non-exiting target, loop back-edge, try in
+    /// loop re-entry, return-in-try, prefix restore, locals.
+    #[test]
+    fn eh_exits_linked() {
+        let out = run_linked(
+            r#"(module (memory 1)
+              (tag $t (param i32))
+              (func $inner_ret (result i32)
+                (block $done (result i32)
+                  (block $x
+                    (try_table (catch_all $x) (return (i32.const 5))))
+                  (i32.const 6)))
+              (func (export "retkills") (result i32)
+                (block $o (result i32)
+                  (try_table (catch $t $o)
+                    (drop (call $inner_ret))
+                    (throw $t (i32.const 66)))
+                  (unreachable)))
+              (func (export "prefix") (result i32)
+                (block $wrap (result i32)
+                  (i32.const 100)
+                  (block $o (result i32)
+                    (try_table (catch $t $o) (throw $t (i32.const 5)))
+                    (unreachable))
+                  (i32.add)))
+              (func (export "brif_taken") (result i32)
+                (block $done (result i32)
+                  (try_table (result i32) (catch $t $done)
+                    (block $in
+                      (try_table (result i32) (catch_all $in)
+                        (br_if $in (i32.const 1) (i32.const 1)))
+                      (drop))
+                    (throw $t (i32.const 88)))
+                  (drop) (i32.const 0)))
+              (func (export "brif_notaken") (result i32)
+                (block $done (result i32)
+                  (block $in (result i32)
+                    (try_table (result i32) (catch $t $in)
+                      (br_if $in (i32.const 0) (i32.const 0))
+                      (throw $t (i32.const 71)))
+                    (drop) (i32.const 1))))
+              (func (export "brtable") (param i32) (result i32)
+                (block $done (result i32)
+                  (try_table (result i32) (catch $t $done)
+                    (block $out
+                      (try_table (catch_all $out)
+                        (block $in (br_table $in $out (local.get 0)))
+                        (br $done (i32.const 7))))
+                    (throw $t (i32.const 88))
+                  (drop) (i32.const 0))))
+              (func (export "loopin") (result i32)
+                (local $n i32)
+                (block $done (result i32)
+                  (block $x
+                    (try_table (catch_all $x)
+                      (loop $l
+                        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                        (br_if $l (i32.lt_s (local.get $n) (i32.const 3)))
+                        (throw $t (i32.const 1))))
+                    (unreachable))
+                  (i32.const 44)))
+              (func (export "tryinloop") (result i32)
+                (local $n i32)
+                (block $done (result i32)
+                  (loop $l
+                    (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                    (try_table (catch $t $done)
+                      (i32.eq (local.get $n) (i32.const 2))
+                      (if (then (throw $t (i32.const 31))))
+                      (br $l))
+                    (unreachable))
+                  (unreachable)))
+              (func (export "locals") (result i32)
+                (local $x i32)
+                (local.set $x (i32.const 10))
+                (block $o (result i32)
+                  (try_table (catch $t $o) (throw $t (i32.const 5)))
+                  (unreachable))
+                (i32.add (local.get $x)))
+              (func (export "twice") (result i32)
+                (block $final (result i32)
+                  (block $h (result exnref)
+                    (try_table (catch_all_ref $h) (throw $t (i32.const 19)))
+                    (unreachable))
+                  (try_table (param exnref) (result i32) (catch $t $final)
+                    (throw_ref))
+                  (drop) (i32.const 0))))"#,
+            false,
+            "int32_t retkills(void); int32_t prefix(void); int32_t brif_taken(void);\n\
+             int32_t brif_notaken(void); int32_t brtable(int32_t); int32_t loopin(void);\n\
+             int32_t tryinloop(void); int32_t locals(void); int32_t twice(void);",
+            "printf(\"retkills %d\\n\", retkills());\n\
+             printf(\"prefix %d\\n\", prefix());\n\
+             printf(\"brif_taken %d\\n\", brif_taken());\n\
+             printf(\"brif_notaken %d\\n\", brif_notaken());\n\
+             printf(\"brtable0 %d\\n\", brtable(0));\n\
+             printf(\"brtable1 %d\\n\", brtable(1));\n\
+             printf(\"loopin %d\\n\", loopin());\n\
+             printf(\"tryinloop %d\\n\", tryinloop());\n\
+             printf(\"locals %d\\n\", locals());\n\
+             printf(\"twice %d\\n\", twice());",
+        );
+        assert_eq!(
+            out,
+            "retkills 66\nprefix 105\nbrif_taken 88\nbrif_notaken 71\nbrtable0 7\nbrtable1 88\nloopin 44\ntryinloop 31\nlocals 15\ntwice 19\n"
+        );
+    }
+
+    /// Uncaught throws and throw_ref of null trap (llvm.trap);
+    /// null is not catchable (oracle: RuntimeError, not the
+    /// catch_all result).
+    #[test]
+    fn eh_traps_linked() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"(module (memory 1) (tag $t (param i32))
+                      (func (export "f") (result i32) (throw $t (i32.const 5))))"#,
+                "printf(\"v %d\\n\", f());",
+            ),
+            (
+                r#"(module (memory 1) (tag $t (param i32))
+                      (func (export "f") (result i32)
+                        (block $done (result i32)
+                          (block $o
+                            (try_table (catch_all $o)
+                              (throw_ref (ref.null exn))))
+                          (i32.const 66))))"#,
+                "printf(\"v %d\\n\", f());",
+            ),
+        ];
+        for (wat, body) in cases {
+            let (out, status) = run_linked_inner(wat, false, "int32_t f(void);", body);
+            assert!(!status.success(), "EH trap case must fail: {wat}");
+            assert!(
+                !out.contains("66"),
+                "trap case printed 66: {out:?} for {wat}"
+            );
+        }
+    }
+
+    /// IR shape: registration (node store + setjmp), throw
+    /// (malloc + longjmp), and the dispatch blocks exist.
+    #[test]
+    fn eh_ir_shape() {
+        let (ir, stats) = ir_and_stats(
+            r#"(module (tag $t (param i32))
+                  (func (export "f") (result i32)
+                    (block $o (result i32)
+                      (try_table (catch $t $o) (throw $t (i32.const 3)))
+                      (unreachable))))"#,
+        );
+        assert_eq!(stats.translated, 1, "{stats:?}");
+        assert_eq!(stats.stubbed, 0, "{stats:?}");
+        assert!(ir.contains("@setjmp"), "{ir}");
+        assert!(ir.contains("@longjmp"), "{ir}");
+        assert!(ir.contains("@malloc"), "{ir}");
+        assert!(ir.contains("eh.dispatch"), "{ir}");
+        assert!(ir.contains("eh.land"), "{ir}");
     }
 }

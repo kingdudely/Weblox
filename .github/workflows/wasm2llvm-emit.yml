@@ -1,8 +1,8 @@
 name: wasm2llvm-emit
 
-# Milestone 1+2+3+4+5+6 gate: inkwell emission (tools/wasm2llvm) —
+# Milestone 1+2+3+4+5+6+8 gate: inkwell emission (tools/wasm2llvm) —
 # skeleton plus translated numeric/control/memory/table/SIMD/
-# atomic bodies; bodies with still-unsupported operators keep
+# atomic/EH bodies; bodies with still-unsupported operators keep
 # counted stubs.
 # Fixture tests run on LLVM 19 (local dev version) and LLVM 23
 # (the Wasmer-bake-off version, feature-selectable in one crate).
@@ -109,6 +109,12 @@ jobs:
             echo "atomic bodies still stubbed"
             exit 1
           fi
+          # Milestone 8: try_table/throw/throw_ref translate, so no
+          # body may stub for an EH operator.
+          if grep -E "^stubbed_unsupported (TryTable|Throw|ThrowRef) " emit-stats.txt; then
+            echo "EH bodies still stubbed"
+            exit 1
+          fi
           "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
           nm -u skeleton.o | awk '{print $NF}' | sort -u > undef.txt
           nm --defined-only skeleton.o | awk '{print $NF}' | sort -u > defined.txt
@@ -138,16 +144,18 @@ jobs:
           # functions LLVM lowers llvm.ceil/floor/trunc/rint to at
           # the baseline triple (run 48345574821 showed exactly
           # ceil, ceilf, floor, floorf, rintf, trunc), the host
-          # memory-grow function (milestone 3), and the host
+          # memory-grow function (milestone 3), the host
           # atomic wait/notify functions (milestone 6; defined by
-          # the stub host in the link gate). The host links libm
-          # regardless.
+          # the stub host in the link gate), and the libc
+          # setjmp/longjmp/malloc/free the EH lowering uses
+          # (milestone 8). The host links libm regardless.
           allowed_extra = {"memcpy", "memmove", "memset", "ceil", "ceilf",
                            "floor", "floorf", "trunc", "truncf", "rint",
                            "rintf", "weblox_memory_grow",
                            "weblox_mem_atomic_notify",
                            "weblox_mem_atomic_wait32",
-                           "weblox_mem_atomic_wait64"}
+                           "weblox_mem_atomic_wait64",
+                           "setjmp", "longjmp", "malloc", "free"}
           missing = expected - undef
           extra = undef - expected - allowed_extra
           ok = not missing and not extra
