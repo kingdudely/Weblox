@@ -10,6 +10,37 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 2: 35,192 of 156,294 pinned bodies translate for real; emit 7.89 s (2026-12-09)
+
+Measured in Weblox CI run `48346733754` (`.github/workflows/
+wasm2llvm-emit.yml` `llvm19-gate`, `ubuntu-24.04`, pinned module
+sha256 `89741c54...`; both jobs green, LLVM 23 fixtures included):
+
+- **Emission: 7.89 s wall, 826,044 KiB peak RSS, object
+  29,003,848 B** (opt level 0; milestone-1 skeleton was 2.96 s /
+  27,101,216 B). Defined symbols 160,746.
+- **Bodies: 35,192 translated (22.5%), 121,102 stubbed.** First
+  unsupported operator per stubbed function is dominated by
+  memory ops (`I32Load` 65,712 functions, `I32Store` 20,544,
+  `I32Load8U` 9,343, …) — milestone 3 territory — then
+  `TryTable` 4,097 and SIMD (`V128Const` 1,095, `I32x4ExtractLane`
+  807, …). Full histogram in the run's emit-stats artifact.
+- **Only 2 translate-error fallbacks** (per-function verify +
+  stub fallback): func 151141 (operand stack underflow) and
+  func 137999 (LLVM verify: a `select` result did not dominate
+  a use in a merge block). Both patterns are still unidentified
+  — fixtures pass; root-causing them is open work, the fallback
+  keeps them visible as a count instead of a build failure.
+- Undefined symbols: **354 = 348 imports + `ceil, ceilf, floor,
+  floorf, rintf, trunc`** — LLVM's baseline-triple libm lowering
+  of the float rounding intrinsics (host links libm; the gate
+  allows exactly that set plus `memcpy`).
+- Fixture-measured during bring-up: declared locals must be
+  zero-initialized explicitly (alloca garbage otherwise), and an
+  `if` without `else` must record its then fall-through as a
+  merge predecessor alongside the synthetic else path — both
+  caught by JIT-executed tests, both silently wrong without them.
+
 ### wasm2llvm milestone 1: full-module skeleton object in 2.96 s, undefined symbols exactly the 348 imports (2026-12-09)
 
 Measured in Weblox CI run `48340253321` (`.github/workflows/
