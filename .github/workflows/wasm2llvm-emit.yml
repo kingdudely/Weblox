@@ -1,8 +1,8 @@
 name: wasm2llvm-emit
 
-# Milestone 1+2+3+4 gate: inkwell emission (tools/wasm2llvm) —
-# skeleton plus translated numeric/control/memory/table bodies;
-# bodies with still-unsupported operators keep counted stubs.
+# Milestone 1+2+3+4+5 gate: inkwell emission (tools/wasm2llvm) —
+# skeleton plus translated numeric/control/memory/table/SIMD
+# bodies; bodies with still-unsupported operators keep counted stubs.
 # Fixture tests run on LLVM 19 (local dev version) and LLVM 23
 # (the Wasmer-bake-off version, feature-selectable in one crate).
 # The llvm19 job then emits the pinned module, proves the object's
@@ -92,6 +92,14 @@ jobs:
           # check via descriptors), so no body may stub for it.
           if grep -E "^stubbed_unsupported CallIndirect " emit-stats.txt; then
             echo "call_indirect bodies still stubbed"
+            exit 1
+          fi
+          # Milestone 5: the regular SIMD set translates, so no
+          # body may stub for a regular SIMD operator (relaxed-SIMD
+          # has zero sites in the pinned module and is excluded by
+          # requiring a non-Relaxed suffix shape below).
+          if grep -E "^stubbed_unsupported (V128|I8x16[A-Z]|I16x8[A-Z]|I32x4[A-Z]|I64x2[A-Z]|F32x4[A-Z]|F64x2[A-Z])" emit-stats.txt | grep -v Relaxed; then
+            echo "regular SIMD bodies still stubbed"
             exit 1
           fi
           "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
