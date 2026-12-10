@@ -162,13 +162,17 @@ jobs:
                            "setjmp", "longjmp", "malloc", "free"}
           missing = expected - undef
           extra = undef - expected - allowed_extra
-          ok = not missing and not extra
-          for sym in ("weblox_memory_base", "weblox_memory_len", "weblox_init", "weblox_import_refs"):
+          # Chunked emission dropped the weblox_import_refs
+          # scaffold (all bodies translate since milestone 8):
+          # imports with no call site legitimately emit no
+          # relocation, so missing is informational, extra fails.
+          ok = not extra
+          for sym in ("weblox_memory_base", "weblox_memory_len", "weblox_init"):
               if sym not in defined:
                   print(f"MISSING defined symbol: {sym}")
                   ok = False
           if missing:
-              print(f"imports NOT referenced by object ({len(missing)}): " + ", ".join(sorted(missing)[:10]))
+              print(f"imports not referenced by object (allowed, {len(missing)}): " + ", ".join(sorted(missing)[:10]))
           if extra:
               print(f"unexpected undefined symbols: " + ", ".join(sorted(extra)[:20]))
           print("GATE", "PASS" if ok else "FAIL")

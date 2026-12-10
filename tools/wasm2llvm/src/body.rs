@@ -17,7 +17,7 @@
 //! Operand-stack values are SSA values directly.
 //!
 //! Unsupported-operator policy: the caller pre-scans the body with
-//! [`first_unsupported_op`]. A body containing an unsupported
+//! [`prescan_body`]. A body containing an unsupported
 //! operator is never partially translated — the emitter leaves the
 //! trapping stub in place and counts the operator. Translation
 //! errors after a clean pre-scan are bugs; the caller deletes any
@@ -134,14 +134,39 @@ pub fn is_func_table_elem(ty: &RefType) -> bool {
     )
 }
 
-/// First unsupported operator in a body, if any. Kept in lockstep
-/// with the operator match in `FuncTx::run` (plus the `do_simd` /
+/// Result of the single operator pre-scan over a body: the first
+/// unsupported operator (if any) and the number of catch-bearing
+/// `try_table` sites (for EH alloca preallocation in
+/// `translate_function`). Computed in one pass so translation
+/// never rescans EH sites separately.
+pub struct Prescan {
+    pub unsupported: Option<String>,
+    pub try_sites: usize,
+}
+
+/// First unsupported operator in a body, if any, plus the
+/// catch-bearing try_table count. Kept in lockstep with the
+/// operator match in `FuncTx::run` (plus the `do_simd` /
 /// `do_atomic` dispatches) — this list *is* the currently
-/// supported set (milestones 2–6).
-pub fn first_unsupported_op(body: &FunctionBody, plan: &Plan) -> Option<String> {
+/// supported set (milestones 2–8).
+pub fn prescan_body(body: &FunctionBody, plan: &Plan) -> Prescan {
+    let mut try_sites = 0usize;
+    let unsupported = prescan_inner(body, plan, &mut try_sites);
+    Prescan {
+        unsupported,
+        try_sites,
+    }
+}
+
+fn prescan_inner(body: &FunctionBody, plan: &Plan, try_sites: &mut usize) -> Option<String> {
     let mut ops = body.get_operators_reader().ok()?;
     while !ops.eof() {
         let op = ops.read().ok()?;
+        if let Operator::TryTable { try_table } = &op {
+            if !try_table.catches.is_empty() {
+                *try_sites += 1;
+            }
+        }
         // Memory operators support memory 0 only (the plan rejects
         // multi-memory modules anyway); anything else stubs.
         let mem_ok = match &op {
@@ -6434,6 +6459,7 @@ pub fn translate_function<'ctx>(
     mem: &MemoryCtx<'ctx>,
     tables: &TableCtx<'ctx>,
     eh: Option<&EhCtx<'ctx>>,
+    eh_try_sites: usize,
 ) -> TxResult<()> {
     let builder = ctx.create_builder();
     let entry = ctx.append_basic_block(func, "entry");
@@ -6484,23 +6510,11 @@ pub fn translate_function<'ctx>(
     // EH site allocas (milestone 8): one handler node per
     // catch-bearing try_table in the body, allocated here in the
     // entry block (allocas elsewhere are not valid across
-    // setjmp/longjmp). The site count comes from a quick
-    // operator pre-scan; dead-code sites simply go unused.
+    // setjmp/longjmp). The site count comes from the caller's
+    // prescan (`eh_try_sites`); dead-code sites simply go unused.
     let mut eh_allocas: Vec<PointerValue<'ctx>> = Vec::new();
     if let Some(eh_ctx) = eh {
-        let mut sites = 0usize;
-        {
-            let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
-            while !ops.eof() {
-                let op = ops.read().map_err(|e| e.to_string())?;
-                if let Operator::TryTable { try_table } = op {
-                    if !try_table.catches.is_empty() {
-                        sites += 1;
-                    }
-                }
-            }
-        }
-        for i in 0..sites {
+        for i in 0..eh_try_sites {
             let node = FuncTx::map(builder.build_alloca(eh_ctx.node_ty, &format!("eh{i}.node")))?;
             eh_allocas.push(node);
         }

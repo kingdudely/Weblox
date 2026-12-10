@@ -1,4 +1,5 @@
-//! Skeleton + milestone-2/3/4 body emission over inkwell.
+//! Skeleton + body emission over inkwell (milestones 2–8
+//! bodies; chunked parallel emission for the pinned module).
 //!
 //! Shape (see `docs/WASM2LLVM.md`): pure wasm signatures (no vmctx,
 //! no hidden arguments) except multi-result functions, which return
@@ -9,13 +10,14 @@
 //! or defined) lives behind `weblox_memory_base`, a `ptr` variable
 //! defined (null) in the engine object that the host declares
 //! `extern` and assigns its mapping to before `weblox_init`.
-//! Defined functions are internal (`weblox_f<index>`): milestones
-//! 2–6 translate numeric/control bodies, checked memory + bulk
-//! ops, tables/`call_indirect`, the regular SIMD set, and atomics
-//! for real (see `body.rs`); a body containing an unsupported
-//! operator keeps its trapping stub and is counted in
-//! `BuildStats`. Export wrappers
-//! forward to the real body/import.
+//! Defined functions are external (`weblox_f<index>` — external
+//! so chunk objects link across `ld -r`): milestones 2–8
+//! translate numeric/control bodies, checked memory + bulk
+//! ops, tables/`call_indirect`, the regular SIMD set, atomics,
+//! and EH for real (see `body.rs`); a body containing an
+//! unsupported operator keeps its trapping stub and is counted
+//! in `BuildStats`. Export wrappers forward to the real
+//! body/import.
 //!
 //! Milestone 4 (tables): a funcref value is a pointer to a
 //! per-function descriptor `weblox_desc<index>` holding
@@ -68,18 +70,21 @@
 //! pops run on every structured exit — br/br_if/br_table/return/
 //! fall-through — via trampolines where the exit is conditional.)
 //!
-//! Two scaffolds make the link gate meaningful before real call
-//! sites exist:
-//! - `weblox_import_refs`: an external array whose initializer
-//!   takes the address of every imported function (and of the
-//!   memory-base variable). Without it, unreferenced declarations
-//!   would emit no relocations and the undefined-symbol gate would
-//!   pass vacuously. Real call sites (milestone 2) reference many
-//!   imports directly, but functions still stubbed for unsupported
-//!   operators may be an import's only caller, so the scaffold
-//!   stays until every body translates.
-//! - export wrappers for functions (trapping, milestone 1) and
-//!   real LLVM aliases for memory/globals/tables/tags.
+//! Emission shape (chunked, since the single-module emit died
+//! under memory pressure on the pinned module in CI): a
+//! skeleton object defines all shared state (memory vars,
+//! descriptors, tables, data/elem blobs, EH globals, export
+//! wrappers/aliases, `weblox_init`, import declarations) and
+//! one object per defined-function range defines those bodies
+//! (declaring the shared state extern); `ld -r` links them.
+//! Chunks build in parallel threads, each with its own LLVM
+//! context — peak RSS is one chunk, not the whole module.
+//! The single-module builder (`build_module_with_bodies`)
+//! remains for fixture tests and `--ir` dumps. There is no
+//! `weblox_import_refs` scaffold anymore (removed when
+//! milestone 8 translated the last stubbed bodies): an import
+//! with no call site legitimately emits no relocation, so the
+//! CI undefined-symbol gate is subset-, not equality-based.
 //!
 //! `weblox_init` performs the active-data `memcpy`s and calls the
 //! start function. Table contents are a static initializer composed
@@ -89,9 +94,10 @@
 //! post-instantiation state; passive lengths are the segment sizes
 //! until `data.drop` stores 0.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::CString;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -106,7 +112,7 @@ use inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, PointerValue, ValueKind,
 };
 use inkwell::{AddressSpace, OptimizationLevel};
-use wasmparser::{ExternalKind, FunctionBody, Parser, Payload, ValType};
+use wasmparser::{ExternalKind, FunctionBody, Operator, Parser, Payload, ValType};
 
 use crate::body;
 
@@ -167,13 +173,6 @@ pub(crate) fn wasm_func_type<'ctx>(ctx: &'ctx Context, sig: &Sig) -> FunctionTyp
         BasicTypeEnum::StructType(t) => t.fn_type(&params, false),
         BasicTypeEnum::ScalableVectorType(t) => t.fn_type(&params, false),
     }
-}
-
-fn func_ptr<'ctx>(funcs: &[FunctionValue<'ctx>], idx: u32) -> Result<PointerValue<'ctx>> {
-    funcs
-        .get(idx as usize)
-        .map(|f| f.as_global_value().as_pointer_value())
-        .ok_or_else(|| format!("func index {idx} out of range").into())
 }
 
 /// Canonical type id per type-section index: structurally
@@ -325,17 +324,100 @@ where
     build_module_inner(ctx, plan, Some(&bodies))
 }
 
-fn build_module_inner<'ctx>(
+/// Host memory-grow + atomic wait/notify declarations (shared by
+/// the skeleton module, which defines the base/len variables,
+/// and chunk modules, which declare everything). Declarations
+/// only — a module whose bodies never grow/wait emits no
+/// relocation for them.
+fn declare_host_mem_fns<'ctx>(
     ctx: &'ctx Context,
+    module: &Module<'ctx>,
     plan: &Plan,
-    bodies: Option<&[FunctionBody<'_>]>,
-) -> Result<(Module<'ctx>, BuildStats)> {
+) -> (
+    Option<FunctionValue<'ctx>>,
+    Option<FunctionValue<'ctx>>,
+    Option<FunctionValue<'ctx>>,
+    Option<FunctionValue<'ctx>>,
+) {
+    if plan.memory.is_none() {
+        return (None, None, None, None);
+    }
+    let memory64 = plan.memory.as_ref().is_some_and(|m| m.ty.memory64);
+    let addr_ty = if memory64 {
+        ctx.i64_type()
+    } else {
+        ctx.i32_type()
+    };
+    let grow = module.add_function(
+        "weblox_memory_grow",
+        addr_ty.fn_type(&[addr_ty.into()], false),
+        Some(Linkage::External),
+    );
+    let i32_ty = ctx.i32_type();
+    let i64_ty = ctx.i64_type();
+    let notify = module.add_function(
+        "weblox_mem_atomic_notify",
+        i32_ty.fn_type(&[i64_ty.into(), i32_ty.into()], false),
+        Some(Linkage::External),
+    );
+    let wait32 = module.add_function(
+        "weblox_mem_atomic_wait32",
+        i32_ty.fn_type(&[i64_ty.into(), i32_ty.into(), i64_ty.into()], false),
+        Some(Linkage::External),
+    );
+    let wait64 = module.add_function(
+        "weblox_mem_atomic_wait64",
+        i32_ty.fn_type(&[i64_ty.into(), i64_ty.into(), i64_ty.into()], false),
+        Some(Linkage::External),
+    );
+    (Some(grow), Some(notify), Some(wait32), Some(wait64))
+}
+
+/// Widest tag signature width in the module (exnref slot count).
+fn eh_exn_slots(plan: &Plan) -> u32 {
+    plan.tags
+        .iter()
+        .filter_map(|t| plan.sig_of_type(*t).ok())
+        .map(|s| s.params.len() as u32)
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+
+/// Per-function LLVM verify runs in debug/test builds and when
+/// WASM2LLVM_VERIFY is set; release emission skips it (the
+/// module-level verify in the single-module path and per-chunk
+/// module verifies remain the safety net). Verifying 156k
+/// functions is a measurable slice of emit time for zero
+/// information beyond the module verify.
+fn verify_each_enabled() -> bool {
+    cfg!(debug_assertions) || std::env::var_os("WASM2LLVM_VERIFY").is_some()
+}
+
+/// Everything the skeleton module defines and body translation
+/// needs: the module itself (declarations, globals, descriptors,
+/// tables, data/elem storage, EH state, export wrappers,
+/// weblox_init) plus the function/global handles and the
+/// memory/table/EH contexts derived from them. In chunked
+/// emission this is the only module built on the main thread;
+/// chunk modules declare the same names extern (see
+/// `build_chunk_module`).
+struct Skeleton<'ctx> {
+    module: Module<'ctx>,
+    funcs: Vec<FunctionValue<'ctx>>,
+    descs: Vec<PointerValue<'ctx>>,
+    globals: Vec<GlobalValue<'ctx>>,
+    mem_ctx: body::MemoryCtx<'ctx>,
+    table_ctx: body::TableCtx<'ctx>,
+    eh_ctx: Option<body::EhCtx<'ctx>>,
+}
+
+fn build_skeleton<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Skeleton<'ctx>> {
     let module = ctx.create_module("weblox");
     let ptr_ty = ctx.ptr_type(addr0());
     let builder = ctx.create_builder();
     let mut reserved: HashSet<String> = HashSet::new();
     reserved.insert("weblox_init".to_string());
-    reserved.insert("weblox_import_refs".to_string());
     reserved.insert("memcpy".to_string());
 
     // Memory base variable: defined here (null-initialized), owned
@@ -356,7 +438,6 @@ fn build_module_inner<'ctx>(
     // Memory length in bytes (engine-defined, host-assigned like
     // the base) and the host grow function. Bounds checks load
     // the len variable; `memory.grow` forwards to the host.
-    let memory64 = plan.memory.as_ref().is_some_and(|m| m.ty.memory64);
     let mem_len: Option<GlobalValue<'ctx>> = if plan.memory.is_some() {
         reserved.insert("weblox_memory_len".to_string());
         let g = module.add_global(ctx.i64_type(), None, "weblox_memory_len");
@@ -365,57 +446,18 @@ fn build_module_inner<'ctx>(
     } else {
         None
     };
-    let mem_grow: Option<FunctionValue<'ctx>> = if plan.memory.is_some() {
-        reserved.insert("weblox_memory_grow".to_string());
-        let addr_ty: BasicTypeEnum<'ctx> = if memory64 {
-            ctx.i64_type().into()
-        } else {
-            ctx.i32_type().into()
-        };
-        let ty = match addr_ty {
-            BasicTypeEnum::IntType(t) => t.fn_type(&[t.into()], false),
-            _ => unreachable!(),
-        };
-        Some(module.add_function("weblox_memory_grow", ty, Some(Linkage::External)))
-    } else {
-        None
-    };
-
-    // Host atomic wait/notify (milestone 6): declarations only —
-    // a memory whose bodies never wait/notify emits no relocation
-    // for them (same as grow above). Address is always i64 (the
-    // engine checked it against its own memory); see the module
-    // docs for the contract.
-    let (mem_atomic_notify, mem_atomic_wait32, mem_atomic_wait64): (
-        Option<FunctionValue<'ctx>>,
-        Option<FunctionValue<'ctx>>,
-        Option<FunctionValue<'ctx>>,
-    ) = if plan.memory.is_some() {
-        let i32_ty = ctx.i32_type();
-        let i64_ty = ctx.i64_type();
-        reserved.insert("weblox_mem_atomic_notify".to_string());
-        reserved.insert("weblox_mem_atomic_wait32".to_string());
-        reserved.insert("weblox_mem_atomic_wait64".to_string());
-        (
-            Some(module.add_function(
-                "weblox_mem_atomic_notify",
-                i32_ty.fn_type(&[i64_ty.into(), i32_ty.into()], false),
-                Some(Linkage::External),
-            )),
-            Some(module.add_function(
-                "weblox_mem_atomic_wait32",
-                i32_ty.fn_type(&[i64_ty.into(), i32_ty.into(), i64_ty.into()], false),
-                Some(Linkage::External),
-            )),
-            Some(module.add_function(
-                "weblox_mem_atomic_wait64",
-                i32_ty.fn_type(&[i64_ty.into(), i64_ty.into(), i64_ty.into()], false),
-                Some(Linkage::External),
-            )),
-        )
-    } else {
-        (None, None, None)
-    };
+    let (mem_grow, mem_atomic_notify, mem_atomic_wait32, mem_atomic_wait64) =
+        declare_host_mem_fns(ctx, &module, plan);
+    if plan.memory.is_some() {
+        for name in [
+            "weblox_memory_grow",
+            "weblox_mem_atomic_notify",
+            "weblox_mem_atomic_wait32",
+            "weblox_mem_atomic_wait64",
+        ] {
+            reserved.insert(name.to_string());
+        }
+    }
 
     // Functions: imports external, defined internal trapping stubs.
     let mut funcs: Vec<FunctionValue<'ctx>> = Vec::with_capacity(plan.func_type_indices.len());
@@ -442,7 +484,7 @@ fn build_module_inner<'ctx>(
         let f = module.add_function(
             &name,
             wasm_func_type(ctx, plan.sig_of_func(idx)?),
-            Some(Linkage::Internal),
+            Some(Linkage::External),
         );
         funcs.push(f);
     }
@@ -459,7 +501,7 @@ fn build_module_inner<'ctx>(
         reserved.insert(name.clone());
         let cid = type_ids[plan.func_type_indices[idx] as usize];
         let gv = module.add_global(desc_ty, None, &name);
-        gv.set_linkage(Linkage::Internal);
+        gv.set_linkage(Linkage::External);
         gv.set_constant(true);
         gv.set_alignment(8);
         gv.set_initializer(
@@ -479,7 +521,7 @@ fn build_module_inner<'ctx>(
         let name = format!("weblox_g{i}");
         reserved.insert(name.clone());
         let gv = module.add_global(llvm_type(ctx, &g.ty), None, &name);
-        gv.set_linkage(Linkage::Internal);
+        gv.set_linkage(Linkage::External);
         if !g.mutable {
             gv.set_constant(true);
         }
@@ -547,14 +589,14 @@ fn build_module_inner<'ctx>(
             }
         }
         let gv = module.add_global(ptr_ty.array_type(n), None, &name);
-        gv.set_linkage(Linkage::Internal);
+        gv.set_linkage(Linkage::External);
         gv.set_alignment(8);
         gv.set_initializer(&ptr_ty.const_array(&entries));
         tables.push(gv);
         let len_name = format!("weblox_table{i}_len");
         reserved.insert(len_name.clone());
         let len_gv = module.add_global(ctx.i64_type(), None, &len_name);
-        len_gv.set_linkage(Linkage::Internal);
+        len_gv.set_linkage(Linkage::External);
         len_gv.set_alignment(8);
         len_gv.set_initializer(&ctx.i64_type().const_int(t.initial, false));
         table_states.push(body::TableState {
@@ -592,10 +634,10 @@ fn build_module_inner<'ctx>(
         reserved.insert("weblox_eh_head".to_string());
         reserved.insert("weblox_eh_current".to_string());
         let head = module.add_global(ptr_ty, None, "weblox_eh_head");
-        head.set_linkage(Linkage::Internal);
+        head.set_linkage(Linkage::External);
         head.set_initializer(&ptr_ty.const_null());
         let current = module.add_global(ptr_ty, None, "weblox_eh_current");
-        current.set_linkage(Linkage::Internal);
+        current.set_linkage(Linkage::External);
         current.set_initializer(&ptr_ty.const_null());
         let i32_ty = ctx.i32_type();
         let i64_ty = ctx.i64_type();
@@ -614,14 +656,7 @@ fn build_module_inner<'ctx>(
         );
         let malloc = declare("malloc", ptr_ty.fn_type(&[i64_ty.into()], false));
         let free = declare("free", ctx.void_type().fn_type(&[ptr_ty.into()], false));
-        let exn_slots = plan
-            .tags
-            .iter()
-            .filter_map(|t| plan.sig_of_type(*t).ok())
-            .map(|s| s.params.len() as u32)
-            .max()
-            .unwrap_or(0)
-            .max(1);
+        let exn_slots = eh_exn_slots(plan);
         // Handler node: { prev, jmpbuf[256], snap } — one alloca
         // per try_table site (field indices 0/1/2 in body.rs).
         let node_ty = ctx.struct_type(
@@ -657,7 +692,7 @@ fn build_module_inner<'ctx>(
         let len =
             u32::try_from(seg.bytes.len()).map_err(|_| format!("data segment {i} exceeds u32"))?;
         let gv = module.add_global(ctx.i8_type().array_type(len), None, &name);
-        gv.set_linkage(Linkage::Internal);
+        gv.set_linkage(Linkage::External);
         gv.set_constant(true);
         gv.set_alignment(1);
         gv.set_initializer(&ctx.const_string(&seg.bytes, false));
@@ -680,7 +715,7 @@ fn build_module_inner<'ctx>(
                     let d = *dummy.get_or_insert_with(|| {
                         reserved.insert("weblox_data_empty".to_string());
                         let gv = module.add_global(ctx.i8_type(), None, "weblox_data_empty");
-                        gv.set_linkage(Linkage::Internal);
+                        gv.set_linkage(Linkage::External);
                         gv.set_constant(true);
                         gv.set_initializer(&ctx.i8_type().const_zero());
                         gv.as_pointer_value()
@@ -703,7 +738,7 @@ fn build_module_inner<'ctx>(
             })
             .collect();
         let gv = module.add_global(ctx.i64_type().array_type(n), None, "weblox_data_len");
-        gv.set_linkage(Linkage::Internal);
+        gv.set_linkage(Linkage::External);
         gv.set_alignment(8);
         gv.set_initializer(&ctx.i64_type().const_array(&lens));
         data_len_global = Some(gv);
@@ -739,7 +774,7 @@ fn build_module_inner<'ctx>(
                     reserved.insert(name.clone());
                     let n = entries.len() as u32;
                     let gv = module.add_global(ptr_ty.array_type(n), None, &name);
-                    gv.set_linkage(Linkage::Internal);
+                    gv.set_linkage(Linkage::External);
                     gv.set_alignment(8);
                     gv.set_initializer(&ptr_ty.const_array(&entries));
                     elem_ptrs.push(gv.as_pointer_value());
@@ -748,7 +783,7 @@ fn build_module_inner<'ctx>(
                     let d = *dummy.get_or_insert_with(|| {
                         reserved.insert("weblox_elem_empty".to_string());
                         let gv = module.add_global(ptr_ty.array_type(1), None, "weblox_elem_empty");
-                        gv.set_linkage(Linkage::Internal);
+                        gv.set_linkage(Linkage::External);
                         gv.set_constant(true);
                         gv.set_initializer(&ptr_ty.const_array(&[ptr_ty.const_null()]));
                         gv.as_pointer_value()
@@ -771,7 +806,7 @@ fn build_module_inner<'ctx>(
             })
             .collect();
         let gv = module.add_global(ctx.i64_type().array_type(n), None, "weblox_elem_len");
-        gv.set_linkage(Linkage::Internal);
+        gv.set_linkage(Linkage::External);
         gv.set_alignment(8);
         gv.set_initializer(&ctx.i64_type().const_array(&lens));
         elem_len_global = Some(gv);
@@ -793,124 +828,6 @@ fn build_module_inner<'ctx>(
         atomic_wait32: mem_atomic_wait32,
         atomic_wait64: mem_atomic_wait64,
     };
-
-    // Import-reference scaffold (see module docs).
-    {
-        let mut entries: Vec<PointerValue<'ctx>> = Vec::new();
-        for imp in plan.imported_funcs() {
-            let PlanImportKind::Func { func_index, .. } = imp.kind else {
-                continue;
-            };
-            entries.push(func_ptr(&funcs, func_index)?);
-        }
-        if let Some(base) = &mem_base {
-            entries.push(base.as_pointer_value());
-        }
-        if !entries.is_empty() {
-            let n = entries.len() as u32;
-            let gv = module.add_global(ptr_ty.array_type(n), None, "weblox_import_refs");
-            gv.set_initializer(&ptr_ty.const_array(&entries));
-        }
-    }
-
-    // Defined function bodies (milestones 2–4): translate supported
-    // bodies for real; unsupported ones keep a trapping stub and
-    // are counted. `bodies = None` is the milestone-1 skeleton
-    // path (all stubs).
-    let mut stats = BuildStats::default();
-    // Opt-in progress diagnostics (WASM2LLVM_PROGRESS=1): stage
-    // timings + peak RSS, used to localize pinned-module emit
-    // cost/memory in CI (the module builds silently otherwise).
-    let progress = std::env::var_os("WASM2LLVM_PROGRESS").is_some();
-    let bodies_t0 = std::time::Instant::now();
-    {
-        let mut verify_logged = 0u32;
-        let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
-        let defined = plan.defined_func_start..plan.func_type_indices.len() as u32;
-        for idx in defined {
-            if progress
-                && (idx - plan.defined_func_start).is_multiple_of(8192)
-                && idx > plan.defined_func_start
-            {
-                eprintln!(
-                    "wasm2llvm: bodies {} translated={} stubbed={} elapsed={:.1}s {}",
-                    idx - plan.defined_func_start,
-                    stats.translated,
-                    stats.stubbed,
-                    bodies_t0.elapsed().as_secs_f64(),
-                    peak_rss_note()
-                );
-            }
-            let f = funcs[idx as usize];
-            let sig = plan.sig_of_func(idx)?.clone();
-            let body = bodies.and_then(|bs| bs.get((idx - plan.defined_func_start) as usize));
-            match body {
-                None => {
-                    make_stub(ctx, &builder, f);
-                    stats.stubbed += 1;
-                }
-                Some(body) => match body::first_unsupported_op(body, plan) {
-                    Some(op) => {
-                        *unsupported.entry(op).or_insert(0) += 1;
-                        make_stub(ctx, &builder, f);
-                        stats.stubbed += 1;
-                    }
-                    None => match body::translate_function(
-                        ctx,
-                        &module,
-                        f,
-                        &sig,
-                        body,
-                        plan,
-                        &funcs,
-                        &descs,
-                        &globals,
-                        &mem_ctx,
-                        &table_ctx,
-                        eh_ctx.as_ref(),
-                    ) {
-                        // Per-function verify: a dominance/phi bug in
-                        // one body must not fail the whole module —
-                        // stub it and count it (first few failures
-                        // print LLVM's message for diagnosis).
-                        Ok(()) if f.verify(false) => stats.translated += 1,
-                        Ok(()) => {
-                            if verify_logged < 3 {
-                                verify_logged += 1;
-                                eprintln!("wasm2llvm: func {idx} failed LLVM verify:");
-                                let _ = f.verify(true);
-                            }
-                            *unsupported
-                                .entry("translate-error".to_string())
-                                .or_insert(0) += 1;
-                            make_stub(ctx, &builder, f);
-                            stats.stubbed += 1;
-                        }
-                        Err(e) => {
-                            eprintln!("wasm2llvm: func {idx} translate fallback: {e}");
-                            *unsupported
-                                .entry("translate-error".to_string())
-                                .or_insert(0) += 1;
-                            make_stub(ctx, &builder, f);
-                            stats.stubbed += 1;
-                        }
-                    },
-                },
-            }
-        }
-        let mut v: Vec<(String, u32)> = unsupported.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        stats.unsupported = v;
-    }
-    if progress {
-        eprintln!(
-            "wasm2llvm: bodies done translated={} stubbed={} elapsed={:.1}s {}",
-            stats.translated,
-            stats.stubbed,
-            bodies_t0.elapsed().as_secs_f64(),
-            peak_rss_note()
-        );
-    }
 
     // Exports: wrappers for functions, aliases for everything else.
     for export in &plan.exports {
@@ -1051,8 +968,130 @@ fn build_module_inner<'ctx>(
     }
     map_builder(builder.build_return(None))?;
 
+    Ok(Skeleton {
+        module,
+        funcs,
+        descs,
+        globals,
+        mem_ctx,
+        table_ctx,
+        eh_ctx,
+    })
+}
+
+fn build_module_inner<'ctx>(
+    ctx: &'ctx Context,
+    plan: &Plan,
+    bodies: Option<&[FunctionBody<'_>]>,
+) -> Result<(Module<'ctx>, BuildStats)> {
+    let skel = build_skeleton(ctx, plan)?;
+    let builder = ctx.create_builder();
+    // Defined function bodies (milestones 2–4): translate supported
+    // bodies for real; unsupported ones keep a trapping stub and
+    // are counted. `bodies = None` is the milestone-1 skeleton
+    // path (all stubs).
+    let mut stats = BuildStats::default();
+    // Opt-in progress diagnostics (WASM2LLVM_PROGRESS=1): stage
+    // timings + peak RSS, used to localize pinned-module emit
+    // cost/memory in CI (the module builds silently otherwise).
+    let progress = std::env::var_os("WASM2LLVM_PROGRESS").is_some();
+    let verify_each = verify_each_enabled();
+    let bodies_t0 = std::time::Instant::now();
+    {
+        let mut verify_logged = 0u32;
+        let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
+        let defined = plan.defined_func_start..plan.func_type_indices.len() as u32;
+        for idx in defined {
+            if progress
+                && (idx - plan.defined_func_start).is_multiple_of(8192)
+                && idx > plan.defined_func_start
+            {
+                eprintln!(
+                    "wasm2llvm: bodies {} translated={} stubbed={} elapsed={:.1}s {}",
+                    idx - plan.defined_func_start,
+                    stats.translated,
+                    stats.stubbed,
+                    bodies_t0.elapsed().as_secs_f64(),
+                    peak_rss_note()
+                );
+            }
+            let f = skel.funcs[idx as usize];
+            let sig = plan.sig_of_func(idx)?.clone();
+            let body = bodies.and_then(|bs| bs.get((idx - plan.defined_func_start) as usize));
+            match body {
+                None => {
+                    make_stub(ctx, &builder, f);
+                    stats.stubbed += 1;
+                }
+                Some(body) => {
+                    let prescan = body::prescan_body(body, plan);
+                    match prescan.unsupported {
+                        Some(op) => {
+                            *unsupported.entry(op).or_insert(0) += 1;
+                            make_stub(ctx, &builder, f);
+                            stats.stubbed += 1;
+                        }
+                        None => match body::translate_function(
+                            ctx,
+                            &skel.module,
+                            f,
+                            &sig,
+                            body,
+                            plan,
+                            &skel.funcs,
+                            &skel.descs,
+                            &skel.globals,
+                            &skel.mem_ctx,
+                            &skel.table_ctx,
+                            skel.eh_ctx.as_ref(),
+                            prescan.try_sites,
+                        ) {
+                            // Per-function verify: a dominance/phi bug in
+                            // one body must not fail the whole module —
+                            // stub it and count it (first few failures
+                            // print LLVM's message for diagnosis).
+                            Ok(()) if !verify_each || f.verify(false) => stats.translated += 1,
+                            Ok(()) => {
+                                if verify_logged < 3 {
+                                    verify_logged += 1;
+                                    eprintln!("wasm2llvm: func {idx} failed LLVM verify:");
+                                    let _ = f.verify(true);
+                                }
+                                *unsupported
+                                    .entry("translate-error".to_string())
+                                    .or_insert(0) += 1;
+                                make_stub(ctx, &builder, f);
+                                stats.stubbed += 1;
+                            }
+                            Err(e) => {
+                                eprintln!("wasm2llvm: func {idx} translate fallback: {e}");
+                                *unsupported
+                                    .entry("translate-error".to_string())
+                                    .or_insert(0) += 1;
+                                make_stub(ctx, &builder, f);
+                                stats.stubbed += 1;
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        let mut v: Vec<(String, u32)> = unsupported.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        stats.unsupported = v;
+    }
+    if progress {
+        eprintln!(
+            "wasm2llvm: bodies done translated={} stubbed={} elapsed={:.1}s {}",
+            stats.translated,
+            stats.stubbed,
+            bodies_t0.elapsed().as_secs_f64(),
+            peak_rss_note()
+        );
+    }
+
     let verify_t0 = std::time::Instant::now();
-    module.verify().map_err(|e| -> Box<dyn Error> {
+    skel.module.verify().map_err(|e| -> Box<dyn Error> {
         format!("LLVM module failed verification: {e}").into()
     })?;
     if progress {
@@ -1062,7 +1101,7 @@ fn build_module_inner<'ctx>(
             peak_rss_note()
         );
     }
-    Ok((module, stats))
+    Ok((skel.module, stats))
 }
 
 /// `VmHWM` (peak RSS, KiB) from /proc/self/status for progress
@@ -1076,6 +1115,558 @@ fn peak_rss_note() -> String {
             .unwrap_or_default(),
         Err(_) => String::new(),
     }
+}
+
+/// One body\'s chunk-build scan: the shared prescan result plus
+/// the function indices this body calls / takes by `ref.func`
+/// (chunk modules declare exactly those, plus their own range).
+struct BodyScan {
+    prescan: body::Prescan,
+    calls: Vec<u32>,
+    ref_funcs: Vec<u32>,
+}
+
+fn scan_body(body: &FunctionBody, plan: &Plan) -> Result<BodyScan> {
+    let prescan = body::prescan_body(body, plan);
+    let mut calls = Vec::new();
+    let mut ref_funcs = Vec::new();
+    let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
+    while !ops.eof() {
+        match ops.read().map_err(|e| e.to_string())? {
+            Operator::Call { function_index } => calls.push(function_index),
+            Operator::RefFunc { function_index } => ref_funcs.push(function_index),
+            _ => {}
+        }
+    }
+    Ok(BodyScan {
+        prescan,
+        calls,
+        ref_funcs,
+    })
+}
+
+/// Build one chunk module: external declarations for everything
+/// in the skeleton state this range\'s bodies reference (called
+/// functions, `ref.func` descriptors, globals, tables, memory
+/// variables, data/elem storage, EH globals — all by the same
+/// names/types the skeleton defines), plus real definitions for
+/// the function range. The linker (`ld -r`) merges chunk
+/// objects with the skeleton object. Per-chunk modules are the
+/// emit-scalability shape: peak RSS is one chunk, and chunks
+/// build in parallel (each thread owns its LLVM context).
+fn build_chunk_module<'ctx>(
+    ctx: &'ctx Context,
+    plan: &Plan,
+    bodies: &[FunctionBody<'_>],
+    range: Range<u32>,
+) -> Result<(Module<'ctx>, BuildStats)> {
+    let module = ctx.create_module("weblox");
+    let ptr_ty = ctx.ptr_type(addr0());
+    let builder = ctx.create_builder();
+    let total_funcs = plan.func_type_indices.len();
+    let progress = std::env::var_os("WASM2LLVM_PROGRESS").is_some();
+    let verify_each = verify_each_enabled();
+
+    // Scan the range: prescan results + referenced functions.
+    let mut scans: Vec<BodyScan> = Vec::with_capacity(range.len());
+    let mut call_refs: HashSet<u32> = HashSet::new();
+    let mut ref_func_refs: HashSet<u32> = HashSet::new();
+    for idx in range.clone() {
+        let body = &bodies[(idx - plan.defined_func_start) as usize];
+        let scan = scan_body(body, plan)?;
+        for c in &scan.calls {
+            call_refs.insert(*c);
+        }
+        for r in &scan.ref_funcs {
+            ref_func_refs.insert(*r);
+        }
+        scans.push(scan);
+    }
+
+    // Function declarations/definitions. Unreferenced slots in
+    // the full-length vec hold a dummy declaration; translation
+    // only indexes slots the scan proved are called.
+    let dummy = module.add_function(
+        "weblox_chunk_dummy",
+        ctx.void_type().fn_type(&[], false),
+        Some(Linkage::External),
+    );
+    let mut funcs: Vec<FunctionValue<'ctx>> = vec![dummy; total_funcs];
+    let mut import_symbols: HashMap<u32, String> = HashMap::new();
+    for imp in plan.imported_funcs() {
+        if let PlanImportKind::Func { func_index, .. } = imp.kind {
+            import_symbols.insert(func_index, imp.host_symbol());
+        }
+    }
+    let mut declare_func = |idx: u32, defined: bool| -> Result<()> {
+        let name = match import_symbols.get(&idx) {
+            Some(sym) => sym.clone(),
+            None => format!("weblox_f{idx}"),
+        };
+        let _ = defined;
+        let f = module.add_function(
+            &name,
+            wasm_func_type(ctx, plan.sig_of_func(idx)?),
+            Some(Linkage::External),
+        );
+        funcs[idx as usize] = f;
+        Ok(())
+    };
+    for &idx in &call_refs {
+        declare_func(idx, false)?;
+    }
+    for idx in range.clone() {
+        declare_func(idx, true)?;
+    }
+
+    // Descriptors for ref.func-referenced functions.
+    let desc_ty = ctx.struct_type(&[ptr_ty.into(), ctx.i32_type().into()], false);
+    let dummy_desc = module.add_global(ptr_ty, None, "weblox_chunk_dummy_desc");
+    let mut descs: Vec<PointerValue<'ctx>> = vec![dummy_desc.as_pointer_value(); total_funcs];
+    for &idx in &ref_func_refs {
+        let gv = module.add_global(desc_ty, None, &format!("weblox_desc{idx}"));
+        descs[idx as usize] = gv.as_pointer_value();
+    }
+
+    // Globals (all — there are only ever a few).
+    let mut globals: Vec<GlobalValue<'ctx>> = Vec::with_capacity(plan.globals.len());
+    for (i, g) in plan.globals.iter().enumerate() {
+        let gv = module.add_global(llvm_type(ctx, &g.ty), None, &format!("weblox_g{i}"));
+        globals.push(gv);
+    }
+
+    // Tables + length variables (same capacity rule as skeleton).
+    let mut table_states: Vec<body::TableState<'ctx>> = Vec::with_capacity(plan.tables.len());
+    for (i, t) in plan.tables.iter().enumerate() {
+        let capacity = t.maximum.unwrap_or(t.initial);
+        let n = u32::try_from(capacity)
+            .map_err(|_| format!("table {i} capacity {capacity} exceeds u32"))?;
+        let gv = module.add_global(ptr_ty.array_type(n), None, &format!("weblox_table{i}"));
+        let len_gv = module.add_global(ctx.i64_type(), None, &format!("weblox_table{i}_len"));
+        table_states.push(body::TableState {
+            ptr: gv,
+            len: len_gv,
+            capacity,
+        });
+    }
+    let type_ids = Rc::new(canonical_type_ids(&plan.types));
+
+    // Memory variables (declared; defined by the skeleton).
+    let (mem_base, mem_len) = if plan.memory.is_some() {
+        (
+            Some(module.add_global(ptr_ty, None, "weblox_memory_base")),
+            Some(module.add_global(ctx.i64_type(), None, "weblox_memory_len")),
+        )
+    } else {
+        (None, None)
+    };
+    let (mem_grow, mem_atomic_notify, mem_atomic_wait32, mem_atomic_wait64) =
+        declare_host_mem_fns(ctx, &module, plan);
+
+    // Data segment pointers + lengths.
+    let mut data_ptrs: Vec<PointerValue<'ctx>> = Vec::with_capacity(plan.data.len());
+    let mut data_len_global: Option<GlobalValue<'ctx>> = None;
+    if !plan.data.is_empty() {
+        let mut dummy: Option<PointerValue<'ctx>> = None;
+        for (i, seg) in plan.data.iter().enumerate() {
+            if seg.bytes.is_empty() {
+                let d = *dummy.get_or_insert_with(|| {
+                    let gv = module.add_global(ctx.i8_type(), None, "weblox_chunk_data_empty");
+                    gv.set_linkage(Linkage::External);
+                    gv.set_constant(true);
+                    gv.set_initializer(&ctx.i8_type().const_zero());
+                    gv.as_pointer_value()
+                });
+                data_ptrs.push(d);
+            } else {
+                let len = u32::try_from(seg.bytes.len())
+                    .map_err(|_| format!("data segment {i} exceeds u32"))?;
+                let gv = module.add_global(
+                    ctx.i8_type().array_type(len),
+                    None,
+                    &format!("weblox_data{i}"),
+                );
+                data_ptrs.push(gv.as_pointer_value());
+            }
+        }
+        data_len_global = Some(module.add_global(
+            ctx.i64_type().array_type(plan.data.len() as u32),
+            None,
+            "weblox_data_len",
+        ));
+    }
+
+    // Elem segment pointers + lengths.
+    let mut elem_ptrs: Vec<PointerValue<'ctx>> = Vec::with_capacity(plan.elems.len());
+    let mut elem_len_global: Option<GlobalValue<'ctx>> = None;
+    if !plan.elems.is_empty() {
+        let mut dummy: Option<PointerValue<'ctx>> = None;
+        for (i, seg) in plan.elems.iter().enumerate() {
+            let passive_len = match &seg.kind {
+                ElemSegKind::Passive => seg.items.len(),
+                _ => 0,
+            };
+            if passive_len > 0 {
+                let gv = module.add_global(
+                    ptr_ty.array_type(passive_len as u32),
+                    None,
+                    &format!("weblox_elem{i}"),
+                );
+                elem_ptrs.push(gv.as_pointer_value());
+            } else {
+                let d = *dummy.get_or_insert_with(|| {
+                    let gv =
+                        module.add_global(ptr_ty.array_type(1), None, "weblox_chunk_elem_empty");
+                    gv.set_linkage(Linkage::External);
+                    gv.set_constant(true);
+                    gv.set_initializer(&ptr_ty.const_array(&[ptr_ty.const_null()]));
+                    gv.as_pointer_value()
+                });
+                elem_ptrs.push(d);
+            }
+        }
+        elem_len_global = Some(module.add_global(
+            ctx.i64_type().array_type(plan.elems.len() as u32),
+            None,
+            "weblox_elem_len",
+        ));
+    }
+
+    let table_ctx = body::TableCtx {
+        tables: table_states,
+        elem_ptrs,
+        elem_len: elem_len_global,
+        type_ids,
+        desc_ty,
+    };
+    let mem_ctx = body::MemoryCtx {
+        base: mem_base,
+        len: mem_len,
+        grow: mem_grow,
+        data_len: data_len_global,
+        data_ptrs,
+        atomic_notify: mem_atomic_notify,
+        atomic_wait32: mem_atomic_wait32,
+        atomic_wait64: mem_atomic_wait64,
+    };
+
+    // EH state declarations (defined by the skeleton).
+    let eh_ctx: Option<body::EhCtx<'ctx>> = if plan.tags.is_empty() {
+        None
+    } else {
+        let head = module.add_global(ptr_ty, None, "weblox_eh_head");
+        let current = module.add_global(ptr_ty, None, "weblox_eh_current");
+        let i32_ty = ctx.i32_type();
+        let i64_ty = ctx.i64_type();
+        let node_ty = ctx.struct_type(
+            &[
+                ptr_ty.into(),
+                ctx.i8_type().array_type(256).into(),
+                ptr_ty.into(),
+            ],
+            false,
+        );
+        Some(body::EhCtx {
+            head,
+            current,
+            setjmp: module.add_function(
+                "setjmp",
+                i32_ty.fn_type(&[ptr_ty.into()], false),
+                Some(Linkage::External),
+            ),
+            longjmp: module.add_function(
+                "longjmp",
+                ctx.void_type()
+                    .fn_type(&[ptr_ty.into(), i32_ty.into()], false),
+                Some(Linkage::External),
+            ),
+            malloc: module.add_function(
+                "malloc",
+                ptr_ty.fn_type(&[i64_ty.into()], false),
+                Some(Linkage::External),
+            ),
+            free: module.add_function(
+                "free",
+                ctx.void_type().fn_type(&[ptr_ty.into()], false),
+                Some(Linkage::External),
+            ),
+            node_ty,
+            exn_slots: eh_exn_slots(plan),
+        })
+    };
+
+    // Translate (or stub) the range\'s bodies.
+    let mut stats = BuildStats::default();
+    let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
+    let mut verify_logged = 0u32;
+    for (pos, idx) in range.clone().enumerate() {
+        let f = funcs[idx as usize];
+        let sig = plan.sig_of_func(idx)?.clone();
+        let body = &bodies[(idx - plan.defined_func_start) as usize];
+        let scan = &scans[pos];
+        match &scan.prescan.unsupported {
+            Some(op) => {
+                *unsupported.entry(op.clone()).or_insert(0) += 1;
+                make_stub(ctx, &builder, f);
+                stats.stubbed += 1;
+            }
+            None => {
+                match body::translate_function(
+                    ctx,
+                    &module,
+                    f,
+                    &sig,
+                    body,
+                    plan,
+                    &funcs,
+                    &descs,
+                    &globals,
+                    &mem_ctx,
+                    &table_ctx,
+                    eh_ctx.as_ref(),
+                    scan.prescan.try_sites,
+                ) {
+                    Ok(()) if !verify_each || f.verify(false) => stats.translated += 1,
+                    Ok(()) => {
+                        if verify_logged < 3 {
+                            verify_logged += 1;
+                            eprintln!("wasm2llvm: chunk func {idx} failed LLVM verify:");
+                            let _ = f.verify(true);
+                        }
+                        *unsupported
+                            .entry("translate-error".to_string())
+                            .or_insert(0) += 1;
+                        make_stub(ctx, &builder, f);
+                        stats.stubbed += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("wasm2llvm: chunk func {idx} translate fallback: {e}");
+                        *unsupported
+                            .entry("translate-error".to_string())
+                            .or_insert(0) += 1;
+                        make_stub(ctx, &builder, f);
+                        stats.stubbed += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut v: Vec<(String, u32)> = unsupported.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    stats.unsupported = v;
+    if progress {
+        eprintln!(
+            "wasm2llvm: chunk [{}, {}) done translated={} stubbed={} {}",
+            range.start,
+            range.end,
+            stats.translated,
+            stats.stubbed,
+            peak_rss_note()
+        );
+    }
+    module.verify().map_err(|e| -> Box<dyn Error> {
+        format!(
+            "chunk module [{}, {}) failed verification: {e}",
+            range.start, range.end
+        )
+        .into()
+    })?;
+    Ok((module, stats))
+}
+
+/// Build+write one chunk object (own plan/bodies parse, own
+/// LLVM context — safe to run on a worker thread).
+fn build_chunk_object(
+    bytes: &[u8],
+    lo: u32,
+    hi: u32,
+    triple: &str,
+    opt_level: u32,
+    path: &Path,
+) -> Result<BuildStats> {
+    let plan = crate::plan::parse_plan(bytes)?;
+    let bodies = collect_bodies(bytes)?;
+    let ctx = Context::create();
+    let (module, stats) = build_chunk_module(&ctx, &plan, &bodies, lo..hi)?;
+    write_object(&module, triple, opt_level, path)?;
+    Ok(stats)
+}
+
+/// Split a defined-function range into contiguous parts.
+fn chunk_ranges(start: u32, end: u32, parts: usize) -> Vec<(u32, u32)> {
+    if end <= start {
+        return Vec::new();
+    }
+    let total = (end - start) as usize;
+    let parts = parts.max(1).min(total);
+    let base = total / parts;
+    let rem = total % parts;
+    let mut out = Vec::with_capacity(parts);
+    let mut cur = start;
+    for i in 0..parts {
+        let size = (base + if i < rem { 1 } else { 0 }) as u32;
+        out.push((cur, cur + size));
+        cur += size;
+    }
+    out
+}
+
+fn merge_chunk_stats(parts: Vec<BuildStats>) -> BuildStats {
+    let mut merged = BuildStats::default();
+    let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
+    for s in parts {
+        merged.translated += s.translated;
+        merged.stubbed += s.stubbed;
+        for (op, n) in s.unsupported {
+            *unsupported.entry(op).or_insert(0) += n;
+        }
+    }
+    let mut v: Vec<(String, u32)> = unsupported.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    merged.unsupported = v;
+    merged
+}
+
+/// Chunked emission: skeleton object + parallel chunk objects
+/// linked with `ld -r`. Peak memory is bounded by the largest
+/// chunk (not the whole module), and chunks build in parallel.
+/// Returns the merged translation tally.
+fn emit_chunked(
+    plan: &Plan,
+    bytes: &[u8],
+    obj_path: &Path,
+    triple: &str,
+    opt_level: u32,
+) -> Result<BuildStats> {
+    let progress = std::env::var_os("WASM2LLVM_PROGRESS").is_some();
+    let t0 = std::time::Instant::now();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("wasm2llvm-chunks-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| -> Box<dyn Error> {
+        format!("cannot create chunk temp dir {}: {e}", tmp.display()).into()
+    })?;
+    let result = emit_chunked_inner(plan, bytes, &tmp, obj_path, triple, opt_level, progress, t0);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_chunked_inner(
+    plan: &Plan,
+    bytes: &[u8],
+    tmp: &Path,
+    obj_path: &Path,
+    triple: &str,
+    opt_level: u32,
+    progress: bool,
+    t0: std::time::Instant,
+) -> Result<BuildStats> {
+    // Skeleton object.
+    let skel_obj = tmp.join("skeleton.o");
+    {
+        let ctx = Context::create();
+        let skel = build_skeleton(&ctx, plan)?;
+        skel.module.verify().map_err(|e| -> Box<dyn Error> {
+            format!("skeleton module failed verification: {e}").into()
+        })?;
+        write_object(&skel.module, triple, opt_level, &skel_obj)?;
+    }
+    if progress {
+        eprintln!(
+            "wasm2llvm: skeleton object done in {:.1}s {}",
+            t0.elapsed().as_secs_f64(),
+            peak_rss_note()
+        );
+    }
+    let defined_start = plan.defined_func_start;
+    let defined_end = plan.func_type_indices.len() as u32;
+    if defined_end <= defined_start {
+        std::fs::copy(&skel_obj, obj_path)
+            .map_err(|e| -> Box<dyn Error> { format!("copy skeleton object: {e}").into() })?;
+        return Ok(BuildStats::default());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let parts = (threads * 8)
+        .min((defined_end - defined_start) as usize)
+        .max(1);
+    let ranges = chunk_ranges(defined_start, defined_end, parts);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(usize, BuildStats), String>>();
+    let chunk_stats: Vec<BuildStats> = std::thread::scope(|scope| -> Result<Vec<BuildStats>> {
+        for _ in 0..threads {
+            let tx = tx.clone();
+            let next = &next;
+            let ranges = &ranges;
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= ranges.len() {
+                    break;
+                }
+                let (lo, hi) = ranges[i];
+                let path = tmp.join(format!("chunk{i}.o"));
+                let _ = tx.send(
+                    build_chunk_object(bytes, lo, hi, triple, opt_level, &path)
+                        .map(|s| (i, s))
+                        .map_err(|e| e.to_string()),
+                );
+            });
+        }
+        drop(tx);
+        let mut by_index: Vec<Option<BuildStats>> = Vec::new();
+        by_index.resize_with(ranges.len(), || None);
+        let mut first_err: Option<String> = None;
+        for r in rx {
+            match r {
+                Ok((i, s)) => by_index[i] = Some(s),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e.into());
+        }
+        Ok::<Vec<BuildStats>, Box<dyn Error>>(
+            by_index
+                .into_iter()
+                .map(|s| s.unwrap_or_default())
+                .collect(),
+        )
+    })?;
+
+    // Link skeleton + chunks into the final object.
+    let mut cmd = std::process::Command::new("ld");
+    cmd.arg("-r").arg("-o").arg(obj_path).arg(&skel_obj);
+    for i in 0..ranges.len() {
+        cmd.arg(tmp.join(format!("chunk{i}.o")));
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| -> Box<dyn Error> { format!("cannot run ld -r: {e}").into() })?;
+    if !out.status.success() {
+        return Err(format!(
+            "ld -r failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    if progress {
+        eprintln!(
+            "wasm2llvm: chunked emission done in {:.1}s {}",
+            t0.elapsed().as_secs_f64(),
+            peak_rss_note()
+        );
+    }
+    Ok(merge_chunk_stats(chunk_stats))
 }
 
 /// Write `module` as a relocatable object for `triple` (PIC),
@@ -1125,9 +1716,6 @@ pub fn emit_skeleton_file(
     opts: &EmitOpts,
 ) -> Result<String> {
     let plan = crate::plan::parse_plan(bytes)?;
-    let ctx = Context::create();
-    let (module, stats) = build_module_with_bodies(&ctx, &plan, bytes)?;
-
     Target::initialize_all(&InitializationConfig::default());
     let triple_ref_owned: String = match &opts.triple {
         Some(t) => t.clone(),
@@ -1138,12 +1726,21 @@ pub fn emit_skeleton_file(
             .to_string(),
     };
     let triple_ref: &str = &triple_ref_owned;
-    write_object(&module, triple_ref, opts.opt_level, obj_path)?;
-    if let Some(ir) = ir_path {
-        module
-            .print_to_file(ir)
-            .map_err(|e| -> Box<dyn Error> { format!("IR emission failed: {e}").into() })?;
-    }
+    // Chunked emission is the production path (bounded RSS,
+    // parallel); the single-module path remains for --ir dumps.
+    let stats = if ir_path.is_some() {
+        let ctx = Context::create();
+        let (module, stats) = build_module_with_bodies(&ctx, &plan, bytes)?;
+        write_object(&module, triple_ref, opts.opt_level, obj_path)?;
+        if let Some(ir) = ir_path {
+            module
+                .print_to_file(ir)
+                .map_err(|e| -> Box<dyn Error> { format!("IR emission failed: {e}").into() })?;
+        }
+        stats
+    } else {
+        emit_chunked(&plan, bytes, obj_path, triple_ref, opts.opt_level)?
+    };
 
     let obj_bytes = std::fs::metadata(obj_path).map(|m| m.len()).unwrap_or(0);
     let func_imports = plan.imported_funcs().count();
@@ -1153,7 +1750,7 @@ pub fn emit_skeleton_file(
         .filter(|d| matches!(d.kind, DataSegKind::Active { .. }))
         .count();
     let mut out = String::new();
-    out.push_str("module weblox (milestone-8 bodies)\n");
+    out.push_str("module weblox (chunked emission)\n");
     out.push_str(&format!("triple {triple_ref}\n"));
     out.push_str(&format!("imports_func {func_imports}\n"));
     out.push_str(&format!("defined_funcs_translated {}\n", stats.translated));
@@ -1212,7 +1809,7 @@ mod tests {
         );
         // defined body translated (milestone 2); export wrapper
         // under the export name forwards to it
-        assert!(ir.contains("define internal i32 @weblox_f2("), "{ir}");
+        assert!(ir.contains("define i32 @weblox_f2("), "{ir}");
         assert!(ir.contains("add i32"), "{ir}");
         assert!(ir.contains("define i32 @add("), "{ir}");
         assert!(ir.contains("call i32 @weblox_f2("), "{ir}");
@@ -1235,7 +1832,10 @@ mod tests {
         );
         // data length table: active segment dropped (0), passive "bye" (3)
         assert!(ir.contains("[2 x i64] [i64 0, i64 3]"), "{ir}");
-        assert!(ir.contains("@weblox_import_refs"), "{ir}");
+        // (weblox_import_refs scaffold removed: after milestone 8
+        // every body translates, so real call sites reference the
+        // imports — see emit.rs module docs.)
+        assert!(!ir.contains("@weblox_import_refs"), "{ir}");
         // global initializer and data blobs
         assert!(ir.contains("global i32 3"), "{ir}");
         assert!(ir.contains("c\"hi\""), "{ir}");
@@ -1274,12 +1874,9 @@ mod tests {
         assert!(ir.contains("ptr @weblox_f1"), "{ir}");
         // table length starts at the initial size; the active
         // elem segment is dropped (length 0)
+        assert!(ir.contains("@weblox_table0_len = global i64 2"), "{ir}");
         assert!(
-            ir.contains("@weblox_table0_len = internal global i64 2"),
-            "{ir}"
-        );
-        assert!(
-            ir.contains("@weblox_elem_len = internal global [1 x i64] zeroinitializer"),
+            ir.contains("@weblox_elem_len = global [1 x i64] zeroinitializer"),
             "{ir}"
         );
         // init calls the start function ($a = index 0)
