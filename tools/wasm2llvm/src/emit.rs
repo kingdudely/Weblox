@@ -828,7 +828,10 @@ fn build_module_inner<'ctx>(
         let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
         let defined = plan.defined_func_start..plan.func_type_indices.len() as u32;
         for idx in defined {
-            if progress && (idx - plan.defined_func_start) % 8192 == 0 && idx > plan.defined_func_start {
+            if progress
+                && (idx - plan.defined_func_start).is_multiple_of(8192)
+                && idx > plan.defined_func_start
+            {
                 eprintln!(
                     "wasm2llvm: bodies {} translated={} stubbed={} elapsed={:.1}s {}",
                     idx - plan.defined_func_start,
