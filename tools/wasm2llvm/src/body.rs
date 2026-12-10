@@ -363,6 +363,11 @@ fn prescan_inner(body: &FunctionBody, plan: &Plan, try_sites: &mut usize) -> Opt
                 | Operator::Return
                 | Operator::Call { .. }
                 | Operator::CallIndirect { .. }
+                // tail calls + typed-ref calls (milestone 7)
+                | Operator::ReturnCall { .. }
+                | Operator::ReturnCallIndirect { .. }
+                | Operator::CallRef { .. }
+                | Operator::ReturnCallRef { .. }
                 // EH (milestone 8; rethrow/old try-catch stay out)
                 | Operator::TryTable { .. }
                 | Operator::Throw { .. }
@@ -3793,6 +3798,22 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
     }
 
     fn do_call_indirect(&mut self, type_index: u32, table: u32) -> TxResult<()> {
+        let (fn_ptr, args, sig) = self.call_indirect_site(type_index, table)?;
+        let call = self.build_indirect_call(&sig, fn_ptr, &args)?;
+        self.push_call_results(&sig, call)
+    }
+
+    /// Bounds/null/type-checked indirect call target shared by
+    /// `call_indirect` and `return_call_indirect`: resolves the
+    /// descriptor and returns (fn ptr, args, sig) with the
+    /// builder positioned in the ok block after the guards.
+    /// The caller emits the call (tail calls pop EH handlers
+    /// between the guards and the call).
+    fn call_indirect_site(
+        &mut self,
+        type_index: u32,
+        table: u32,
+    ) -> TxResult<(PointerValue<'ctx>, Vec<BasicValueEnum<'ctx>>, Sig)> {
         let sig = self
             .plan
             .sig_of_type(type_index)
@@ -3849,15 +3870,61 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             "",
         ))?;
         self.branch_unless(type_ok, "call_indirect.ok2", "call_indirect.trap2")?;
+        Ok((fn_ptr, args, sig))
+    }
+
+    fn build_indirect_call(
+        &mut self,
+        sig: &Sig,
+        fn_ptr: PointerValue<'ctx>,
+        args: &[BasicValueEnum<'ctx>],
+    ) -> TxResult<inkwell::values::CallSiteValue<'ctx>> {
         let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
             args.iter().map(|a| (*a).into()).collect();
-        let call = Self::map(self.builder.build_indirect_call(
-            wasm_func_type(self.ctx, &sig),
+        Self::map(self.builder.build_indirect_call(
+            wasm_func_type(self.ctx, sig),
             fn_ptr,
             &meta,
             "",
+        ))
+    }
+
+    /// Typed-function-reference call site (`call_ref`): pops the
+    /// funcref (descriptor pointer, on top) and the arguments,
+    /// traps on null, then calls the descriptor's function
+    /// pointer. No type-id check: a typed funcref guarantees
+    /// the signature statically.
+    fn call_ref_site(
+        &mut self,
+        type_index: u32,
+    ) -> TxResult<(PointerValue<'ctx>, Vec<BasicValueEnum<'ctx>>, Sig)> {
+        let sig = self
+            .plan
+            .sig_of_type(type_index)
+            .map_err(|e| e.to_string())?
+            .clone();
+        let aref = self.pop_val()?;
+        let desc = match aref {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => return Err("call_ref on non-pointer funcref".to_string()),
+        };
+        let args = self.pop_n(sig.params.len())?;
+        let is_null = Self::map(self.builder.build_is_null(desc, ""))?;
+        let not_null = Self::map(self.builder.build_not(is_null, ""))?;
+        self.branch_unless(not_null, "call_ref.ok", "call_ref.trap")?;
+        let fn_slot = self.desc_field_ptr(desc, 0)?;
+        let fn_loaded = Self::map(self.builder.build_load(
+            self.ctx.ptr_type(addr0()),
+            fn_slot,
+            "call_ref.fn",
         ))?;
-        self.push_call_results(&sig, call)
+        fn_loaded
+            .as_instruction_value()
+            .ok_or_else(|| "descriptor fn load is not an instruction".to_string())?
+            .set_alignment(8)
+            .map_err(|e| e.to_string())?;
+        let fn_ptr = fn_loaded.into_pointer_value();
+        Ok((fn_ptr, args, sig))
     }
 
     // ----- milestone 5: SIMD (v128) -----
@@ -5932,6 +5999,13 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     type_index,
                     table_index,
                 } => self.do_call_indirect(type_index, table_index)?,
+                Operator::ReturnCall { function_index } => self.do_return_call(function_index)?,
+                Operator::ReturnCallIndirect {
+                    type_index,
+                    table_index,
+                } => self.do_return_call_indirect(type_index, table_index)?,
+                Operator::CallRef { type_index } => self.do_call_ref(type_index)?,
+                Operator::ReturnCallRef { type_index } => self.do_return_call_ref(type_index)?,
                 Operator::Throw { tag_index } => self.do_throw(tag_index)?,
                 Operator::ThrowRef => self.do_throw_ref()?,
                 Operator::TableGet { table } => self.do_table_get(table)?,
@@ -6371,20 +6445,17 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         self.push_call_results(&sig, call)
     }
 
-    /// Push a call's results (struct results are extracted).
-    /// Shared by direct and indirect calls.
-    fn push_call_results(
+    /// A call's result values (struct results extracted).
+    /// Shared by direct/indirect/ref calls, plain and tail.
+    fn call_results_vals(
         &mut self,
         sig: &Sig,
         call: inkwell::values::CallSiteValue<'ctx>,
-    ) -> TxResult<()> {
+    ) -> TxResult<Vec<BasicValueEnum<'ctx>>> {
         match sig.results.len() {
-            0 => Ok(()),
+            0 => Ok(Vec::new()),
             1 => match call.try_as_basic_value() {
-                ValueKind::Basic(v) => {
-                    self.push(v);
-                    Ok(())
-                }
+                ValueKind::Basic(v) => Ok(vec![v]),
                 ValueKind::Instruction(_) => Err("call result missing".to_string()),
             },
             n => {
@@ -6392,13 +6463,85 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     ValueKind::Basic(BasicValueEnum::StructValue(s)) => s,
                     _ => return Err("multi-result call did not return a struct".to_string()),
                 };
+                let mut out = Vec::with_capacity(n);
                 for i in 0..n as u32 {
                     let field = Self::map(self.builder.build_extract_value(agg, i, ""))?;
-                    self.push(field);
+                    out.push(field);
                 }
-                Ok(())
+                Ok(out)
             }
         }
+    }
+
+    /// Push a call's results onto the operand stack.
+    fn push_call_results(
+        &mut self,
+        sig: &Sig,
+        call: inkwell::values::CallSiteValue<'ctx>,
+    ) -> TxResult<()> {
+        let vals = self.call_results_vals(sig, call)?;
+        self.stack.extend(vals);
+        Ok(())
+    }
+
+    /// Finish a tail call (`return_call*`) after the call:
+    /// mark it tail, return its values, and mark the path
+    /// unreachable like `return`. Callers pop every EH handler
+    /// of this frame *before* emitting the call (the frame is
+    /// replaced — a throw from the callee must not land in
+    /// this frame's handlers). True stack recycling is the
+    /// backend's sibling-call/TRE business (optimizer
+    /// pipeline); at O0 this is call+ret.
+    fn finish_tail_call(
+        &mut self,
+        sig: &Sig,
+        call: inkwell::values::CallSiteValue<'ctx>,
+    ) -> TxResult<()> {
+        call.set_tail_call(true);
+        let vals = self.call_results_vals(sig, call)?;
+        self.build_return_vals(vals)?;
+        let base = self.frames.last().map(|f| f.base_height).unwrap_or(0);
+        self.stack.truncate(base);
+        self.unreachable = true;
+        Ok(())
+    }
+
+    fn do_return_call(&mut self, function_index: u32) -> TxResult<()> {
+        let callee = *self
+            .funcs
+            .get(function_index as usize)
+            .ok_or_else(|| format!("return_call to func {function_index} out of range"))?;
+        let sig = self
+            .plan
+            .sig_of_func(function_index)
+            .map_err(|e| e.to_string())?
+            .clone();
+        let args = self.pop_n(sig.params.len())?;
+        self.eh_pop_exits(0)?;
+        let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            args.iter().map(|a| (*a).into()).collect();
+        let call = Self::map(self.builder.build_call(callee, &meta, ""))?;
+        self.finish_tail_call(&sig, call)
+    }
+
+    fn do_return_call_indirect(&mut self, type_index: u32, table: u32) -> TxResult<()> {
+        let (fn_ptr, args, sig) = self.call_indirect_site(type_index, table)?;
+        self.eh_pop_exits(0)?;
+        let call = self.build_indirect_call(&sig, fn_ptr, &args)?;
+        self.finish_tail_call(&sig, call)
+    }
+
+    fn do_call_ref(&mut self, type_index: u32) -> TxResult<()> {
+        let (fn_ptr, args, sig) = self.call_ref_site(type_index)?;
+        let call = self.build_indirect_call(&sig, fn_ptr, &args)?;
+        self.push_call_results(&sig, call)
+    }
+
+    fn do_return_call_ref(&mut self, type_index: u32) -> TxResult<()> {
+        let (fn_ptr, args, sig) = self.call_ref_site(type_index)?;
+        self.eh_pop_exits(0)?;
+        let call = self.build_indirect_call(&sig, fn_ptr, &args)?;
+        self.finish_tail_call(&sig, call)
     }
 }
 
@@ -8372,6 +8515,94 @@ mod tests {
                 !out.contains("66"),
                 "trap case printed 66: {out:?} for {wat}"
             );
+        }
+    }
+
+    /// Tail calls (milestone 7): direct/indirect/ref forms
+    /// return the callee's values; a tail call out of a
+    /// try_table pops its handler (normal return passes
+    /// through; a throwing callee is NOT caught by the
+    /// departed frame — see tail_traps_linked).
+    #[test]
+    fn tail_call_linked() {
+        let out = run_linked(
+            r#"(module (memory 1)
+              (type $sig (func (param i32) (result i32)))
+              (func $down (param i32) (result i32)
+                (if (result i32) (i32.eqz (local.get 0))
+                  (then (i32.const 42))
+                  (else (return_call $down
+                          (i32.sub (local.get 0) (i32.const 1))))))
+              (func $inc (type $sig)
+                (i32.add (local.get 0) (i32.const 1)))
+              (func $seven (result i32) (i32.const 7))
+              (func $pair (result i32 i64) (i32.const 5) (i64.const 6))
+              (table $t 1 funcref)
+              (elem (i32.const 0) $inc)
+              (tag $t (param i32))
+              (func (export "tail") (result i32)
+                (return_call $down (i32.const 1000)))
+              (func (export "tailind") (param i32) (result i32)
+                (return_call_indirect (type $sig) (local.get 0) (i32.const 0)))
+              (func (export "viaref") (result i32)
+                (call_ref $sig (i32.const 7) (ref.func $inc)))
+              (func (export "tailref") (result i32)
+                (return_call_ref $sig (i32.const 9) (ref.func $inc)))
+              (func (export "ehret") (result i32)
+                (block $done (result i32)
+                  (block $x
+                    (try_table (catch_all $x)
+                      (return_call $seven)))
+                  (i32.const 3)))
+              (func (export "tailpair") (result i32 i64)
+                (return_call $pair)))"#,
+            false,
+            "int32_t tail(void); int32_t tailind(int32_t);\n\
+             int32_t viaref(void); int32_t tailref(void); int32_t ehret(void);\n\
+             struct pair { int32_t a; int64_t b; }; struct pair tailpair(void);",
+            "printf(\"tail %d\\n\", tail());\n\
+             printf(\"tailind %d\\n\", tailind(41));\n\
+             printf(\"viaref %d\\n\", viaref());\n\
+             printf(\"tailref %d\\n\", tailref());\n\
+             printf(\"ehret %d\\n\", ehret());\n\
+             { struct pair p = tailpair(); printf(\"pair %d %lld\\n\", p.a, (long long)p.b); }",
+        );
+        assert_eq!(
+            out,
+            "tail 42\ntailind 42\nviaref 8\ntailref 10\nehret 7\npair 5 6\n"
+        );
+    }
+
+    /// Tail-call traps: call_ref of null traps; a throwing
+    /// tail callee escapes past the departed frame's handler
+    /// (uncaught), while a plain call in the same shape is
+    /// caught (control case via eh_basic_linked's crossfn).
+    #[test]
+    fn tail_traps_linked() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"(module (memory 1)
+                      (type $sig (func (param i32) (result i32)))
+                      (func (export "f") (result i32)
+                        (call_ref $sig (i32.const 1) (ref.null func))))"#,
+                "printf(\"v %d\\n\", f());",
+            ),
+            (
+                r#"(module (memory 1)
+                      (tag $t (param i32))
+                      (func $thrower (result i32) (throw $t (i32.const 1)))
+                      (func (export "f") (result i32)
+                        (block $o (result i32)
+                          (try_table (catch $t $o)
+                            (return_call $thrower))
+                          (unreachable))))"#,
+                "printf(\"v %d\\n\", f());",
+            ),
+        ];
+        for (wat, body) in cases {
+            let (out, status) = run_linked_inner(wat, false, "int32_t f(void);", body);
+            assert!(!status.success(), "tail trap case must die: {wat}");
+            assert!(!out.contains("v "), "trap case printed: {out:?} for {wat}");
         }
     }
 

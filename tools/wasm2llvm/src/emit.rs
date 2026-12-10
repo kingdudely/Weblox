@@ -1207,7 +1207,9 @@ fn scan_body(body: &FunctionBody, plan: &Plan) -> Result<BodyScan> {
     let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
     while !ops.eof() {
         match ops.read().map_err(|e| e.to_string())? {
-            Operator::Call { function_index } => calls.push(function_index),
+            Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
+                calls.push(function_index)
+            }
             Operator::RefFunc { function_index } => ref_funcs.push(function_index),
             _ => {}
         }
