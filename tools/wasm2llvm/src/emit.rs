@@ -1849,18 +1849,20 @@ fn emit_chunked_inner(
 /// module (declarations only) never needs it.
 fn run_ir_pipeline(module: &Module, machine: &TargetMachine, opt_level: u32) -> Result<()> {
     // Curated pipelines, deliberately NOT default<O2>/<O3>:
-    // measured locally + in CI run 48606669368, the default
-    // pipelines' loop passes (unroll/vectorize/licm) make
-    // pinned-module emission take 30+ minutes for passes
-    // whose runtime payoff is unmeasured until the turn
-    // harness. These keep the high-value cheap passes:
-    // mem2reg/SROA (locals allocas -> SSA), instcombine,
-    // simplifycfg, GVN/early-cse, SCCP, reassociate, DCE,
-    // and tail-call elimination for return_call. Level 3
-    // maps to default<O3> explicitly for experiments.
+    // measured in CI runs 48606669368 (default<O2>: 30+
+    // minutes) and 48615918224 (with GVN/SROA: 32+ minutes
+    // and still going when cancelled), loop/GVN-class
+    // passes make pinned-module emission take tens of
+    // minutes for runtime payoff unmeasured until the turn
+    // harness. These keep the cheap high-value passes:
+    // mem2reg (locals allocas -> SSA), early-cse, SCCP,
+    // instcombine (<=2 iterations), simplifycfg,
+    // reassociate, DCE/DSE, and tail-call elimination for
+    // return_call. Level 3 maps to default<O3> explicitly
+    // for experiments.
     let passes = match opt_level {
-        1 => "function(mem2reg,sroa,early-cse,instcombine<max-iterations=3>,simplifycfg,adce,tailcallelim)",
-        2 => "function(mem2reg,sroa,early-cse,sccp,instcombine<max-iterations=3>,simplifycfg,gvn,reassociate,adce,dse,tailcallelim)",
+        1 => "function(mem2reg,early-cse,instcombine<max-iterations=2>,simplifycfg,adce,tailcallelim)",
+        2 => "function(mem2reg,early-cse,sccp,instcombine<max-iterations=2>,simplifycfg,reassociate,adce,dse,tailcallelim)",
         3 => "default<O3>",
         _ => return Ok(()),
     };
