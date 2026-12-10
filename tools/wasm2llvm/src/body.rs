@@ -878,14 +878,15 @@ struct EhCatch {
 }
 
 /// Per-try_table runtime state (milestone 8): the handler node
-/// alloca `{ prev, jmpbuf }`, the jmp_buf alloca, the snapshot
-/// pointer slot, the landing (dispatch) block, the operand
-/// types at entry (for snapshot restore loads), and the catch
-/// clauses with resolved targets.
+/// alloca `{ prev, jmpbuf[256], snap }` (one alloca per site —
+/// the pinned module has 357k sites, and IR size is emit RSS),
+/// the landing (dispatch) block, the operand types of the
+/// snapshot prefix (for restore loads; truncated to the deepest
+/// catch-target base), and the catch clauses with resolved
+/// targets.
 #[derive(Clone)]
 struct EhSite<'ctx> {
     node: PointerValue<'ctx>,
-    snap_slot: PointerValue<'ctx>,
     dispatch_bb: BasicBlock<'ctx>,
     entry_tys: Vec<BasicTypeEnum<'ctx>>,
     catches: Vec<EhCatch>,
@@ -906,17 +907,6 @@ pub struct EhCtx<'ctx> {
     pub free: FunctionValue<'ctx>,
     pub node_ty: StructType<'ctx>,
     pub exn_slots: u32,
-}
-
-/// Entry-block allocas for one try_table site (preallocated in
-/// `translate_function`, which knows the site count from a body
-/// pre-scan; allocas must live in the entry block to be valid
-/// across setjmp/longjmp).
-#[derive(Clone, Copy)]
-struct EhAlloca<'ctx> {
-    node: PointerValue<'ctx>,
-    jmpbuf: PointerValue<'ctx>,
-    snap_slot: PointerValue<'ctx>,
 }
 
 struct Frame<'ctx> {
@@ -1044,7 +1034,7 @@ struct FuncTx<'ctx, 'a> {
     mem: MemoryCtx<'ctx>,
     tables: TableCtx<'ctx>,
     eh: Option<EhCtx<'ctx>>,
-    eh_allocas: Vec<EhAlloca<'ctx>>,
+    eh_allocas: Vec<PointerValue<'ctx>>,
     eh_next: usize,
     locals: Vec<PointerValue<'ctx>>,
     local_tys: Vec<ValType>,
@@ -1564,6 +1554,14 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         Ok(v.into_pointer_value())
     }
 
+    /// Load a site's snapshot pointer (node field 2; null when
+    /// no catch target needs a prefix restore — free(null) is a
+    /// no-op, so pops stay unconditional).
+    fn eh_snap_load(&mut self, node: PointerValue<'ctx>) -> TxResult<PointerValue<'ctx>> {
+        let snapf = self.eh_node_field(node, 2)?;
+        self.eh_load_ptr(snapf)
+    }
+
     /// Pop one handler registration: head = node.prev, free the
     /// snapshot. Sites must pop innermost-first (stack order).
     fn eh_pop_site(&mut self, site: &EhSite<'ctx>) -> TxResult<()> {
@@ -1571,7 +1569,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         let prevf = self.eh_node_field(site.node, 0)?;
         let prev = self.eh_load_ptr(prevf)?;
         self.eh_head_store(prev)?;
-        let snap = self.eh_load_ptr(site.snap_slot)?;
+        let snap = self.eh_snap_load(site.node)?;
         self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
         Ok(())
     }
@@ -1598,6 +1596,12 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
 
     fn enter_try_table(&mut self, tt: &WasmTryTable) -> TxResult<()> {
         let eh = self.eh_ctx()?;
+        // A catch-less try_table can never intercept anything:
+        // it is a plain block (also saves a handler registration
+        // and its dispatch chain per such site).
+        if tt.catches.is_empty() {
+            return self.enter_block(&tt.ty);
+        }
         let (params, results) = self.resolve_blocktype(&tt.ty)?;
         if self.unreachable {
             let base = self.stack.len();
@@ -1629,7 +1633,6 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             return Err("operand stack underflow at try_table".to_string());
         }
         let base = self.stack.len() - params.len();
-        let entry_tys: Vec<BasicTypeEnum<'ctx>> = self.stack.iter().map(Self::value_type).collect();
         // Catch label depths count enclosing blocks only (the
         // try_table itself is not counted — measured): target
         // frame index = (index the try frame will occupy) - 1 - depth.
@@ -1650,47 +1653,65 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                 target: try_idx - 1 - label as usize,
             });
         }
-        let alloca = *self
+        // The snapshot only needs the prefix below the deepest
+        // catch target (tag operands come from the exn object;
+        // values between that prefix and the try base are
+        // discarded by the catch transfer). When every target
+        // base is 0 there is nothing to snapshot — skip the
+        // malloc/spill entirely (snap stays null; free(null) ok).
+        let max_needed = catches
+            .iter()
+            .map(|c| self.frames[c.target].base_height)
+            .max()
+            .unwrap_or(0);
+        let entry_tys: Vec<BasicTypeEnum<'ctx>> = self.stack[..max_needed]
+            .iter()
+            .map(Self::value_type)
+            .collect();
+        let node = *self
             .eh_allocas
             .get(self.eh_next)
             .ok_or_else(|| "eh alloca exhausted (pre-scan miscount)".to_string())?;
         self.eh_next += 1;
-        // Snapshot the whole operand stack (tag operands are
-        // delivered from the exn object, not the snapshot; the
-        // snapshot only restores the prefix below the target).
-        let snap_size = (self.stack.len() as u64 * 16).max(16);
-        let snap_call = self.call_fn(
-            eh.malloc,
-            &[self
-                .ctx
-                .i64_type()
-                .const_int(snap_size, false)
-                .as_basic_value_enum()],
-        )?;
-        let snap = match snap_call.try_as_basic_value() {
-            ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
-            _ => return Err("malloc did not return a pointer".to_string()),
-        };
-        Self::map(
-            self.builder
-                .build_store(alloca.snap_slot, snap.as_basic_value_enum()),
-        )?;
-        let stack_snapshot = self.stack.clone();
-        for (i, v) in stack_snapshot.iter().enumerate() {
-            let slot = self.gep_i8(snap, (i as u64) * 16)?;
-            Self::map(self.builder.build_store(slot, *v))?;
+        let snapf = self.eh_node_field(node, 2)?;
+        if max_needed > 0 {
+            let snap_call = self.call_fn(
+                eh.malloc,
+                &[self
+                    .ctx
+                    .i64_type()
+                    .const_int((max_needed as u64) * 16, false)
+                    .as_basic_value_enum()],
+            )?;
+            let snap = match snap_call.try_as_basic_value() {
+                ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+                _ => return Err("malloc did not return a pointer".to_string()),
+            };
+            Self::map(self.builder.build_store(snapf, snap.as_basic_value_enum()))?;
+            let stack_snapshot: Vec<BasicValueEnum<'ctx>> = self.stack[..max_needed].to_vec();
+            for (i, v) in stack_snapshot.iter().enumerate() {
+                let slot = self.gep_i8(snap, (i as u64) * 16)?;
+                Self::map(self.builder.build_store(slot, *v))?;
+            }
+        } else {
+            Self::map(
+                self.builder.build_store(
+                    snapf,
+                    self.ctx
+                        .ptr_type(addr0())
+                        .const_null()
+                        .as_basic_value_enum(),
+                ),
+            )?;
         }
-        // Register the handler node, then setjmp.
+        // Register the handler node, then setjmp. The jmp_buf is
+        // node field 1 inline, so its address is just the gep.
         let prev = self.eh_head_load()?;
-        let prevf = self.eh_node_field(alloca.node, 0)?;
+        let prevf = self.eh_node_field(node, 0)?;
         Self::map(self.builder.build_store(prevf, prev.as_basic_value_enum()))?;
-        let jbf = self.eh_node_field(alloca.node, 1)?;
-        Self::map(
-            self.builder
-                .build_store(jbf, alloca.jmpbuf.as_basic_value_enum()),
-        )?;
-        self.eh_head_store(alloca.node)?;
-        let sj = self.call_fn(eh.setjmp, &[alloca.jmpbuf.as_basic_value_enum()])?;
+        self.eh_head_store(node)?;
+        let jbf = self.eh_node_field(node, 1)?;
+        let sj = self.call_fn(eh.setjmp, &[jbf.as_basic_value_enum()])?;
         let res = match sj.try_as_basic_value() {
             ValueKind::Basic(BasicValueEnum::IntValue(v)) => v,
             _ => return Err("setjmp did not return i32".to_string()),
@@ -1707,8 +1728,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         Self::map(self.builder.build_conditional_branch(cond, dispatch, body))?;
         self.position(body);
         let site = EhSite {
-            node: alloca.node,
-            snap_slot: alloca.snap_slot,
+            node,
             dispatch_bb: dispatch,
             entry_tys,
             catches,
@@ -1783,7 +1803,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             let prevf = self.eh_node_field(site.node, 0)?;
             let prev = self.eh_load_ptr(prevf)?;
             self.eh_head_store(prev)?;
-            let snap = self.eh_load_ptr(site.snap_slot)?;
+            let snap = self.eh_snap_load(site.node)?;
             // Restore the snapshot prefix below the target frame;
             // below-try values between target base and try base
             // are discarded (oracle: catch delivers only the tag
@@ -1828,7 +1848,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         let prevf = self.eh_node_field(site.node, 0)?;
         let prev = self.eh_load_ptr(prevf)?;
         self.eh_head_store(prev)?;
-        let snap = self.eh_load_ptr(site.snap_slot)?;
+        let snap = self.eh_snap_load(site.node)?;
         self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
         let head2 = self.eh_head_load()?;
         let is_null = Self::map(self.builder.build_is_null(head2, ""))?;
@@ -1841,8 +1861,9 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         self.position(trap_bb);
         self.trap_now()?;
         self.position(lj_bb);
-        let jbf = self.eh_node_field(head2, 1)?;
-        let jb = self.eh_load_ptr(jbf)?;
+        // Field 1 is the jmp_buf array inline: its address is
+        // the longjmp target (no pointer load).
+        let jb = self.eh_node_field(head2, 1)?;
         self.call_fn(
             eh.longjmp,
             &[
@@ -1881,8 +1902,8 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         self.position(trap_bb);
         self.trap_now()?;
         self.position(lj_bb);
-        let jbf = self.eh_node_field(head, 1)?;
-        let jb = self.eh_load_ptr(jbf)?;
+        // Field 1 is the jmp_buf array inline: address, not load.
+        let jb = self.eh_node_field(head, 1)?;
         self.call_fn(
             eh.longjmp,
             &[
@@ -6389,34 +6410,28 @@ pub fn translate_function<'ctx>(
         FuncTx::map(builder.build_store(allocas[i], zero))?;
     }
 
-    // EH site allocas (milestone 8): one handler node + jmp_buf
-    // + snapshot slot per try_table in the body, allocated here
-    // in the entry block (allocas elsewhere are not valid across
+    // EH site allocas (milestone 8): one handler node per
+    // catch-bearing try_table in the body, allocated here in the
+    // entry block (allocas elsewhere are not valid across
     // setjmp/longjmp). The site count comes from a quick
     // operator pre-scan; dead-code sites simply go unused.
-    let mut eh_allocas: Vec<EhAlloca<'ctx>> = Vec::new();
+    let mut eh_allocas: Vec<PointerValue<'ctx>> = Vec::new();
     if let Some(eh_ctx) = eh {
         let mut sites = 0usize;
         {
             let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
             while !ops.eof() {
                 let op = ops.read().map_err(|e| e.to_string())?;
-                if matches!(op, Operator::TryTable { .. }) {
-                    sites += 1;
+                if let Operator::TryTable { try_table } = op {
+                    if !try_table.catches.is_empty() {
+                        sites += 1;
+                    }
                 }
             }
         }
-        let jmpbuf_ty: BasicTypeEnum<'ctx> = ctx.i8_type().array_type(256).into();
         for i in 0..sites {
             let node = FuncTx::map(builder.build_alloca(eh_ctx.node_ty, &format!("eh{i}.node")))?;
-            let jmpbuf = FuncTx::map(builder.build_alloca(jmpbuf_ty, &format!("eh{i}.jmpbuf")))?;
-            let snap_slot =
-                FuncTx::map(builder.build_alloca(ctx.ptr_type(addr0()), &format!("eh{i}.snap")))?;
-            eh_allocas.push(EhAlloca {
-                node,
-                jmpbuf,
-                snap_slot,
-            });
+            eh_allocas.push(node);
         }
     }
 

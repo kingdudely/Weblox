@@ -91,9 +91,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
-use std::rc::Rc;
 use std::ffi::CString;
 use std::path::Path;
+use std::rc::Rc;
 
 use inkwell::builder::Builder;
 use inkwell::context::Context;
@@ -155,8 +155,7 @@ pub(crate) fn wasm_func_type<'ctx>(ctx: &'ctx Context, sig: &Sig) -> FunctionTyp
     let ret = if sig.results.len() == 1 {
         llvm_type(ctx, &sig.results[0])
     } else {
-        let tys: Vec<BasicTypeEnum<'ctx>> =
-            sig.results.iter().map(|t| llvm_type(ctx, t)).collect();
+        let tys: Vec<BasicTypeEnum<'ctx>> = sig.results.iter().map(|t| llvm_type(ctx, t)).collect();
         ctx.struct_type(&tys, false).into()
     };
     match ret {
@@ -207,11 +206,7 @@ fn const_pointer<'ctx>(
             .get(*i as usize)
             .copied()
             .ok_or_else(|| format!("func index {i} out of range").into()),
-        other => Err(format!(
-            "expected ref const, got {}",
-            other.kind_name()
-        )
-        .into()),
+        other => Err(format!("expected ref const, got {}", other.kind_name()).into()),
     }
 }
 
@@ -225,7 +220,10 @@ fn const_value<'ctx>(
             .i32_type()
             .const_int(*x as u32 as u64, false)
             .as_basic_value_enum(),
-        ConstVal::I64(x) => ctx.i64_type().const_int(*x as u64, false).as_basic_value_enum(),
+        ConstVal::I64(x) => ctx
+            .i64_type()
+            .const_int(*x as u64, false)
+            .as_basic_value_enum(),
         ConstVal::F32(bits) => ctx
             .f32_type()
             .const_float(f32::from_bits(*bits) as f64)
@@ -249,14 +247,9 @@ fn const_value<'ctx>(
 
 /// inkwell 0.11 has no alias constructor; `LLVMAddAlias2` is stable
 /// across LLVM 19/23 and inkwell re-exports `llvm_sys`.
-fn add_alias(
-    module: &Module,
-    ty: BasicTypeEnum,
-    aliasee: &GlobalValue,
-    name: &str,
-) -> Result<()> {
-    let cname = CString::new(name)
-        .map_err(|_| format!("export name {name:?} contains a NUL byte"))?;
+fn add_alias(module: &Module, ty: BasicTypeEnum, aliasee: &GlobalValue, name: &str) -> Result<()> {
+    let cname =
+        CString::new(name).map_err(|_| format!("export name {name:?} contains a NUL byte"))?;
     let v = unsafe {
         inkwell::llvm_sys::core::LLVMAddAlias2(
             module.as_mut_ptr(),
@@ -272,9 +265,7 @@ fn add_alias(
     Ok(())
 }
 
-fn map_builder<T, E: std::fmt::Display>(
-    r: std::result::Result<T, E>,
-) -> Result<T> {
+fn map_builder<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| e.to_string()).map_err(Into::into)
 }
 
@@ -385,11 +376,7 @@ fn build_module_inner<'ctx>(
             BasicTypeEnum::IntType(t) => t.fn_type(&[t.into()], false),
             _ => unreachable!(),
         };
-        Some(module.add_function(
-            "weblox_memory_grow",
-            ty,
-            Some(Linkage::External),
-        ))
+        Some(module.add_function("weblox_memory_grow", ty, Some(Linkage::External)))
     } else {
         None
     };
@@ -433,7 +420,11 @@ fn build_module_inner<'ctx>(
     // Functions: imports external, defined internal trapping stubs.
     let mut funcs: Vec<FunctionValue<'ctx>> = Vec::with_capacity(plan.func_type_indices.len());
     for imp in &plan.imports {
-        if let PlanImportKind::Func { func_index, type_idx } = imp.kind {
+        if let PlanImportKind::Func {
+            func_index,
+            type_idx,
+        } = imp.kind
+        {
             let symbol = imp.host_symbol();
             reserved.insert(symbol.clone());
             let f = module.add_function(
@@ -471,10 +462,14 @@ fn build_module_inner<'ctx>(
         gv.set_linkage(Linkage::Internal);
         gv.set_constant(true);
         gv.set_alignment(8);
-        gv.set_initializer(&desc_ty.const_named_struct(&[
-            f.as_global_value().as_pointer_value().as_basic_value_enum(),
-            ctx.i32_type().const_int(cid as u64, false).as_basic_value_enum(),
-        ]));
+        gv.set_initializer(
+            &desc_ty.const_named_struct(&[
+                f.as_global_value().as_pointer_value().as_basic_value_enum(),
+                ctx.i32_type()
+                    .const_int(cid as u64, false)
+                    .as_basic_value_enum(),
+            ]),
+        );
         descs.push(gv.as_pointer_value());
     }
 
@@ -614,13 +609,11 @@ fn build_module_inner<'ctx>(
         let setjmp = declare("setjmp", i32_ty.fn_type(&[ptr_ty.into()], false));
         let longjmp = declare(
             "longjmp",
-            ctx.void_type().fn_type(&[ptr_ty.into(), i32_ty.into()], false),
+            ctx.void_type()
+                .fn_type(&[ptr_ty.into(), i32_ty.into()], false),
         );
         let malloc = declare("malloc", ptr_ty.fn_type(&[i64_ty.into()], false));
-        let free = declare(
-            "free",
-            ctx.void_type().fn_type(&[ptr_ty.into()], false),
-        );
+        let free = declare("free", ctx.void_type().fn_type(&[ptr_ty.into()], false));
         let exn_slots = plan
             .tags
             .iter()
@@ -629,7 +622,16 @@ fn build_module_inner<'ctx>(
             .max()
             .unwrap_or(0)
             .max(1);
-        let node_ty = ctx.struct_type(&[ptr_ty.into(), ptr_ty.into()], false);
+        // Handler node: { prev, jmpbuf[256], snap } — one alloca
+        // per try_table site (field indices 0/1/2 in body.rs).
+        let node_ty = ctx.struct_type(
+            &[
+                ptr_ty.into(),
+                ctx.i8_type().array_type(256).into(),
+                ptr_ty.into(),
+            ],
+            false,
+        );
         Some(body::EhCtx {
             head,
             current,
@@ -652,8 +654,8 @@ fn build_module_inner<'ctx>(
         }
         let name = format!("weblox_data{i}");
         reserved.insert(name.clone());
-        let len = u32::try_from(seg.bytes.len())
-            .map_err(|_| format!("data segment {i} exceeds u32"))?;
+        let len =
+            u32::try_from(seg.bytes.len()).map_err(|_| format!("data segment {i} exceeds u32"))?;
         let gv = module.add_global(ctx.i8_type().array_type(len), None, &name);
         gv.set_linkage(Linkage::Internal);
         gv.set_constant(true);
@@ -823,9 +825,7 @@ fn build_module_inner<'ctx>(
         for idx in defined {
             let f = funcs[idx as usize];
             let sig = plan.sig_of_func(idx)?.clone();
-            let body = bodies.and_then(|bs| {
-                bs.get((idx - plan.defined_func_start) as usize)
-            });
+            let body = bodies.and_then(|bs| bs.get((idx - plan.defined_func_start) as usize));
             match body {
                 None => {
                     make_stub(ctx, &builder, f);
@@ -862,13 +862,17 @@ fn build_module_inner<'ctx>(
                                 eprintln!("wasm2llvm: func {idx} failed LLVM verify:");
                                 let _ = f.verify(true);
                             }
-                            *unsupported.entry("translate-error".to_string()).or_insert(0) += 1;
+                            *unsupported
+                                .entry("translate-error".to_string())
+                                .or_insert(0) += 1;
                             make_stub(ctx, &builder, f);
                             stats.stubbed += 1;
                         }
                         Err(e) => {
                             eprintln!("wasm2llvm: func {idx} translate fallback: {e}");
-                            *unsupported.entry("translate-error".to_string()).or_insert(0) += 1;
+                            *unsupported
+                                .entry("translate-error".to_string())
+                                .or_insert(0) += 1;
                             make_stub(ctx, &builder, f);
                             stats.stubbed += 1;
                         }
@@ -904,11 +908,8 @@ fn build_module_inner<'ctx>(
                     .get(export.index as usize)
                     .copied()
                     .ok_or_else(|| format!("exported func {} out of range", export.index))?;
-                let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = f
-                    .get_params()
-                    .iter()
-                    .map(|p| (*p).into())
-                    .collect();
+                let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                    f.get_params().iter().map(|p| (*p).into()).collect();
                 let call = map_builder(builder.build_call(target, &args, ""))?;
                 match call.try_as_basic_value() {
                     ValueKind::Basic(v) => {
@@ -946,7 +947,12 @@ fn build_module_inner<'ctx>(
                     .ok_or_else(|| format!("exported table {} out of range", export.index))?;
                 let gv = &tables[export.index as usize];
                 let capacity = table_ctx.tables[export.index as usize].capacity;
-                add_alias(&module, ptr_ty.array_type(capacity as u32).into(), gv, &export.name)?;
+                add_alias(
+                    &module,
+                    ptr_ty.array_type(capacity as u32).into(),
+                    gv,
+                    &export.name,
+                )?;
             }
             ExternalKind::Tag => {
                 let gv = tags
@@ -980,11 +986,7 @@ fn build_module_inner<'ctx>(
         let loaded = map_builder(builder.build_load(ptr_ty, base.as_pointer_value(), "mem.base"))?;
         let base_ptr = loaded.into_pointer_value();
         let memcpy_ty = ptr_ty.fn_type(
-            &[
-                ptr_ty.into(),
-                ptr_ty.into(),
-                ctx.i64_type().into(),
-            ],
+            &[ptr_ty.into(), ptr_ty.into(), ctx.i64_type().into()],
             false,
         );
         let memcpy = module.add_function("memcpy", memcpy_ty, Some(Linkage::External));
@@ -1022,9 +1024,9 @@ fn build_module_inner<'ctx>(
     }
     map_builder(builder.build_return(None))?;
 
-    module
-        .verify()
-        .map_err(|e| -> Box<dyn Error> { format!("LLVM module failed verification: {e}").into() })?;
+    module.verify().map_err(|e| -> Box<dyn Error> {
+        format!("LLVM module failed verification: {e}").into()
+    })?;
     Ok((module, stats))
 }
 
@@ -1033,7 +1035,8 @@ fn build_module_inner<'ctx>(
 pub fn write_object(module: &Module, triple: &str, opt_level: u32, path: &Path) -> Result<()> {
     Target::initialize_all(&InitializationConfig::default());
     let tt = TargetTriple::create(triple);
-    let target = Target::from_triple(&tt).map_err(|e| -> Box<dyn Error> { format!("bad triple {triple:?}: {e}").into() })?;
+    let target = Target::from_triple(&tt)
+        .map_err(|e| -> Box<dyn Error> { format!("bad triple {triple:?}: {e}").into() })?;
     let level = match opt_level {
         0 => OptimizationLevel::None,
         1 => OptimizationLevel::Less,
@@ -1107,7 +1110,11 @@ pub fn emit_skeleton_file(
         plan.data.len()
     ));
     out.push_str(&format!("elem_segments {}\n", plan.elems.len()));
-    out.push_str(&format!("object {} ({} B)\n", obj_path.display(), obj_bytes));
+    out.push_str(&format!(
+        "object {} ({} B)\n",
+        obj_path.display(),
+        obj_bytes
+    ));
     Ok(out)
 }
 
@@ -1131,8 +1138,7 @@ mod tests {
         let bytes = wat::parse_str(wat).expect("assembles");
         let plan = crate::plan::parse_plan(&bytes).expect("plan");
         let ctx = Context::create();
-        let (module, _stats) =
-            build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
+        let (module, _stats) = build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
         module.print_to_string().to_string()
     }
 
@@ -1208,8 +1214,14 @@ mod tests {
         assert!(ir.contains("ptr @weblox_f1"), "{ir}");
         // table length starts at the initial size; the active
         // elem segment is dropped (length 0)
-        assert!(ir.contains("@weblox_table0_len = internal global i64 2"), "{ir}");
-        assert!(ir.contains("@weblox_elem_len = internal global [1 x i64] zeroinitializer"), "{ir}");
+        assert!(
+            ir.contains("@weblox_table0_len = internal global i64 2"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("@weblox_elem_len = internal global [1 x i64] zeroinitializer"),
+            "{ir}"
+        );
         // init calls the start function ($a = index 0)
         assert!(ir.contains("call i32 @weblox_f0()"), "{ir}");
     }
@@ -1229,13 +1241,10 @@ mod tests {
         let bytes = wat::parse_str(TINY).expect("assembles");
         let plan = crate::plan::parse_plan(&bytes).expect("plan");
         let ctx = Context::create();
-        let (module, stats) =
-            build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
+        let (module, stats) = build_module_with_bodies(&ctx, &plan, &bytes).expect("build");
         assert_eq!(stats.translated, 1, "{stats:?}");
-        let path = std::env::temp_dir().join(format!(
-            "wasm2llvm-emit-test-{}.o",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("wasm2llvm-emit-test-{}.o", std::process::id()));
         write_object(&module, "x86_64-unknown-linux-gnu", 0, &path).expect("object");
         let len = std::fs::metadata(&path).expect("stat").len();
         assert!(len > 0);
