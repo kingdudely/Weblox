@@ -1,12 +1,16 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-09, branch `host-rs-experimental`. **Milestones 0–6 are
-implemented**: `tools/wasm2llvm` (this repo) contains the census +
-signature-manifest tool, the inkwell skeleton emitter,
-numeric/control body translation, checked memory/bulk-memory
-translation, tables + `call_indirect`, the regular SIMD set,
-and atomics described below (bodies using still-unsupported
-operators keep counted trapping stubs).
+Status 2026-12-10, branch `host-rs-experimental`. **Milestones 0–8 are
+implemented, plus chunked parallel emission**: `tools/wasm2llvm`
+(this repo) contains the census + signature-manifest tool, the
+inkwell skeleton emitter, numeric/control body translation,
+checked memory/bulk-memory translation, tables +
+`call_indirect`, the regular SIMD set, atomics, and EH
+described below. **All 156,294 defined bodies of the pinned
+module translate** (gate run `48598793278`: 0 stubbed, emit
+198.65 s chunked); remaining unsupported surface is tail
+calls (0 sites pinned), relaxed SIMD (0 sites), and
+GC/old-EH operators (absent).
 This file records the plan, the source locations and the
 measured facts that bound it, so the work can start without repeating the
 survey. Numbers are measured in this repository unless marked *estimate* or
@@ -531,6 +535,84 @@ EH (milestone 8) is the last stub cause. 54 fixture tests
 under llvm19 (4 new: linked RMW/cmpxchg incl. sub-word
 wrap and return-old, linked wait/notify, 6 linked trap
 cases, IR seq_cst/guard assertions).
+
+## Milestone 8 EH (implemented 2026-12-10)
+
+`try_table`/`throw`/`throw_ref` translate via a libc
+setjmp/longjmp handler stack — no personality routine, no
+C++ runtime, no call-site changes:
+
+- `weblox_eh_head` is a linked stack of handler nodes
+  `{ prev, jmpbuf[256], snap }` (one entry-block alloca per
+  catch-bearing try site; catch-less try_tables are plain
+  blocks). `try_table` snapshots only the operand-stack
+  prefix below the deepest catch target (values above it
+  are discarded by the catch transfer — oracle-measured),
+  registers its node, and calls `setjmp`.
+- `throw` mallocs an exnref object `{tag, nargs, 16-byte
+  slots}`, publishes it in `weblox_eh_current`, and
+  longjmps to the head node. Landing blocks match the tag
+  against the clauses, restore (snapshot prefix below the
+  target label + tag operands [+ exnref for `*_ref`]),
+  pop the registration, free the snapshot, and branch —
+  or pop and longjmp outward, trapping when the stack
+  empties (uncaught).
+- Handler pops (and snapshot frees) run on **every**
+  structured exit: fall-through, `br`, `return`, and
+  `br_if`/`br_table` via per-target trampoline blocks (so
+  fall-through paths keep their handler).
+- Measured shape of the pinned module: 357,414 try_table
+  sites, all single-clause, 99.2% `catch_all(_ref)` — those
+  emit one landing block that setjmp targets directly
+  (no dispatch test, no provably-dead nomatch chain).
+- Allocator calls use `__libc_malloc`/`__libc_free` on
+  Linux/glibc: the pinned module exports wasm
+  `malloc`/`free`, and binding EH allocation to them
+  would be a silent mislink in chunked emission.
+- Semantics oracle: Deno/V8 15 (Node 20 lacks the current
+  proposal): label depth 0 = innermost enclosing block
+  (try_table not counted); below-try values discarded on
+  catch; `throw_ref` of null traps uncatchably. `rethrow`
+  and the old try/catch proposal stay unsupported.
+  Snapshot buffers of frames a longjmp skips are leaked
+  (documented; bounded by exception frequency).
+
+## Chunked emission (implemented 2026-12-10)
+
+Single-module emission of the pinned module died three
+times in CI under memory pressure (exit 143 at ~991 s /
+~2,784 s / ~4,400 s of emit; milestone 6 alone peaked at
+10.5 GiB RSS — see FINDINGS). Emission is now:
+
+- **Skeleton object**: all shared state defined once —
+  memory vars, host-function declarations, 15 globals,
+  descriptors, tables + lengths, tags, data/elem blobs,
+  EH head/current, export wrappers/aliases, `weblox_init`.
+- **Chunk objects**: each declares exactly the shared
+  state its function range references (a per-body scan
+  collects `call`/`ref.func` targets; declarations are
+  deduped per module — a duplicate `add_function` makes
+  LLVM rename the definition `weblox_fX.1` and orphan the
+  plain name) and defines its range for real (real bodies
+  or counted trapping stubs, per-body module verify only
+  in debug/test builds or under `WASM2LLVM_VERIFY=1`).
+- Chunks build in parallel threads (own LLVM context per
+  thread; the skeleton is built first on the main thread),
+  then `ld -r` links skeleton + chunks into the final
+  object. Peak RSS ≈ skeleton + concurrent chunks.
+- The single-module builder remains for fixture tests
+  (JIT/linked harnesses) and `--ir` dumps.
+- `weblox_import_refs` scaffold deleted: it existed only
+  while stubbed bodies might be an import's sole caller;
+  with 0 stubs the CI `nm` gate is subset-based (an
+  import with no call site emits no relocation).
+
+Gate (run `48598793278`, both jobs green): **156,294
+translated, 0 stubbed**, emit 198.65 s, peak RSS
+11,749,548 KiB (4 concurrent chunk threads), linked
+object 1,326,360,024 B, undefined 365, defined 345,830.
+Next lever on object size/IR volume: guard-page elision
+of the explicit memory checks (milestone 9).
 
 ## Work order
 

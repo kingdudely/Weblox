@@ -221,6 +221,11 @@ here if it needs to be visible from the README).
   translate (+8,863), zero translate-errors (run `48367979798`).
   Milestone 6 added the full atomics set: 105,400 bodies
   translate (+9,026), zero translate-errors (run `48376150603`); only EH stubs remain.
+  Milestone 8 added EH (`try_table`/`throw` via a libc
+  setjmp-handler stack): all 156,294 bodies translate, 0
+  stubbed (run `48598793278`), emitted chunked+parallel in
+  198.65 s after single-module emission died three times
+  under memory pressure; guard-page elision is next.
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

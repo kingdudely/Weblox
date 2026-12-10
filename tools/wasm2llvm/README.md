@@ -1,11 +1,13 @@
 # tools/wasm2llvm
 
 Our own direct WebAssembly → LLVM translator for Weblox. Status:
-**milestones 0–6 implemented 2026-12-09**: census/manifest, the
-inkwell skeleton emitter, numeric/control body translation,
-checked memory/bulk-memory translation, tables +
-`call_indirect`, the full regular SIMD set, and atomics
-(bodies with still-unsupported operators keep counted stubs).
+**milestones 0–8 implemented 2026-12-10, plus chunked parallel
+emission**: census/manifest, the inkwell skeleton emitter,
+numeric/control body translation, checked memory/bulk-memory
+translation, tables + `call_indirect`, the full regular SIMD
+set, atomics, and EH. All 156,294 pinned-module bodies
+translate (0 stubbed); remaining unsupported surface is tail
+calls / relaxed SIMD / GC (0 sites pinned each).
 Read `docs/WASM2LLVM.md` (Weblox root) for the full plan and
 `docs/FINDINGS.md` for measured numbers. This file is the entry point
 for humans and other AIs starting here.
@@ -140,9 +142,17 @@ build). Reproduce with
     translated (+9,026), zero `translate-error`, emit
     668.00 s / object 326,795,296 B — see FINDINGS. 54
     fixture tests.
-7. Tail calls.
-8. EH (`try_table`/`throw` → native landing pads; DWARF first, COFF
-   later — stock Wasmer panics on COFF, measured).
+7. Tail calls (still open; 0 sites in the pinned module).
+8. **EH (done).** `try_table`/`throw`/`throw_ref` via a libc
+   setjmp/longjmp handler stack (no personality/C++ runtime);
+   catch_all sites emit a single landing block. Pinned gate:
+   all 156,294 bodies translate, 0 stubbed — see FINDINGS.
+   **Chunked emission (done, inserted before the EH gate):**
+   skeleton object + parallel per-range chunk objects linked
+   with `ld -r`; peak RSS bounded by chunk size × threads
+   instead of module size. Emit 198.65 s (was dying ~46–80
+   min single-module), object 1,326,360,024 B. 58 fixture
+   tests.
 9. Full module at full O3, six triples from Ubuntu, symbol manifests.
 10. Turn harness vs wasm2c's 70–72 µs; targeted wasm-opt pre-pass
     (measured −24% downstream Wasmer compile, run 48323527160)

@@ -10,6 +10,81 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 8 EH + chunked emission: all 156,294 bodies translate; emit 198.65 s / 11.2 GiB RSS / 1.33 GB object (2026-12-10)
+
+Measured in Weblox CI run `48598793278` (both jobs green;
+pinned module sha256 `89741c54...`):
+
+- **Bodies: 156,294 translated (100%), 0 stubbed.** The stub
+  histogram is empty — every defined function on the pinned
+  module now translates for real, EH included. 58 fixture
+  tests under llvm19 (4 EH tests added at milestone 8).
+- **Emission (chunked): 198.65 s wall (`/usr/bin/time -v` on
+  the emit binary), peak RSS 11,749,548 KiB, linked object
+  1,326,360,024 B.** Undefined symbols 365 (348 imports +
+  memcpy/memmove/memset + libm six + setjmp/longjmp/
+  __libc_malloc/__libc_free + 3 atomic host fns, gate
+  allowlist); defined 345,830; link gate PASS. The object
+  is much larger than milestone 6's 326.8 MB because the
+  50,890 previously-stubbed EH functions now have real
+  bodies (guards, allocas, EH dispatch at O0) — guard-page
+  elision is the next lever.
+- **Why chunked:** single-module emission died three times
+  in CI with exit 143 (SIGTERM, no `/usr/bin/time` report):
+  run `48388950577` at ~991 s of emit, run `48554576790`
+  (post-slimming) at ~2,784 s, run `48563866849` at
+  ~4,400 s+ (logs lost, job-log API 404). Milestone 6 alone
+  peaked at 10.5 GiB RSS on the 16 GiB runner; the pattern
+  is consistent with systemd-oomd killing a memory-pressured
+  process (not proven — the last run's logs were lost).
+  Emission is now a skeleton object (all shared state +
+  declarations + export wrappers + `weblox_init`) plus one
+  object per defined-function range (each chunk declares
+  what it references, defines its range), built in parallel
+  threads (own LLVM context each) and linked with `ld -r`.
+  Peak RSS is then bounded by chunk size × thread count,
+  not module size; the first chunked attempt already
+  translated everything in 126.66 s (run `48594992095`,
+  failed only at the final `ld -r`).
+- **EH census measured 2026-12-10** (streaming scan of the
+  pinned module): 357,414 `try_table` sites, every one
+  with exactly one catch clause; kinds: `AllRef` 277,342,
+  `All` 77,082, `OneRef` 1,665, `One` 1,325. **Zero** try
+  regions are syntactically throw-free (all wrap a
+  call/throw), so region elimination cannot help; instead
+  catch_all(_ref)-first sites emit a single landing block
+  (setjmp targets it directly; the old dispatch+nomatch
+  chain was ~5 blocks/site of provably dead code).
+- **Symbol-collision findings:** the pinned module exports
+  wasm `malloc`/`free`; EH allocation therefore calls
+  `__libc_malloc`/`__libc_free` on Linux/glibc (both
+  present in libc.so.6, `__libc_malloc@@GLIBC_2.2.5`
+  measured) instead of binding to the wasm exports, and
+  the chunked skeleton declares no libc EH functions.
+  Two chunking bugs measured en route: declaring the same
+  function twice in one chunk module makes LLVM rename
+  the definition `weblox_fX.1`, orphaning the plain name
+  (52,791 undefined `weblox_f*` in run `48597138350`) —
+  declarations are now deduped per chunk; chunk-local
+  dummy globals must be internal linkage or `ld -r` sees
+  duplicate definitions.
+- **EH semantics oracle** (Deno/V8 15, 2026-12-09; Node 20
+  has only the old EH proposal): catch delivers only the
+  tag operands onto the target label's base stack
+  (below-try values discarded); catch label depth 0 is
+  the innermost enclosing block (try_table not counted,
+  also decoded from the probe binary); cross-function
+  throws land correctly; `catch_ref` + `throw_ref`
+  rethrows the same exnref with payload intact;
+  `throw_ref` of null traps and is not catchable; uncaught
+  exceptions escape as `WebAssembly.Exception`.
+- RSS note: 11.2 GiB at the gate is 4 concurrent chunk
+  threads × per-chunk IR+codegen, plus the skeleton
+  (156k declarations/descriptors + 162,735-entry table
+  initializer). It fits the runner with headroom to
+  spare; guard elision should reduce per-chunk IR
+  substantially.
+
 ### wasm2llvm milestone 6: full atomics set; 105,400 bodies translate; emit 668 s / 10.5 GiB RSS / 326.8 MB object (2026-12-09)
 
 Measured in Weblox CI run `48376150603` (both jobs green;
