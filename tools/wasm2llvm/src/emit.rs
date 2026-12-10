@@ -1250,12 +1250,22 @@ fn build_chunk_module<'ctx>(
             import_symbols.insert(func_index, imp.host_symbol());
         }
     }
+    // Declare each function at most once per chunk module: a
+    // second add_function with the same name gets auto-renamed
+    // (weblox_fX.1) by LLVM, orphaning the real definition
+    // under the wrong name at link time (measured: 52,791
+    // undefined weblox_f* in the pinned gate when a function
+    // was both call-referenced and in-range).
+    let mut declared: HashSet<u32> = HashSet::new();
     let mut declare_func = |idx: u32, defined: bool| -> Result<()> {
+        let _ = defined;
+        if !declared.insert(idx) {
+            return Ok(());
+        }
         let name = match import_symbols.get(&idx) {
             Some(sym) => sym.clone(),
             None => format!("weblox_f{idx}"),
         };
-        let _ = defined;
         let f = module.add_function(
             &name,
             wasm_func_type(ctx, plan.sig_of_func(idx)?),
