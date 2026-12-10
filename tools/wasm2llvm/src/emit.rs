@@ -1324,7 +1324,7 @@ fn build_chunk_module<'ctx>(
             if seg.bytes.is_empty() {
                 let d = *dummy.get_or_insert_with(|| {
                     let gv = module.add_global(ctx.i8_type(), None, "weblox_chunk_data_empty");
-                    gv.set_linkage(Linkage::External);
+                    gv.set_linkage(Linkage::Internal);
                     gv.set_constant(true);
                     gv.set_initializer(&ctx.i8_type().const_zero());
                     gv.as_pointer_value()
@@ -1369,7 +1369,7 @@ fn build_chunk_module<'ctx>(
                 let d = *dummy.get_or_insert_with(|| {
                     let gv =
                         module.add_global(ptr_ty.array_type(1), None, "weblox_chunk_elem_empty");
-                    gv.set_linkage(Linkage::External);
+                    gv.set_linkage(Linkage::Internal);
                     gv.set_constant(true);
                     gv.set_initializer(&ptr_ty.const_array(&[ptr_ty.const_null()]));
                     gv.as_pointer_value()
