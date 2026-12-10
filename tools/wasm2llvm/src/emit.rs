@@ -39,6 +39,21 @@
 //! unchanged. Bounds checks read the len variable, so no call is
 //! needed per access.
 //!
+//! Guard-page elision (memory32 only): per-access bounds
+//! checks are omitted for scalar/atomic accesses when
+//! the memory is memory32 (SIMD memory ops keep theirs —
+//! measured backend narrowing of v128 loads feeding lane
+//! extracts would otherwise silently succeed on
+//! partially-OOB accesses). The host contract then requires
+//! `weblox_memory_base` to point at a reservation covering
+//! the full 4 GiB address space with PROT_NONE guard pages
+//! after it, so out-of-bounds accesses fault (SIGSEGV)
+//! instead of trapping via `llvm.trap`. Bulk operators
+//! (`memory.copy/fill/init`) keep explicit checks, atomic
+//! alignment guards stay, and memory64 keeps all checks
+//! (no feasible reservation). `weblox_memory_len` is still
+//! maintained for `memory.size` and the bulk checks.
+//!
 //! Host atomic contract (milestone 6): `memory.atomic.wait32/
 //! wait64/notify` forward to host functions (address is always
 //! `u64` — the engine has already bounds/alignment-checked the
@@ -329,6 +344,12 @@ where
 /// and chunk modules, which declare everything). Declarations
 /// only — a module whose bodies never grow/wait emits no
 /// relocation for them.
+/// Guard-page elision applies to memory32 only (a 4 GiB
+/// reservation + guard pages is impossible for memory64).
+fn elide_bounds_for(plan: &Plan) -> bool {
+    plan.memory.as_ref().is_some_and(|m| !m.ty.memory64)
+}
+
 fn declare_host_mem_fns<'ctx>(
     ctx: &'ctx Context,
     module: &Module<'ctx>,
@@ -879,6 +900,7 @@ fn build_skeleton<'ctx>(
         atomic_notify: mem_atomic_notify,
         atomic_wait32: mem_atomic_wait32,
         atomic_wait64: mem_atomic_wait64,
+        elide_bounds: elide_bounds_for(plan),
     };
 
     // Exports: wrappers for functions, aliases for everything else.
@@ -1410,6 +1432,7 @@ fn build_chunk_module<'ctx>(
         atomic_notify: mem_atomic_notify,
         atomic_wait32: mem_atomic_wait32,
         atomic_wait64: mem_atomic_wait64,
+        elide_bounds: elide_bounds_for(plan),
     };
 
     // EH state declarations (defined by the skeleton).

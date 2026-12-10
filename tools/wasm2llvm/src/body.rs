@@ -1027,6 +1027,16 @@ pub struct MemoryCtx<'ctx> {
     pub atomic_notify: Option<FunctionValue<'ctx>>,
     pub atomic_wait32: Option<FunctionValue<'ctx>>,
     pub atomic_wait64: Option<FunctionValue<'ctx>>,
+    /// Guard-page elision (memory32 only): when true, scalar /
+    /// atomic *bounds* checks are omitted entirely (SIMD memory
+    /// ops keep theirs — backends may narrow vector accesses) —
+    /// the host contract is that `weblox_memory_base` points
+    /// at a reservation covering the whole memory32 address
+    /// space with PROT_NONE guard pages after it, so an
+    /// out-of-bounds access faults instead of trapping via
+    /// `llvm.trap`. Alignment guards (atomics) and bulk-op
+    /// range checks stay explicit regardless.
+    pub elide_bounds: bool,
 }
 
 /// One table's engine state: the descriptor-pointer array (sized
@@ -2712,6 +2722,17 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         self.guard_range_limit(eff, len, limit)
     }
 
+    /// Bounds guard unless elided by the guard-page contract
+    /// (see `MemoryCtx::elide_bounds`). Used for per-access
+    /// scalar/SIMD/atomic checks; bulk operators always check.
+    fn guard_range_maybe(&mut self, eff: IntValue<'ctx>, len: IntValue<'ctx>) -> TxResult<()> {
+        if self.mem.elide_bounds {
+            Ok(())
+        } else {
+            self.guard_range(eff, len)
+        }
+    }
+
     fn mem_ptr(&mut self, eff: IntValue<'ctx>) -> TxResult<PointerValue<'ctx>> {
         let base_g = self
             .mem
@@ -2759,7 +2780,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
             _ => return Err(format!("load dest {dest:?} width {bytes}")),
         };
         let eff = self.effective_addr(memarg)?;
-        self.guard_range(eff, self.ctx.i64_type().const_int(bytes, false))?;
+        self.guard_range_maybe(eff, self.ctx.i64_type().const_int(bytes, false))?;
         let ptr = self.mem_ptr(eff)?;
         let loaded = Self::map(self.builder.build_load(access_ty, ptr, "mem.load"))?;
         // Wasm accesses may be unaligned whatever the memarg hint.
@@ -2793,7 +2814,7 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
     fn do_store(&mut self, memarg: &MemArg, bytes: u64) -> TxResult<()> {
         let value = self.pop_val()?;
         let eff = self.effective_addr(memarg)?;
-        self.guard_range(eff, self.ctx.i64_type().const_int(bytes, false))?;
+        self.guard_range_maybe(eff, self.ctx.i64_type().const_int(bytes, false))?;
         let ptr = self.mem_ptr(eff)?;
         let stored = match value {
             BasicValueEnum::IntValue(v) if (v.get_type().get_bit_width() as u64) > bytes * 8 => {
@@ -2960,7 +2981,9 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
     }
 
     fn guard_range_align(&mut self, eff: IntValue<'ctx>, bytes: u64) -> TxResult<()> {
-        self.guard_range(eff, self.ctx.i64_type().const_int(bytes, false))?;
+        // Bounds part elides under the guard-page contract;
+        // the alignment trap is architectural and stays.
+        self.guard_range_maybe(eff, self.ctx.i64_type().const_int(bytes, false))?;
         self.guard_align(eff, bytes)
     }
 
@@ -4703,6 +4726,12 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         bytes: u64,
     ) -> TxResult<BasicValueEnum<'ctx>> {
         let eff = self.effective_addr(memarg)?;
+        // SIMD accesses keep explicit checks even under elision:
+        // the backend may narrow a v128 load feeding a lane
+        // extract to a single byte (measured), which would
+        // silently succeed on a partially-OOB access that must
+        // trap. Scalar full-width loads cannot narrow below
+        // their access width at O0.
         self.guard_range(eff, self.ctx.i64_type().const_int(bytes, false))?;
         let ptr = self.mem_ptr(eff)?;
         let loaded = Self::map(self.builder.build_load(ty, ptr, "mem.load"))?;
@@ -6601,7 +6630,9 @@ mod tests {
     }
 
     /// `run_linked` without the success assertion, for trap tests
-    /// (the driver must die by an `llvm.trap` signal).
+    /// (the driver must die by a trap/fault signal — `llvm.trap`
+    /// for checked paths, SIGSEGV on the guard page for elided
+    /// memory32 accesses).
     fn run_linked_inner(
         wat: &str,
         memory64: bool,
@@ -6636,7 +6667,7 @@ mod tests {
         // (timeout 0, or value already different). Notify wakes
         // nobody (no waiters exist in the harness).
         let driver = format!(
-            "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\
+            "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n\
              extern void *weblox_memory_base;\nextern uint64_t weblox_memory_len;\n\
              {addr_ty} weblox_memory_grow({addr_ty} d) {{ (void)d; return -1; }}\n\
              void weblox_init(void);\n\
@@ -6646,7 +6677,10 @@ mod tests {
              int32_t weblox_mem_atomic_wait64(uint64_t addr, int64_t expected, int64_t timeout) {{ (void)timeout; uint64_t cur; memcpy(&cur, mem + addr, 8); return cur != (uint64_t)expected ? 1 : 2; }}\n\
              {decls}\n\
              int main(void) {{\n\
-               mem = calloc(1, 65536);\n\
+               /* Guard-page reservation (elision contract): 4 GiB PROT_NONE + one RW page; OOB accesses fault. */\n\
+               mem = mmap(NULL, (size_t)4*1024*1024*1024 + 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);\n\
+               if (mem == MAP_FAILED) {{ perror(\"mmap\"); return 1; }}\n\
+               mprotect(mem, 65536, PROT_READ | PROT_WRITE);\n\
                weblox_memory_base = mem;\n\
                weblox_memory_len = 65536;\n\
                weblox_init();\n\
@@ -8106,8 +8140,9 @@ mod tests {
         assert!(ir.contains("seq_cst"), "{ir}");
         // natural alignment claimed on the atomic load/store
         assert!(ir.contains("align 4"), "{ir}");
-        // bounds guard + alignment guard trap blocks
-        assert!(ir.contains("mem.trap"), "{ir}");
+        // Memory32 + guard-page elision: bounds guard gone,
+        // alignment guard trap block remains.
+        assert!(!ir.contains("mem.trap"), "{ir}");
         assert!(ir.contains("atomic.trap"), "{ir}");
         // wait forwards to the host contract
         assert!(
