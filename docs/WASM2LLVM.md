@@ -1,6 +1,6 @@
 # wasm2llvm: an engine that links like a normal object
 
-Status 2026-12-10, branch `host-rs-experimental`. **Milestones 0–8 are
+Status 2026-12-10, branch `host-rs-experimental`. **Milestones 0–9 (step 1) are
 implemented, plus chunked parallel emission**: `tools/wasm2llvm`
 (this repo) contains the census + signature-manifest tool, the
 inkwell skeleton emitter, numeric/control body translation,
@@ -625,6 +625,37 @@ check for memory64. Emit fell to 117.62 s, peak RSS
 6,603,800 KiB, object 797,533,256 B. Elision soundness
 at O3 (load narrowing/splitting) must be re-audited in
 milestone 9.
+
+## Milestone 9 step 1: optimization pipelines + six triples (2026-12-10)
+
+- `--opt-level 1|2` runs curated new-PM pipelines per chunk
+  (mem2reg, early-cse, SCCP, simplifycfg, reassociate,
+  DCE/DSE, tailcallelim) plus matching codegen level;
+  level 3 is `default<O3>`. InstCombine is excluded from
+  the curated strings — it aborts on pinned chunk
+  functions at any iteration cap (measured twice). The
+  O2 pinned emit measures 1,249.06 s / 6,142,288 KiB RSS /
+  355,919,128 B object (run `48632795138`): 10.6× O0 emit
+  time (SelectionDAG dominates) for a 55% smaller object.
+  It runs as its own CI job (`llvm19-o2` in
+  `wasm2llvm-heavy.yml`, manual/nightly only — not on the
+  per-push path); the gate job (O0) verdict is ~5 min.
+  O2 correctness is
+  fixture-proven (EH across mem2reg/setjmp boundaries;
+  elision OOB faults still fault at O2).
+- Six-triple emission (linux ×2, windows ×2, macos ×2)
+  is green in CI: ELF targets link relocatable via
+  `ld.lld -r`; Mach-O/COFF have no relocatable linker on
+  the Linux runner (measured: `ld64.lld -r`
+  unimplemented in LLVM 19, `lld-link` has no `-r`), so
+  those emit `<obj>.chunks/` object sets for the final
+  host link. EH allocator names key off the target
+  triple (`__libc_malloc`/`__libc_free` on Linux only).
+- Remaining for milestone 9/10: full `default<O3>` cost/
+  benefit once the turn harness can measure runtime, LTO
+  strategy across chunk boundaries, real host integration
+  (memory reservation, grow, atomic parking), and the
+  turn-cost comparison vs wasm2c.
 
 ## Work order
 

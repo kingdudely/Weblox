@@ -10,6 +10,59 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 7 tail calls + milestone 9 step 1 (O2 pipelines, six triples): O2 object 355.9 MB at 1249 s emit (2026-12-10)
+
+Measured in Weblox CI run `48632795138` (all jobs green;
+pinned module sha256 `89741c54...`):
+
+- **O2 pinned emit: 1,249.06 s wall, peak RSS 6,142,288
+  KiB, object 355,919,128 B** (vs O0 chunked elided emit
+  117.62 s / 6,603,800 KiB / 797,533,256 B): the curated
+  pipeline + O2 codegen shrinks the object 55% but costs
+  10.6× the emit time — SelectionDAG O2 codegen over
+  156k functions dominates, not the IR passes. The O2
+  emit therefore runs as its own CI job (`llvm19-o2` in
+  `wasm2llvm-heavy.yml`, manual/nightly only — NOT on the
+  per-push path, after the user flagged per-push iteration
+  time as unacceptable); the gate job verdict is ~5 min.
+  Undefined set identical (365), link gate PASS.
+- **Pipeline cost findings:** `default<O2>` exceeded 30
+  min (run `48606669368`, cancelled); curated pipeline
+  with GVN/SROA exceeded 32 min (run `48615918224`,
+  cancelled); raw `instcombine` in a function pipeline
+  string *aborts the process* on pinned chunk functions
+  ("Instruction Combining did not reach a fixpoint" at
+  iteration caps 1/2/3 — runs `48613777749`,
+  `48623139708`), so the shipped L1/L2 pipelines are
+  mem2reg/early-cse/SCCP/simplifycfg/reassociate/DCE/DSE/
+  tailcallelim with no instcombine. Level 3 = `default<O3>`
+  kept for experiments only.
+- **Six triples emit green** (all six jobs, 156,294
+  translated each): linux-x64/arm64 link relocatable via
+  `ld.lld -r` (any-arch ELF, measured locally for
+  aarch64); Mach-O (`ld64.lld -r` unimplemented in LLVM
+  19) and COFF (`lld-link` has no `-r`, measured) emit
+  chunk objects into `<obj>.chunks/` for the final host
+  link to consume. Audit allowlists per platform:
+  `__libc_malloc/__libc_free` (linux), `__chkstk`/
+  `_fltused` (windows), `bzero` (darwin memset lowering).
+  Duplicate-declaration bug also measured here: declaring
+  a function twice in one chunk module makes LLVM rename
+  the definition `weblox_fX.1` (52,791 undefined in run
+  `48597138350`) — declarations are deduped per chunk.
+- **Milestone 7 (tail calls)** implemented and
+  fixture-proven (0 sites pinned): `return_call`,
+  `return_call_indirect`, `call_ref`, `return_call_ref`
+  with EH pops sequenced before the call; a throwing tail
+  callee correctly escapes past the departed frame's
+  handlers (linked trap test). True frame recycling
+  awaits TRE/sibcall at O2+.
+- Elision re-audit at O2: partially-OOB scalar loads
+  still fault and in-bounds edge loads read correctly
+  under the curated pipeline (linked fixture); SIMD
+  checks remain explicit (backend narrowing, previous
+  entry). 62 fixture tests under llvm19.
+
 ### wasm2llvm guard-page elision (memory32): emit 117.62 s / 6.3 GiB RSS / 797.5 MB object (2026-12-10)
 
 Measured in Weblox CI run `48600939803` (both jobs green;

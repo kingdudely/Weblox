@@ -1,0 +1,189 @@
+name: wasm2llvm-heavy
+
+# Slow pinned-module jobs (O2 emit ~20 min; six-triple emit),
+# deliberately NOT on the per-push path: iteration speed on push
+# is the llvm19-gate job in wasm2llvm-emit.yml (~5 min verdict).
+# Run manually (workflow_dispatch) or weekly. The O2 pipeline
+# and per-triple link strategies are still exercised here so
+# regressions surface at most a week later (or on demand).
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  llvm19-o2:
+    name: pinned emit at O2
+    runs-on: ubuntu-24.04
+    # Separate job (parallel with the gate): O2 codegen of the
+    # pinned module takes tens of minutes (measured >30 min
+    # in runs 48606669368/48615918224/48625185461 before the
+    # pipeline trim) and must not block the fast gate verdict.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 19 + LLD
+        run: |
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main"             | sudo tee /etc/apt/sources.list.d/llvm-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-19-dev clang-19 lld-19
+          /usr/lib/llvm-19/bin/llvm-config --version
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch pinned module
+        shell: bash
+        run: |
+          set -euo pipefail
+          . deps/pins.env
+          url="https://setup.rbxcdn.com/webclient/${WASM_VERSION}/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
+          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
+          test "$got" = "$WASM_SHA256"
+
+      - name: Emit pinned module at O2, verify symbols + link
+        shell: bash
+        env:
+          LLVM_SYS_191_PREFIX: /usr/lib/llvm-19
+          WASM2LLVM_PROGRESS: "1"
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path tools/wasm2llvm/Cargo.toml --features llvm19
+          bin=tools/wasm2llvm/target/release/wasm2llvm
+          /usr/bin/time -v "$bin" emit "$RUNNER_TEMP/WebClient.wasm" skeleton-o2.o --opt-level 2 > emit-o2-stats.txt 2> emit-o2-time.txt || { tail -40 emit-o2-time.txt; exit 1; }
+          cat emit-o2-stats.txt
+          grep -E "Elapsed|Maximum resident" emit-o2-time.txt || true
+          grep -E "^defined_funcs_translated 156294$" emit-o2-stats.txt
+          grep -E "^defined_funcs_stubbed 0$" emit-o2-stats.txt
+          "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
+          python3 - <<'PY'
+          import re, sys
+          expected = set()
+          for line in open("manifest.txt"):
+              m = re.match(r"import func .* symbol=(\S+)", line)
+              if m: expected.add(m.group(1))
+          import subprocess
+          undef = {line.split()[-1] for line in subprocess.run(["nm", "-u", "skeleton-o2.o"], capture_output=True, text=True).stdout.splitlines() if line.split()}
+          allowed = {"memcpy", "memmove", "memset", "ceil", "ceilf", "floor",
+                     "floorf", "trunc", "truncf", "rint", "rintf",
+                     "weblox_memory_grow", "weblox_mem_atomic_notify",
+                     "weblox_mem_atomic_wait32", "weblox_mem_atomic_wait64",
+                     "setjmp", "longjmp", "__libc_malloc", "__libc_free"}
+          extra = undef - expected - allowed
+          print(f"O2 object undefined: {len(undef)}")
+          if extra:
+              print(f"unexpected undefined symbols: {', '.join(sorted(extra)[:20])}")
+          print("O2 GATE", "PASS" if not extra else "FAIL")
+          sys.exit(0 if not extra else 1)
+          PY
+          "$bin" stub-host "$RUNNER_TEMP/WebClient.wasm" stub-host.c
+          cc -O0 -o link-gate-o2 stub-host.c skeleton-o2.o -lm
+          ./link-gate-o2
+          echo "O2 link gate: executable built and ran (exit 0)"
+
+  llvm19-six-triples:
+    name: six-triple emission
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: x86_64-pc-linux-gnu
+          - triple: aarch64-unknown-linux-gnu
+          - triple: x86_64-pc-windows-msvc
+          - triple: aarch64-pc-windows-msvc
+          - triple: x86_64-apple-darwin
+          - triple: arm64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 19 + LLD
+        run: |
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-19-dev clang-19 lld-19
+          /usr/lib/llvm-19/bin/llvm-config --version
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch pinned module
+        shell: bash
+        run: |
+          set -euo pipefail
+          . deps/pins.env
+          url="https://setup.rbxcdn.com/webclient/${WASM_VERSION}/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
+          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
+          test "$got" = "$WASM_SHA256"
+
+      - name: Emit pinned module for ${{ matrix.triple }}
+        shell: bash
+        env:
+          LLVM_SYS_191_PREFIX: /usr/lib/llvm-19
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path tools/wasm2llvm/Cargo.toml --features llvm19
+          bin=tools/wasm2llvm/target/release/wasm2llvm
+          "$bin" emit "$RUNNER_TEMP/WebClient.wasm" "out-$TRIPLE.o" --triple "$TRIPLE" > "stats-$TRIPLE.txt"
+          cat "stats-$TRIPLE.txt"
+          grep -E "^defined_funcs_translated 156294$" "stats-$TRIPLE.txt"
+          grep -E "^defined_funcs_stubbed 0$" "stats-$TRIPLE.txt"
+          "$bin" manifest "$RUNNER_TEMP/WebClient.wasm" > manifest.txt
+          python3 - <<'PY'
+          import glob, os, re, subprocess, sys
+          triple = os.environ["TRIPLE"]
+          objs = [f"out-{triple}.o"] + sorted(glob.glob(f"out-{triple}.o.chunks/*.o"))
+          nm = "/usr/lib/llvm-19/bin/llvm-nm"
+          def symbols(args):
+              out = set()
+              for o in objs:
+                  r = subprocess.run([nm] + args + [o], capture_output=True, text=True)
+                  if r.returncode != 0:
+                      print(f"llvm-nm failed on {o}: {r.stderr}"); sys.exit(1)
+                  for line in r.stdout.splitlines():
+                      parts = line.split()
+                      if not parts: continue
+                      sym = parts[-1]
+                      if triple.endswith("darwin") and sym.startswith("_"):
+                          sym = sym[1:]  # Mach-O leading underscore
+                      out.add(sym)
+              return out
+          undef = symbols(["--undefined-only"])
+          defined = symbols(["--defined-only"])
+          expected = set()
+          for line in open("manifest.txt"):
+              m = re.match(r"import func .* symbol=(\S+)", line)
+              if m: expected.add(m.group(1))
+          allowed = {"memcpy", "memmove", "memset", "ceil", "ceilf", "floor",
+                     "floorf", "trunc", "truncf", "rint", "rintf",
+                     "weblox_memory_grow", "weblox_mem_atomic_notify",
+                     "weblox_mem_atomic_wait32", "weblox_mem_atomic_wait64",
+                     "setjmp", "longjmp", "malloc", "free"}
+          if "linux" in triple:
+              allowed |= {"__libc_malloc", "__libc_free"}
+          if "windows" in triple:
+              allowed |= {"__chkstk", "_fltused"}
+          if triple.endswith("darwin"):
+              allowed |= {"bzero"}
+          # Cross-object references (weblox_data*/weblox_f* defined
+          # in skeleton/other chunks) are not unresolved.
+          undef -= defined
+          extra = undef - expected - allowed
+          print(f"{triple}: objects={len(objs)} undefined={len(undef)} defined={len(defined)}")
+          ok = not extra and "weblox_init" in defined and "weblox_memory_base" in defined
+          if extra:
+              print(f"unexpected undefined symbols: {', '.join(sorted(extra)[:20])}")
+          print("TRIPLE GATE", "PASS" if ok else "FAIL")
+          sys.exit(0 if ok else 1)
+          PY
+

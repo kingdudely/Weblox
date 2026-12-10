@@ -227,7 +227,10 @@ here if it needs to be visible from the README).
   198.65 s after single-module emission died three times
   under memory pressure. Guard-page elision (memory32)
   followed: emit 117.62 s, RSS 6.3 GiB, object 797.5 MB
-  (run `48600939803`).
+  (run `48600939803`). Milestone 7 tail calls and
+  milestone 9 step 1 followed: curated O2 pipelines
+  (object 355.9 MB at 1,249 s emit, own CI job) and
+  six-triple emission all green (run `48632795138`).
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which
