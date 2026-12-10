@@ -1651,29 +1651,33 @@ fn link_relocatable(
 ) -> Result<()> {
     let mut inputs: Vec<PathBuf> = vec![skel_obj.to_path_buf()];
     inputs.extend(chunk_objs.iter().cloned());
-    let try_link = |prog: &str| -> std::io::Result<std::process::Output> {
+    // Candidate linkers in order (lld-19 apt package registers
+    // ld.lld-19 and /usr/lib/llvm-19/bin/ld.lld, not always a
+    // plain `ld.lld` on PATH — measured on the CI runner).
+    let mut cmd = std::process::Command::new("ld.lld");
+    let mut last_err = String::new();
+    for prog in ["ld.lld", "ld.lld-19", "/usr/lib/llvm-19/bin/ld.lld", "ld"] {
         let mut cmd = std::process::Command::new(prog);
         cmd.arg("-r").arg("-o").arg(obj_path);
         for i in &inputs {
             cmd.arg(i);
         }
-        cmd.output()
-    };
-    let out = match try_link("ld.lld") {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => try_link("ld")
-            .map_err(|e| -> Box<dyn Error> { format!("cannot run ld.lld or ld: {e}").into() })?,
-        Err(e) => return Err(format!("cannot run ld.lld: {e}").into()),
-    };
-    if !out.status.success() {
-        return Err(format!(
-            "relocatable link failed for {triple} ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
+        match cmd.output() {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                last_err = format!(
+                    "{prog} relocatable link failed for {triple} ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            Err(e) => {
+                last_err = format!("cannot run {prog}: {e}");
+                continue;
+            }
+        }
     }
-    Ok(())
+    Err(last_err.into())
 }
 
 /// Chunked emission: skeleton object + parallel chunk objects
@@ -1856,8 +1860,8 @@ fn run_ir_pipeline(module: &Module, machine: &TargetMachine, opt_level: u32) -> 
     // and tail-call elimination for return_call. Level 3
     // maps to default<O3> explicitly for experiments.
     let passes = match opt_level {
-        1 => "function(mem2reg,sroa,early-cse,instcombine,simplifycfg,adce,tailcallelim)",
-        2 => "function(mem2reg,sroa,early-cse,sccp,instcombine,simplifycfg,gvn,reassociate,adce,dse,tailcallelim)",
+        1 => "function(mem2reg,sroa,early-cse,instcombine<max-iterations=3>,simplifycfg,adce,tailcallelim)",
+        2 => "function(mem2reg,sroa,early-cse,sccp,instcombine<max-iterations=3>,simplifycfg,gvn,reassociate,adce,dse,tailcallelim)",
         3 => "default<O3>",
         _ => return Ok(()),
     };

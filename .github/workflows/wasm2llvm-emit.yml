@@ -308,6 +308,13 @@ jobs:
                      "setjmp", "longjmp", "malloc", "free"}
           if "linux" in triple:
               allowed |= {"__libc_malloc", "__libc_free"}
+          if "windows" in triple:
+              allowed |= {"__chkstk", "_fltused"}
+          if triple.endswith("darwin"):
+              allowed |= {"bzero"}
+          # Cross-object references (weblox_data*/weblox_f* defined
+          # in skeleton/other chunks) are not unresolved.
+          undef -= defined
           extra = undef - expected - allowed
           print(f"{triple}: objects={len(objs)} undefined={len(undef)} defined={len(defined)}")
           ok = not extra and "weblox_init" in defined and "weblox_memory_base" in defined
