@@ -8355,7 +8355,10 @@ mod tests {
         assert_eq!(stats.stubbed, 0, "{stats:?}");
         assert!(ir.contains("@setjmp"), "{ir}");
         assert!(ir.contains("@longjmp"), "{ir}");
-        assert!(ir.contains("@malloc"), "{ir}");
+        assert!(
+            ir.contains("@__libc_malloc") || ir.contains("declare ptr @malloc("),
+            "{ir}"
+        );
         assert!(ir.contains("eh.dispatch"), "{ir}");
         assert!(ir.contains("eh.land"), "{ir}");
     }

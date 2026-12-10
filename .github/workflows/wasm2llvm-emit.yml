@@ -159,7 +159,7 @@ jobs:
                            "weblox_mem_atomic_notify",
                            "weblox_mem_atomic_wait32",
                            "weblox_mem_atomic_wait64",
-                           "setjmp", "longjmp", "malloc", "free"}
+                           "setjmp", "longjmp", "__libc_malloc", "__libc_free"}
           missing = expected - undef
           extra = undef - expected - allowed_extra
           # Chunked emission dropped the weblox_import_refs

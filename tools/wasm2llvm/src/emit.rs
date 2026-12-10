@@ -384,6 +384,22 @@ fn eh_exn_slots(plan: &Plan) -> u32 {
         .max(1)
 }
 
+/// Allocator symbol names for EH exnref/snapshot allocation.
+/// Wasm modules commonly *export* `malloc`/`free` (the pinned
+/// module does), so on Linux/glibc we call `__libc_malloc`/
+/// `__libc_free` instead — same allocator, no symbol collision
+/// and no accidental binding of EH code to the wasm-exported
+/// malloc. Off Linux this falls back to plain names (a module
+/// exporting malloc there would collide — revisit with the
+/// six-triple work).
+fn eh_alloc_names() -> (&'static str, &'static str) {
+    if cfg!(target_os = "linux") {
+        ("__libc_malloc", "__libc_free")
+    } else {
+        ("malloc", "free")
+    }
+}
+
 /// Per-function LLVM verify runs in debug/test builds and when
 /// WASM2LLVM_VERIFY is set; release emission skips it (the
 /// module-level verify in the single-module path and per-chunk
@@ -412,7 +428,11 @@ struct Skeleton<'ctx> {
     eh_ctx: Option<body::EhCtx<'ctx>>,
 }
 
-fn build_skeleton<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Skeleton<'ctx>> {
+fn build_skeleton<'ctx>(
+    ctx: &'ctx Context,
+    plan: &Plan,
+    with_libc: bool,
+) -> Result<Skeleton<'ctx>> {
     let module = ctx.create_module("weblox");
     let ptr_ty = ctx.ptr_type(addr0());
     let builder = ctx.create_builder();
@@ -641,21 +661,53 @@ fn build_skeleton<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Skeleton<'ctx
         current.set_initializer(&ptr_ty.const_null());
         let i32_ty = ctx.i32_type();
         let i64_ty = ctx.i64_type();
-        let mut declare = |name: &str, ty: inkwell::types::FunctionType<'ctx>| {
-            reserved.insert(name.to_string());
-            match module.get_function(name) {
-                Some(f) => f,
-                None => module.add_function(name, ty, Some(Linkage::External)),
-            }
+        let (alloc_name, free_name) = eh_alloc_names();
+        // The skeleton module itself emits no EH code in chunked
+        // mode (bodies live in chunk modules, which declare the
+        // real libc functions) — there, never-called internal
+        // stubs keep the skeleton free of libc name collisions
+        // with wasm exports (the pinned module exports
+        // `malloc`/`free`). Single-module builds declare the
+        // real functions (and reserve their names).
+        let (setjmp, longjmp, malloc, free) = if with_libc {
+            let mut declare = |name: &str, ty: inkwell::types::FunctionType<'ctx>| {
+                reserved.insert(name.to_string());
+                match module.get_function(name) {
+                    Some(f) => f,
+                    None => module.add_function(name, ty, Some(Linkage::External)),
+                }
+            };
+            (
+                declare("setjmp", i32_ty.fn_type(&[ptr_ty.into()], false)),
+                declare(
+                    "longjmp",
+                    ctx.void_type()
+                        .fn_type(&[ptr_ty.into(), i32_ty.into()], false),
+                ),
+                declare(alloc_name, ptr_ty.fn_type(&[i64_ty.into()], false)),
+                declare(free_name, ctx.void_type().fn_type(&[ptr_ty.into()], false)),
+            )
+        } else {
+            let stub = |name: &str, ty: inkwell::types::FunctionType<'ctx>| {
+                let f = module.add_function(name, ty, Some(Linkage::External));
+                builder.position_at_end(ctx.append_basic_block(f, "entry"));
+                let _ = builder.build_unreachable();
+                f
+            };
+            (
+                stub("weblox_eh_setjmp", i32_ty.fn_type(&[ptr_ty.into()], false)),
+                stub(
+                    "weblox_eh_longjmp",
+                    ctx.void_type()
+                        .fn_type(&[ptr_ty.into(), i32_ty.into()], false),
+                ),
+                stub("weblox_eh_malloc", ptr_ty.fn_type(&[i64_ty.into()], false)),
+                stub(
+                    "weblox_eh_free",
+                    ctx.void_type().fn_type(&[ptr_ty.into()], false),
+                ),
+            )
         };
-        let setjmp = declare("setjmp", i32_ty.fn_type(&[ptr_ty.into()], false));
-        let longjmp = declare(
-            "longjmp",
-            ctx.void_type()
-                .fn_type(&[ptr_ty.into(), i32_ty.into()], false),
-        );
-        let malloc = declare("malloc", ptr_ty.fn_type(&[i64_ty.into()], false));
-        let free = declare("free", ctx.void_type().fn_type(&[ptr_ty.into()], false));
         let exn_slots = eh_exn_slots(plan);
         // Handler node: { prev, jmpbuf[256], snap } — one alloca
         // per try_table site (field indices 0/1/2 in body.rs).
@@ -984,7 +1036,7 @@ fn build_module_inner<'ctx>(
     plan: &Plan,
     bodies: Option<&[FunctionBody<'_>]>,
 ) -> Result<(Module<'ctx>, BuildStats)> {
-    let skel = build_skeleton(ctx, plan)?;
+    let skel = build_skeleton(ctx, plan, true)?;
     let builder = ctx.create_builder();
     // Defined function bodies (milestones 2–4): translate supported
     // bodies for real; unsupported ones keep a trapping stub and
@@ -1381,12 +1433,12 @@ fn build_chunk_module<'ctx>(
                 Some(Linkage::External),
             ),
             malloc: module.add_function(
-                "malloc",
+                eh_alloc_names().0,
                 ptr_ty.fn_type(&[i64_ty.into()], false),
                 Some(Linkage::External),
             ),
             free: module.add_function(
-                "free",
+                eh_alloc_names().1,
                 ctx.void_type().fn_type(&[ptr_ty.into()], false),
                 Some(Linkage::External),
             ),
@@ -1568,7 +1620,7 @@ fn emit_chunked_inner(
     let skel_obj = tmp.join("skeleton.o");
     {
         let ctx = Context::create();
-        let skel = build_skeleton(&ctx, plan)?;
+        let skel = build_skeleton(&ctx, plan, false)?;
         skel.module.verify().map_err(|e| -> Box<dyn Error> {
             format!("skeleton module failed verification: {e}").into()
         })?;
