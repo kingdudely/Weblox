@@ -1856,13 +1856,18 @@ fn run_ir_pipeline(module: &Module, machine: &TargetMachine, opt_level: u32) -> 
     // minutes for runtime payoff unmeasured until the turn
     // harness. These keep the cheap high-value passes:
     // mem2reg (locals allocas -> SSA), early-cse, SCCP,
-    // instcombine (<=2 iterations), simplifycfg,
-    // reassociate, DCE/DSE, and tail-call elimination for
-    // return_call. Level 3 maps to default<O3> explicitly
+    // simplifycfg, reassociate, DCE/DSE, and tail-call
+    // elimination for return_call. (InstCombine is excluded:
+    // in a raw function-pipeline string it aborts with
+    // "did not reach a fixpoint" on pinned-module chunk
+    // functions at any iteration cap — measured twice in
+    // CI, runs 48613777749 and 48623139708; builder-
+    // configured pipelines like default<O3> configure it
+    // differently.) Level 3 maps to default<O3> explicitly
     // for experiments.
     let passes = match opt_level {
-        1 => "function(mem2reg,early-cse,instcombine<max-iterations=2>,simplifycfg,adce,tailcallelim)",
-        2 => "function(mem2reg,early-cse,sccp,instcombine<max-iterations=2>,simplifycfg,reassociate,adce,dse,tailcallelim)",
+        1 => "function(mem2reg,early-cse,simplifycfg,adce,tailcallelim)",
+        2 => "function(mem2reg,early-cse,sccp,simplifycfg,reassociate,adce,dse,tailcallelim)",
         3 => "default<O3>",
         _ => return Ok(()),
     };
