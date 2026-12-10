@@ -225,7 +225,9 @@ here if it needs to be visible from the README).
   setjmp-handler stack): all 156,294 bodies translate, 0
   stubbed (run `48598793278`), emitted chunked+parallel in
   198.65 s after single-module emission died three times
-  under memory pressure; guard-page elision is next.
+  under memory pressure. Guard-page elision (memory32)
+  followed: emit 117.62 s, RSS 6.3 GiB, object 797.5 MB
+  (run `48600939803`).
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

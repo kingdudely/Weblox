@@ -152,7 +152,10 @@ build). Reproduce with
    with `ld -r`; peak RSS bounded by chunk size × threads
    instead of module size. Emit 198.65 s (was dying ~46–80
    min single-module), object 1,326,360,024 B. 58 fixture
-   tests.
+   tests. **Guard-page elision (done, memory32):** scalar/
+   atomic bounds checks omitted under a 4 GiB reservation +
+   guard-page host contract (SIMD/bulk/alignment checks
+   stay) — emit 117.62 s, RSS 6.3 GiB, object 797.5 MB.
 9. Full module at full O3, six triples from Ubuntu, symbol manifests.
 10. Turn harness vs wasm2c's 70–72 µs; targeted wasm-opt pre-pass
     (measured −24% downstream Wasmer compile, run 48323527160)

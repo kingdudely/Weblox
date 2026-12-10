@@ -10,6 +10,35 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm guard-page elision (memory32): emit 117.62 s / 6.3 GiB RSS / 797.5 MB object (2026-12-10)
+
+Measured in Weblox CI run `48600939803` (both jobs green;
+pinned module sha256 `89741c54...`), against the
+pre-elision chunked gate (run `48598793278`):
+
+- **Emit 117.62 s** (was 198.65 s, −41%), **peak RSS
+  6,603,800 KiB** (was 11,749,548 KiB, −44%), **object
+  797,533,256 B** (was 1,326,360,024 B, −40%);
+  156,294 translated / 0 stubbed, undefined 365, defined
+  346,122, link gate PASS.
+- Scope: scalar load/store and atomic *bounds* checks are
+  omitted for memory32; atomic alignment guards, bulk-op
+  checks, table checks, and **all SIMD memory checks**
+  stay explicit; memory64 keeps every check. Host
+  contract: `weblox_memory_base` must point at a full
+  4 GiB reservation with PROT_NONE guard pages after it;
+  out-of-bounds scalar accesses fault (SIGSEGV) instead of
+  trapping via `llvm.trap`. The linked fixture harness
+  mmaps exactly that reservation.
+- Measured reason SIMD keeps checks: the backend narrows
+  a `v128.load` feeding `extract_lane_u 0` to a 1-byte
+  load (`mov (%rax,%rcx,1),%al` in the emitted object,
+  2026-12-10), so a partially-OOB SIMD access that must
+  trap would silently succeed under elision. Scalar
+  elision soundness relies on full-width machine accesses
+  at O0 — revisit when O3 arrives (milestone 9), where
+  load narrowing/splitting must be re-audited.
+
 ### wasm2llvm milestone 8 EH + chunked emission: all 156,294 bodies translate; emit 198.65 s / 11.2 GiB RSS / 1.33 GB object (2026-12-10)
 
 Measured in Weblox CI run `48598793278` (both jobs green;

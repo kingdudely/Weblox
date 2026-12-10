@@ -611,8 +611,20 @@ Gate (run `48598793278`, both jobs green): **156,294
 translated, 0 stubbed**, emit 198.65 s, peak RSS
 11,749,548 KiB (4 concurrent chunk threads), linked
 object 1,326,360,024 B, undefined 365, defined 345,830.
-Next lever on object size/IR volume: guard-page elision
-of the explicit memory checks (milestone 9).
+
+Guard-page elision followed immediately (run
+`48600939803`): for memory32, scalar/atomic bounds checks
+are omitted under a host contract of a 4 GiB reservation +
+PROT_NONE guard pages after `weblox_memory_base`
+(out-of-bounds accesses fault instead of `llvm.trap`).
+SIMD memory ops keep explicit checks (measured backend
+narrowing of v128 loads feeding lane extracts would
+silently succeed on partially-OOB accesses), as do bulk
+ops, atomic alignment guards, table checks, and every
+check for memory64. Emit fell to 117.62 s, peak RSS
+6,603,800 KiB, object 797,533,256 B. Elision soundness
+at O3 (load narrowing/splitting) must be re-audited in
+milestone 9.
 
 ## Work order
 
