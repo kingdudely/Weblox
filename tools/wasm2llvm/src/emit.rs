@@ -1654,7 +1654,6 @@ fn link_relocatable(
     // Candidate linkers in order (lld-19 apt package registers
     // ld.lld-19 and /usr/lib/llvm-19/bin/ld.lld, not always a
     // plain `ld.lld` on PATH — measured on the CI runner).
-    let mut cmd = std::process::Command::new("ld.lld");
     let mut last_err = String::new();
     for prog in ["ld.lld", "ld.lld-19", "/usr/lib/llvm-19/bin/ld.lld", "ld"] {
         let mut cmd = std::process::Command::new(prog);
