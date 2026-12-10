@@ -818,11 +818,26 @@ fn build_module_inner<'ctx>(
     // are counted. `bodies = None` is the milestone-1 skeleton
     // path (all stubs).
     let mut stats = BuildStats::default();
+    // Opt-in progress diagnostics (WASM2LLVM_PROGRESS=1): stage
+    // timings + peak RSS, used to localize pinned-module emit
+    // cost/memory in CI (the module builds silently otherwise).
+    let progress = std::env::var_os("WASM2LLVM_PROGRESS").is_some();
+    let bodies_t0 = std::time::Instant::now();
     {
         let mut verify_logged = 0u32;
         let mut unsupported: BTreeMap<String, u32> = BTreeMap::new();
         let defined = plan.defined_func_start..plan.func_type_indices.len() as u32;
         for idx in defined {
+            if progress && (idx - plan.defined_func_start) % 8192 == 0 && idx > plan.defined_func_start {
+                eprintln!(
+                    "wasm2llvm: bodies {} translated={} stubbed={} elapsed={:.1}s {}",
+                    idx - plan.defined_func_start,
+                    stats.translated,
+                    stats.stubbed,
+                    bodies_t0.elapsed().as_secs_f64(),
+                    peak_rss_note()
+                );
+            }
             let f = funcs[idx as usize];
             let sig = plan.sig_of_func(idx)?.clone();
             let body = bodies.and_then(|bs| bs.get((idx - plan.defined_func_start) as usize));
@@ -883,6 +898,15 @@ fn build_module_inner<'ctx>(
         let mut v: Vec<(String, u32)> = unsupported.into_iter().collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         stats.unsupported = v;
+    }
+    if progress {
+        eprintln!(
+            "wasm2llvm: bodies done translated={} stubbed={} elapsed={:.1}s {}",
+            stats.translated,
+            stats.stubbed,
+            bodies_t0.elapsed().as_secs_f64(),
+            peak_rss_note()
+        );
     }
 
     // Exports: wrappers for functions, aliases for everything else.
@@ -1024,10 +1048,31 @@ fn build_module_inner<'ctx>(
     }
     map_builder(builder.build_return(None))?;
 
+    let verify_t0 = std::time::Instant::now();
     module.verify().map_err(|e| -> Box<dyn Error> {
         format!("LLVM module failed verification: {e}").into()
     })?;
+    if progress {
+        eprintln!(
+            "wasm2llvm: module verify ok in {:.1}s {}",
+            verify_t0.elapsed().as_secs_f64(),
+            peak_rss_note()
+        );
+    }
     Ok((module, stats))
+}
+
+/// `VmHWM` (peak RSS, KiB) from /proc/self/status for progress
+/// diagnostics; empty off-Linux or when unreadable.
+fn peak_rss_note() -> String {
+    match std::fs::read_to_string("/proc/self/status") {
+        Ok(s) => s
+            .lines()
+            .find(|l| l.starts_with("VmHWM:"))
+            .map(|l| format!("peakRSS={}", l.trim()))
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Write `module` as a relocatable object for `triple` (PIC),
@@ -1050,9 +1095,21 @@ pub fn write_object(module: &Module, triple: &str, opt_level: u32, path: &Path) 
     module.set_triple(&tt);
     let layout = machine.get_target_data().get_data_layout();
     module.set_data_layout(&layout);
+    let progress = std::env::var_os("WASM2LLVM_PROGRESS").is_some();
+    let t0 = std::time::Instant::now();
+    if progress {
+        eprintln!("wasm2llvm: object emission starting {}", peak_rss_note());
+    }
     machine
         .write_to_file(module, FileType::Object, path)
         .map_err(|e| -> Box<dyn Error> { format!("object emission failed: {e}").into() })?;
+    if progress {
+        eprintln!(
+            "wasm2llvm: object emission done in {:.1}s {}",
+            t0.elapsed().as_secs_f64(),
+            peak_rss_note()
+        );
+    }
     Ok(())
 }
 

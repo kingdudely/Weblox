@@ -69,6 +69,7 @@ jobs:
         shell: bash
         env:
           LLVM_SYS_191_PREFIX: /usr/lib/llvm-19
+          WASM2LLVM_PROGRESS: "1"
         run: |
           set -euo pipefail
           cargo build --release --manifest-path tools/wasm2llvm/Cargo.toml --features llvm19
