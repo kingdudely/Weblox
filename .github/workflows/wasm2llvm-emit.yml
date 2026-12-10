@@ -189,6 +189,28 @@ jobs:
           ./link-gate
           echo "link gate: executable built and ran (exit 0)"
 
+      - name: Emit pinned module at O2, verify symbols + link
+        shell: bash
+        env:
+          LLVM_SYS_191_PREFIX: /usr/lib/llvm-19
+          WASM2LLVM_PROGRESS: "1"
+        run: |
+          set -euo pipefail
+          bin=tools/wasm2llvm/target/release/wasm2llvm
+          /usr/bin/time -v "$bin" emit "$RUNNER_TEMP/WebClient.wasm" skeleton-o2.o --opt-level 2 > emit-o2-stats.txt 2> emit-o2-time.txt || { tail -40 emit-o2-time.txt; exit 1; }
+          cat emit-o2-stats.txt
+          grep -E "Elapsed|Maximum resident" emit-o2-time.txt || true
+          nm -u skeleton-o2.o | awk '{print $NF}' | sort -u > undef-o2.txt
+          echo "O2 undefined: $(wc -l < undef-o2.txt)  (O0: $(wc -l < undef.txt))"
+          if comm -13 undef.txt undef-o2.txt | tee extra-o2.txt | grep -q .; then
+            echo "O2 introduced undefined symbols vs O0:"
+            cat extra-o2.txt
+            exit 1
+          fi
+          cc -O0 -o link-gate-o2 stub-host.c skeleton-o2.o -lm
+          ./link-gate-o2
+          echo "O2 link gate: executable built and ran (exit 0)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: wasm2llvm-skeleton-${{ github.run_id }}

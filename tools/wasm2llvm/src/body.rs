@@ -6782,6 +6782,16 @@ mod tests {
         decls: &str,
         body: &str,
     ) -> (String, std::process::ExitStatus) {
+        run_linked_inner_opt(wat, memory64, decls, body, 0)
+    }
+
+    fn run_linked_inner_opt(
+        wat: &str,
+        memory64: bool,
+        decls: &str,
+        body: &str,
+        opt_level: u32,
+    ) -> (String, std::process::ExitStatus) {
         use std::process::Command;
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -6802,7 +6812,8 @@ mod tests {
             .to_str()
             .expect("host triple")
             .to_string();
-        crate::emit::write_object(&module, &triple, 0, &obj).expect("object");
+        crate::emit::write_object(&module, &triple, opt_level, &obj, opt_level > 0)
+            .expect("object");
         let addr_ty = if memory64 { "int64_t" } else { "int32_t" };
         // The harness wait functions never park: they return 1
         // (not-equal) or 2 (timeout) per the current guest word,
@@ -8603,6 +8614,86 @@ mod tests {
             let (out, status) = run_linked_inner(wat, false, "int32_t f(void);", body);
             assert!(!status.success(), "tail trap case must die: {wat}");
             assert!(!out.contains("v "), "trap case printed: {out:?} for {wat}");
+        }
+    }
+
+    /// EH survives the O2 pipeline (mem2reg promotes locals
+    /// across setjmp/longjmp boundaries — the linked results
+    /// must match the O0 oracle values exactly).
+    #[test]
+    fn eh_o2_linked() {
+        let (out, status) = run_linked_inner_opt(
+            r#"(module (memory 1)
+              (tag $t (param i32))
+              (func $thrower (param i32) (throw $t (local.get 0)))
+              (func (export "basic") (result i32)
+                (block $outer (result i32)
+                  (try_table (result i32) (catch $t $outer)
+                    (throw $t (i32.const 41)))
+                  (drop) (i32.const 0)))
+              (func (export "crossfn") (result i32)
+                (block $o (result i32)
+                  (try_table (catch $t $o) (call $thrower (i32.const 63)))
+                  (unreachable)))
+              (func (export "locals") (result i32)
+                (local $x i32)
+                (local.set $x (i32.const 10))
+                (block $o (result i32)
+                  (try_table (catch $t $o) (throw $t (i32.const 5)))
+                  (unreachable))
+                (i32.add (local.get $x)))
+              (func (export "loopin") (result i32)
+                (local $n i32)
+                (block $done (result i32)
+                  (block $x
+                    (try_table (catch_all $x)
+                      (loop $l
+                        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                        (br_if $l (i32.lt_s (local.get $n) (i32.const 3)))
+                        (throw $t (i32.const 1))))
+                    (unreachable))
+                  (i32.const 44))))"#,
+            false,
+            "int32_t basic(void); int32_t crossfn(void); int32_t locals(void); int32_t loopin(void);",
+            "printf(\"basic %d\\n\", basic());\n\
+             printf(\"crossfn %d\\n\", crossfn());\n\
+             printf(\"locals %d\\n\", locals());\n\
+             printf(\"loopin %d\\n\", loopin());",
+            2,
+        );
+        assert!(status.success(), "O2 EH gate failed: {status:?} {out}");
+        assert_eq!(out, "basic 41\ncrossfn 63\nlocals 15\nloopin 44\n");
+    }
+
+    /// Elision audit at O2: partially-OOB scalar loads must
+    /// still fault (full-width accesses), in-bounds edge
+    /// loads must succeed. (SIMD keeps explicit checks —
+    /// measured backend narrowing there.)
+    #[test]
+    fn elision_o2_linked() {
+        let wat = r#"(module (memory 1)
+          (func (export "inb32") (result i32) (i32.load (i32.const 65532)))
+          (func (export "inb64") (result i64) (i64.load (i32.const 65528)))
+          (func (export "oob32") (result i32) (i32.load (i32.const 65534)))
+          (func (export "oob64") (result i64) (i64.load (i32.const 65533))))"#;
+        let decls = "int32_t inb32(void); int64_t inb64(void); int32_t oob32(void); int64_t oob64(void);";
+        let (out, status) = run_linked_inner_opt(
+            wat,
+            false,
+            decls,
+            "{ uint32_t v = 0xAABBCCDD; memcpy(mem + 65532, &v, 4);\n\
+              uint64_t w = 0x1122334455667788ULL; memcpy(mem + 65528, &w, 8); }\n\
+             printf(\"inb32 %d\\n\", (int)inb32());\n\
+             printf(\"inb64 %lld\\n\", (long long)inb64());",
+            2,
+        );
+        assert!(status.success(), "in-bounds O2 loads failed: {status:?} {out}");
+        // The 8-byte store at 65528 overwrites 65532..65536, so
+        // inb32 reads w's high word 0x11223344 = 287454020.
+        assert_eq!(out, "inb32 287454020\ninb64 1234605616436508552\n");
+        for body in ["printf(\"v %d\\n\", oob32());", "printf(\"v %lld\\n\", (long long)oob64());"] {
+            let (out, status) = run_linked_inner_opt(wat, false, decls, body, 2);
+            assert!(!status.success(), "OOB scalar load at O2 must fault: {body} -> {out}");
         }
     }
 

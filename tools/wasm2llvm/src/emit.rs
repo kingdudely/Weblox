@@ -119,6 +119,7 @@ use std::rc::Rc;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
+use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
@@ -1575,7 +1576,7 @@ fn build_chunk_object(
     let bodies = collect_bodies(bytes)?;
     let ctx = Context::create();
     let (module, stats) = build_chunk_module(&ctx, &plan, &bodies, lo..hi)?;
-    write_object(&module, triple, opt_level, path)?;
+    write_object(&module, triple, opt_level, path, opt_level > 0)?;
     Ok(stats)
 }
 
@@ -1659,7 +1660,7 @@ fn emit_chunked_inner(
         skel.module.verify().map_err(|e| -> Box<dyn Error> {
             format!("skeleton module failed verification: {e}").into()
         })?;
-        write_object(&skel.module, triple, opt_level, &skel_obj)?;
+        write_object(&skel.module, triple, opt_level, &skel_obj, false)?;
     }
     if progress {
         eprintln!(
@@ -1758,7 +1759,36 @@ fn emit_chunked_inner(
 
 /// Write `module` as a relocatable object for `triple` (PIC),
 /// setting the module triple/data-layout from the target machine.
-pub fn write_object(module: &Module, triple: &str, opt_level: u32, path: &Path) -> Result<()> {
+/// Run the new-pass-manager default pipeline (mem2reg/SROA/
+/// instcombine/GVN/simplifycfg/TRE/…) at `opt_level` over a
+/// chunk module. Performed per chunk (parallel, bounded
+/// memory) when the emit opt level is > 0; the skeleton
+/// module (declarations only) never needs it.
+fn run_ir_pipeline(module: &Module, machine: &TargetMachine, opt_level: u32) -> Result<()> {
+    let passes = match opt_level {
+        1 => "default<O1>",
+        2 => "default<O2>",
+        3 => "default<O3>",
+        _ => return Ok(()),
+    };
+    let options = PassBuilderOptions::create();
+    module.run_passes(passes, machine, options).map_err(|m| {
+        let msg = format!("{m}");
+        let boxed: Box<dyn Error> = msg.into();
+        boxed
+    })?;
+    module.verify().map_err(|e| -> Box<dyn Error> {
+        format!("module failed verification after opt pipeline: {e}").into()
+    })
+}
+
+pub fn write_object(
+    module: &Module,
+    triple: &str,
+    opt_level: u32,
+    path: &Path,
+    run_pipeline: bool,
+) -> Result<()> {
     Target::initialize_all(&InitializationConfig::default());
     let tt = TargetTriple::create(triple);
     let target = Target::from_triple(&tt)
@@ -1776,6 +1806,9 @@ pub fn write_object(module: &Module, triple: &str, opt_level: u32, path: &Path) 
     module.set_triple(&tt);
     let layout = machine.get_target_data().get_data_layout();
     module.set_data_layout(&layout);
+    if run_pipeline && opt_level > 0 {
+        run_ir_pipeline(module, &machine, opt_level)?;
+    }
     let progress = std::env::var_os("WASM2LLVM_PROGRESS").is_some();
     let t0 = std::time::Instant::now();
     if progress {
@@ -1818,7 +1851,13 @@ pub fn emit_skeleton_file(
     let stats = if ir_path.is_some() {
         let ctx = Context::create();
         let (module, stats) = build_module_with_bodies(&ctx, &plan, bytes)?;
-        write_object(&module, triple_ref, opts.opt_level, obj_path)?;
+        write_object(
+            &module,
+            triple_ref,
+            opts.opt_level,
+            obj_path,
+            opts.opt_level > 0,
+        )?;
         if let Some(ir) = ir_path {
             module
                 .print_to_file(ir)
@@ -1989,7 +2028,7 @@ mod tests {
         assert_eq!(stats.translated, 1, "{stats:?}");
         let path =
             std::env::temp_dir().join(format!("wasm2llvm-emit-test-{}.o", std::process::id()));
-        write_object(&module, "x86_64-unknown-linux-gnu", 0, &path).expect("object");
+        write_object(&module, "x86_64-unknown-linux-gnu", 0, &path, false).expect("object");
         let len = std::fs::metadata(&path).expect("stat").len();
         assert!(len > 0);
         let _ = std::fs::remove_file(&path);

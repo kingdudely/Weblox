@@ -7,7 +7,10 @@ fn fail(msg: String) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let command = args.first().cloned().unwrap_or_else(|| "census".to_string());
+    let command = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "census".to_string());
     let path = match args.get(1) {
         Some(p) => p.clone(),
         None => {
@@ -46,21 +49,21 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(format!("{e}")),
         },
-        "stub-host" => match wasm2llvm::parse_plan(&bytes)
-            .and_then(|p| wasm2llvm::render_stub_host(&p))
-        {
-            Ok(c) => match args.get(2) {
-                Some(out) => match std::fs::write(out, &c) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(e) => fail(format!("cannot write {out}: {e}")),
+        "stub-host" => {
+            match wasm2llvm::parse_plan(&bytes).and_then(|p| wasm2llvm::render_stub_host(&p)) {
+                Ok(c) => match args.get(2) {
+                    Some(out) => match std::fs::write(out, &c) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(e) => fail(format!("cannot write {out}: {e}")),
+                    },
+                    None => {
+                        print!("{c}");
+                        ExitCode::SUCCESS
+                    }
                 },
-                None => {
-                    print!("{c}");
-                    ExitCode::SUCCESS
-                }
-            },
-            Err(e) => fail(format!("{e}")),
-        },
+                Err(e) => fail(format!("{e}")),
+            }
+        }
         "emit" => emit(&bytes, &args[1..]),
         other => fail(format!(
             "unknown command {other:?} (expected census|manifest|plan|stub-host|emit)"
@@ -70,7 +73,10 @@ fn main() -> ExitCode {
 
 #[cfg(not(any(feature = "llvm19", feature = "llvm23")))]
 fn emit(_bytes: &[u8], _args: &[String]) -> ExitCode {
-    fail("built without LLVM emission; rebuild with --features llvm19 or --features llvm23".to_string())
+    fail(
+        "built without LLVM emission; rebuild with --features llvm19 or --features llvm23"
+            .to_string(),
+    )
 }
 
 #[cfg(any(feature = "llvm19", feature = "llvm23"))]
@@ -78,12 +84,13 @@ fn emit(bytes: &[u8], args: &[String]) -> ExitCode {
     let out_obj = match args.get(1) {
         Some(p) => p.clone(),
         None => {
-            eprintln!("usage: wasm2llvm emit <file.wasm> <out.o> [--triple T] [--ir FILE]");
+            eprintln!("usage: wasm2llvm emit <file.wasm> <out.o> [--triple T] [--ir FILE] [--opt-level N]");
             return ExitCode::from(2);
         }
     };
     let mut triple: Option<String> = None;
     let mut ir_path: Option<String> = None;
+    let mut opt_level: u32 = 0;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -92,6 +99,13 @@ fn emit(bytes: &[u8], args: &[String]) -> ExitCode {
                 match args.get(i) {
                     Some(t) => triple = Some(t.clone()),
                     None => return fail("--triple needs a value".to_string()),
+                }
+            }
+            "--opt-level" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(n) if n <= 3 => opt_level = n,
+                    _ => return fail("--opt-level needs a value 0..=3".to_string()),
                 }
             }
             "--ir" => {
@@ -105,10 +119,7 @@ fn emit(bytes: &[u8], args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let opts = wasm2llvm::emit::EmitOpts {
-        triple,
-        ..Default::default()
-    };
+    let opts = wasm2llvm::emit::EmitOpts { triple, opt_level };
     match wasm2llvm::emit::emit_skeleton_file(
         bytes,
         std::path::Path::new(&out_obj),
