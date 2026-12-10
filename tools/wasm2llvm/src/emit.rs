@@ -113,7 +113,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::CString;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use inkwell::builder::Builder;
@@ -323,7 +323,7 @@ fn make_stub<'ctx>(ctx: &'ctx Context, builder: &Builder<'ctx>, f: FunctionValue
 /// function is a trapping stub; no bodies). The returned module
 /// borrows `ctx`; verify() has already run.
 pub fn build_module<'ctx>(ctx: &'ctx Context, plan: &Plan) -> Result<Module<'ctx>> {
-    Ok(build_module_inner(ctx, plan, None)?.0)
+    Ok(build_module_inner(ctx, plan, None, &host_triple())?.0)
 }
 
 /// Build with real body translation for supported operators.
@@ -336,8 +336,22 @@ pub fn build_module_with_bodies<'ctx, 'b>(
 where
     'b: 'ctx,
 {
+    build_module_with_bodies_triple(ctx, plan, bytes, &host_triple())
+}
+
+/// As `build_module_with_bodies` with an explicit target
+/// triple (drives EH allocator symbol naming).
+pub fn build_module_with_bodies_triple<'ctx, 'b>(
+    ctx: &'ctx Context,
+    plan: &Plan,
+    bytes: &'b [u8],
+    triple: &str,
+) -> Result<(Module<'ctx>, BuildStats)>
+where
+    'b: 'ctx,
+{
     let bodies = collect_bodies(bytes)?;
-    build_module_inner(ctx, plan, Some(&bodies))
+    build_module_inner(ctx, plan, Some(&bodies), triple)
 }
 
 /// Host memory-grow + atomic wait/notify declarations (shared by
@@ -406,20 +420,30 @@ fn eh_exn_slots(plan: &Plan) -> u32 {
         .max(1)
 }
 
-/// Allocator symbol names for EH exnref/snapshot allocation.
-/// Wasm modules commonly *export* `malloc`/`free` (the pinned
-/// module does), so on Linux/glibc we call `__libc_malloc`/
-/// `__libc_free` instead — same allocator, no symbol collision
-/// and no accidental binding of EH code to the wasm-exported
-/// malloc. Off Linux this falls back to plain names (a module
-/// exporting malloc there would collide — revisit with the
-/// six-triple work).
-fn eh_alloc_names() -> (&'static str, &'static str) {
-    if cfg!(target_os = "linux") {
+/// Allocator symbol names for EH exnref/snapshot allocation,
+/// keyed by *target* triple: on Linux/glibc we call
+/// `__libc_malloc`/`__libc_free` (wasm modules commonly
+/// *export* `malloc`/`free` — the pinned module does — and
+/// binding EH code to the wasm-exported malloc would be a
+/// silent mislink). Other targets use the plain CRT names
+/// (a module exporting malloc there can still collide —
+/// revisit at host integration).
+fn eh_alloc_names(triple: &str) -> (&'static str, &'static str) {
+    if triple.contains("linux") {
         ("__libc_malloc", "__libc_free")
     } else {
         ("malloc", "free")
     }
+}
+
+/// Host triple string for the single-module/test paths (which
+/// have no explicit emit triple).
+fn host_triple() -> String {
+    TargetMachine::get_default_triple()
+        .as_str()
+        .to_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Per-function LLVM verify runs in debug/test builds and when
@@ -454,6 +478,7 @@ fn build_skeleton<'ctx>(
     ctx: &'ctx Context,
     plan: &Plan,
     with_libc: bool,
+    triple: &str,
 ) -> Result<Skeleton<'ctx>> {
     let module = ctx.create_module("weblox");
     let ptr_ty = ctx.ptr_type(addr0());
@@ -683,7 +708,7 @@ fn build_skeleton<'ctx>(
         current.set_initializer(&ptr_ty.const_null());
         let i32_ty = ctx.i32_type();
         let i64_ty = ctx.i64_type();
-        let (alloc_name, free_name) = eh_alloc_names();
+        let (alloc_name, free_name) = eh_alloc_names(triple);
         // The skeleton module itself emits no EH code in chunked
         // mode (bodies live in chunk modules, which declare the
         // real libc functions) — there, never-called internal
@@ -1058,8 +1083,9 @@ fn build_module_inner<'ctx>(
     ctx: &'ctx Context,
     plan: &Plan,
     bodies: Option<&[FunctionBody<'_>]>,
+    triple: &str,
 ) -> Result<(Module<'ctx>, BuildStats)> {
-    let skel = build_skeleton(ctx, plan, true)?;
+    let skel = build_skeleton(ctx, plan, true, triple)?;
     let builder = ctx.create_builder();
     // Defined function bodies (milestones 2–4): translate supported
     // bodies for real; unsupported ones keep a trapping stub and
@@ -1236,6 +1262,7 @@ fn build_chunk_module<'ctx>(
     plan: &Plan,
     bodies: &[FunctionBody<'_>],
     range: Range<u32>,
+    triple: &str,
 ) -> Result<(Module<'ctx>, BuildStats)> {
     let module = ctx.create_module("weblox");
     let ptr_ty = ctx.ptr_type(addr0());
@@ -1469,12 +1496,12 @@ fn build_chunk_module<'ctx>(
                 Some(Linkage::External),
             ),
             malloc: module.add_function(
-                eh_alloc_names().0,
+                eh_alloc_names(triple).0,
                 ptr_ty.fn_type(&[i64_ty.into()], false),
                 Some(Linkage::External),
             ),
             free: module.add_function(
-                eh_alloc_names().1,
+                eh_alloc_names(triple).1,
                 ctx.void_type().fn_type(&[ptr_ty.into()], false),
                 Some(Linkage::External),
             ),
@@ -1575,7 +1602,7 @@ fn build_chunk_object(
     let plan = crate::plan::parse_plan(bytes)?;
     let bodies = collect_bodies(bytes)?;
     let ctx = Context::create();
-    let (module, stats) = build_chunk_module(&ctx, &plan, &bodies, lo..hi)?;
+    let (module, stats) = build_chunk_module(&ctx, &plan, &bodies, lo..hi, triple)?;
     write_object(&module, triple, opt_level, path, opt_level > 0)?;
     Ok(stats)
 }
@@ -1615,6 +1642,40 @@ fn merge_chunk_stats(parts: Vec<BuildStats>) -> BuildStats {
     merged
 }
 
+/// `ld.lld -r` with GNU `ld -r` fallback (host ELF only).
+fn link_relocatable(
+    triple: &str,
+    obj_path: &Path,
+    skel_obj: &Path,
+    chunk_objs: &[PathBuf],
+) -> Result<()> {
+    let mut inputs: Vec<PathBuf> = vec![skel_obj.to_path_buf()];
+    inputs.extend(chunk_objs.iter().cloned());
+    let try_link = |prog: &str| -> std::io::Result<std::process::Output> {
+        let mut cmd = std::process::Command::new(prog);
+        cmd.arg("-r").arg("-o").arg(obj_path);
+        for i in &inputs {
+            cmd.arg(i);
+        }
+        cmd.output()
+    };
+    let out = match try_link("ld.lld") {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => try_link("ld")
+            .map_err(|e| -> Box<dyn Error> { format!("cannot run ld.lld or ld: {e}").into() })?,
+        Err(e) => return Err(format!("cannot run ld.lld: {e}").into()),
+    };
+    if !out.status.success() {
+        return Err(format!(
+            "relocatable link failed for {triple} ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Chunked emission: skeleton object + parallel chunk objects
 /// linked with `ld -r`. Peak memory is bounded by the largest
 /// chunk (not the whole module), and chunks build in parallel.
@@ -1637,7 +1698,11 @@ fn emit_chunked(
         format!("cannot create chunk temp dir {}: {e}", tmp.display()).into()
     })?;
     let result = emit_chunked_inner(plan, bytes, &tmp, obj_path, triple, opt_level, progress, t0);
-    let _ = std::fs::remove_dir_all(&tmp);
+    if std::env::var_os("WASM2LLVM_KEEP_CHUNKS").is_some() {
+        eprintln!("wasm2llvm: chunk objects kept in {}", tmp.display());
+    } else {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
     result
 }
 
@@ -1656,7 +1721,7 @@ fn emit_chunked_inner(
     let skel_obj = tmp.join("skeleton.o");
     {
         let ctx = Context::create();
-        let skel = build_skeleton(&ctx, plan, false)?;
+        let skel = build_skeleton(&ctx, plan, false, triple)?;
         skel.module.verify().map_err(|e| -> Box<dyn Error> {
             format!("skeleton module failed verification: {e}").into()
         })?;
@@ -1730,22 +1795,37 @@ fn emit_chunked_inner(
         )
     })?;
 
-    // Link skeleton + chunks into the final object.
-    let mut cmd = std::process::Command::new("ld");
-    cmd.arg("-r").arg("-o").arg(obj_path).arg(&skel_obj);
-    for i in 0..ranges.len() {
-        cmd.arg(tmp.join(format!("chunk{i}.o")));
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| -> Box<dyn Error> { format!("cannot run ld -r: {e}").into() })?;
-    if !out.status.success() {
-        return Err(format!(
-            "ld -r failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
+    // Link skeleton + chunks into the final object. ELF targets
+    // link with ld.lld -r (any-arch; measured locally for
+    // aarch64). Mach-O/COFF have no relocatable linker on the
+    // Linux CI runner (ld64.lld -r unimplemented, lld-link has
+    // no -r — both measured 2026-12-10): emit the chunk objects
+    // into `<obj>.chunks/` instead (the final host link consumes
+    // them directly) and copy the skeleton object to obj_path.
+    let chunk_objs: Vec<PathBuf> = (0..ranges.len())
+        .map(|i| tmp.join(format!("chunk{i}.o")))
+        .collect();
+    if triple.contains("linux") {
+        link_relocatable(triple, obj_path, &skel_obj, &chunk_objs)?;
+    } else {
+        let dest = PathBuf::from(format!("{}.chunks", obj_path.display()));
+        std::fs::create_dir_all(&dest).map_err(|e| -> Box<dyn Error> {
+            format!("cannot create {}: {e}", dest.display()).into()
+        })?;
+        std::fs::copy(&skel_obj, dest.join("skeleton.o"))
+            .map_err(|e| -> Box<dyn Error> { format!("copy skeleton object: {e}").into() })?;
+        for (i, obj) in chunk_objs.iter().enumerate() {
+            std::fs::copy(obj, dest.join(format!("chunk{i}.o")))
+                .map_err(|e| -> Box<dyn Error> { format!("copy chunk object: {e}").into() })?;
+        }
+        std::fs::copy(&skel_obj, obj_path)
+            .map_err(|e| -> Box<dyn Error> { format!("copy skeleton object: {e}").into() })?;
+        if progress {
+            eprintln!(
+                "wasm2llvm: non-ELF triple {triple}: chunk objects in {} (no relocatable link)",
+                dest.display()
+            );
+        }
     }
     if progress {
         eprintln!(
@@ -1765,9 +1845,19 @@ fn emit_chunked_inner(
 /// memory) when the emit opt level is > 0; the skeleton
 /// module (declarations only) never needs it.
 fn run_ir_pipeline(module: &Module, machine: &TargetMachine, opt_level: u32) -> Result<()> {
+    // Curated pipelines, deliberately NOT default<O2>/<O3>:
+    // measured locally + in CI run 48606669368, the default
+    // pipelines' loop passes (unroll/vectorize/licm) make
+    // pinned-module emission take 30+ minutes for passes
+    // whose runtime payoff is unmeasured until the turn
+    // harness. These keep the high-value cheap passes:
+    // mem2reg/SROA (locals allocas -> SSA), instcombine,
+    // simplifycfg, GVN/early-cse, SCCP, reassociate, DCE,
+    // and tail-call elimination for return_call. Level 3
+    // maps to default<O3> explicitly for experiments.
     let passes = match opt_level {
-        1 => "default<O1>",
-        2 => "default<O2>",
+        1 => "function(mem2reg,sroa,early-cse,instcombine,simplifycfg,adce,tailcallelim)",
+        2 => "function(mem2reg,sroa,early-cse,sccp,instcombine,simplifycfg,gvn,reassociate,adce,dse,tailcallelim)",
         3 => "default<O3>",
         _ => return Ok(()),
     };
@@ -1850,7 +1940,7 @@ pub fn emit_skeleton_file(
     // parallel); the single-module path remains for --ir dumps.
     let stats = if ir_path.is_some() {
         let ctx = Context::create();
-        let (module, stats) = build_module_with_bodies(&ctx, &plan, bytes)?;
+        let (module, stats) = build_module_with_bodies_triple(&ctx, &plan, bytes, triple_ref)?;
         write_object(
             &module,
             triple_ref,
