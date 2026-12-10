@@ -30,7 +30,10 @@ concurrency:
 jobs:
   llvm19-gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Pinned-module emission at milestone 8+ is long-running
+    # (measured >70 min and still in emit when killed by
+    # resource pressure in run 48563866849); give it room.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 

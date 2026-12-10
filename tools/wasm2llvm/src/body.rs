@@ -887,7 +887,14 @@ struct EhCatch {
 #[derive(Clone)]
 struct EhSite<'ctx> {
     node: PointerValue<'ctx>,
-    dispatch_bb: BasicBlock<'ctx>,
+    /// Setjmp taken-edge target: the dispatch block (tag-test
+    /// chain) when the first clause matches by tag, or the single
+    /// landing block when the first clause is catch_all(_ref) —
+    /// the pinned module's shape for 99.2% of sites (measured
+    /// 2026-12-10), where a dispatch+nomatch chain would be
+    /// provably-dead blocks.
+    dispatch_bb: Option<BasicBlock<'ctx>>,
+    first_land: Option<BasicBlock<'ctx>>,
     entry_tys: Vec<BasicTypeEnum<'ctx>>,
     catches: Vec<EhCatch>,
 }
@@ -1724,12 +1731,22 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         ))?;
         let body = self.append_bb("try.body");
         let merge = self.append_bb("try.merge");
-        let dispatch = self.append_bb("eh.dispatch");
-        Self::map(self.builder.build_conditional_branch(cond, dispatch, body))?;
+        // First clause catch_all(_ref) matches unconditionally:
+        // setjmp lands straight in its landing block (no dispatch
+        // test, no nomatch chain — the common pinned shape).
+        let first_all = matches!(catches[0].kind, EhCatchKind::All | EhCatchKind::AllRef);
+        let (dispatch_bb, first_land) = if first_all {
+            (None, Some(self.append_bb("eh.land")))
+        } else {
+            (Some(self.append_bb("eh.dispatch")), None)
+        };
+        let taken = first_land.or(dispatch_bb).expect("eh taken edge");
+        Self::map(self.builder.build_conditional_branch(cond, taken, body))?;
         self.position(body);
         let site = EhSite {
             node,
-            dispatch_bb: dispatch,
+            dispatch_bb,
+            first_land,
             entry_tys,
             catches,
         };
@@ -1751,40 +1768,128 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
         Ok(())
     }
 
-    /// Emit the landing (dispatch) block chain for one try_table
-    /// site. Called from `handle_end` with translator state
+    /// Emit one landing block's body (builder already positioned
+    /// there): pop this registration, restore the snapshot prefix
+    /// below the target, push tag operands (+ exnref for *_ref
+    /// clauses), free the snapshot, and branch to the target.
+    /// `exn` is needed only for payload loads / ref delivery.
+    fn eh_emit_landing(
+        &mut self,
+        site: &EhSite<'ctx>,
+        c: &EhCatch,
+        exn: Option<PointerValue<'ctx>>,
+    ) -> TxResult<()> {
+        let eh = self.eh_ctx()?;
+        // Pop this registration before branching out: throws in
+        // the target's continuation belong to outer handlers.
+        let prevf = self.eh_node_field(site.node, 0)?;
+        let prev = self.eh_load_ptr(prevf)?;
+        self.eh_head_store(prev)?;
+        let snap = self.eh_snap_load(site.node)?;
+        // Restore the snapshot prefix below the target frame;
+        // below-try values between target base and try base are
+        // discarded (oracle: catch delivers only the tag operands
+        // onto the target's base stack).
+        let target_base = self.frames[c.target].base_height;
+        let mut restored: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(target_base);
+        for (j, ty) in site.entry_tys.iter().enumerate().take(target_base) {
+            let slot = self.gep_i8(snap, (j as u64) * 16)?;
+            let v = Self::map(self.builder.build_load(*ty, slot, "eh.restore"))?;
+            restored.push(v);
+        }
+        self.stack = restored;
+        let tag = match c.kind {
+            EhCatchKind::One(t) | EhCatchKind::OneRef(t) => Some(t),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            let exn = exn.ok_or_else(|| "tag payload without exnref".to_string())?;
+            let type_idx = *self
+                .plan
+                .tags
+                .get(tag as usize)
+                .ok_or_else(|| format!("catch tag {tag} out of range"))?;
+            let sig = self.plan.sig_of_type(type_idx).map_err(|e| e.to_string())?;
+            for (k, ty) in sig.params.iter().enumerate() {
+                let slot = self.gep_i8(exn, 8 + (k as u64) * 16)?;
+                let v = Self::map(self.builder.build_load(self.ty(ty), slot, "eh.payload"))?;
+                self.push(v);
+            }
+        }
+        if matches!(c.kind, EhCatchKind::OneRef(_) | EhCatchKind::AllRef) {
+            let exn = exn.ok_or_else(|| "catch_ref without exnref".to_string())?;
+            self.push(exn.as_basic_value_enum());
+        }
+        self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
+        let target = self.record_branch(c.target)?;
+        Self::map(self.builder.build_unconditional_branch(target))?;
+        Ok(())
+    }
+
+    fn eh_load_current(&mut self) -> TxResult<PointerValue<'ctx>> {
+        let eh = self.eh_ctx()?;
+        let v = Self::map(self.builder.build_load(
+            self.ctx.ptr_type(addr0()),
+            eh.current.as_pointer_value(),
+            "eh.exn",
+        ))?;
+        Ok(v.into_pointer_value())
+    }
+
+    /// Emit the landing (dispatch) blocks for one try_table site.
+    /// Called from `handle_end` with translator state
     /// saved/restored around it; the try frame is already popped,
-    /// so catch targets are still valid frame indices.
+    /// so catch targets are still valid frame indices. Sites
+    /// whose first clause is catch_all(_ref) emit only the single
+    /// landing block setjmp targets; chains ending in an
+    /// catch_all(_ref) clause emit no nomatch path (it is
+    /// unreachable by construction).
     fn emit_eh_dispatch(&mut self, site: &EhSite<'ctx>) -> TxResult<()> {
         let eh = self.eh_ctx()?;
         let saved_stack = self.stack.clone();
         let saved_cur = self.cur;
         let saved_unreach = self.unreachable;
-        self.position(site.dispatch_bb);
-        let exn = {
-            let v = Self::map(self.builder.build_load(
-                self.ctx.ptr_type(addr0()),
-                eh.current.as_pointer_value(),
-                "eh.exn",
-            ))?;
-            v.into_pointer_value()
-        };
+        if let Some(land) = site.first_land {
+            let c = &site.catches[0];
+            self.position(land);
+            let exn = if matches!(c.kind, EhCatchKind::AllRef) {
+                Some(self.eh_load_current()?)
+            } else {
+                None
+            };
+            self.eh_emit_landing(site, c, exn)?;
+            self.stack = saved_stack;
+            self.unreachable = saved_unreach;
+            if let Some(bb) = saved_cur {
+                self.position(bb);
+            }
+            return Ok(());
+        }
+        let dispatch_bb = site.dispatch_bb.expect("eh dispatch block");
+        self.position(dispatch_bb);
+        let exn = self.eh_load_current()?;
         let tagp = self.gep_i8(exn, 0)?;
         let tagv = Self::map(self.builder.build_load(self.ctx.i32_type(), tagp, "eh.tag"))?
             .into_int_value();
-        let nomatch_bb = self.append_bb("eh.nomatch");
-        if site.catches.is_empty() {
-            Self::map(self.builder.build_unconditional_branch(nomatch_bb))?;
-        }
+        let has_all = site
+            .catches
+            .iter()
+            .any(|c| matches!(c.kind, EhCatchKind::All | EhCatchKind::AllRef));
+        let nomatch_bb = if has_all {
+            None
+        } else {
+            Some(self.append_bb("eh.nomatch"))
+        };
+        let mut matched_always = false;
         for (i, c) in site.catches.iter().enumerate() {
             let land_bb = self.append_bb("eh.land");
-            let next_bb = if i + 1 < site.catches.len() {
-                self.append_bb("eh.test")
-            } else {
-                nomatch_bb
-            };
             match c.kind {
                 EhCatchKind::One(tag) | EhCatchKind::OneRef(tag) => {
+                    let next_bb = if i + 1 < site.catches.len() {
+                        self.append_bb("eh.test")
+                    } else {
+                        nomatch_bb.expect("nomatch when no catch_all clause")
+                    };
                     let eq = Self::map(self.builder.build_int_compare(
                         IntPredicate::EQ,
                         tagv,
@@ -1792,89 +1897,55 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                         "eh.match",
                     ))?;
                     Self::map(self.builder.build_conditional_branch(eq, land_bb, next_bb))?;
+                    self.position(land_bb);
+                    self.eh_emit_landing(site, c, Some(exn))?;
+                    self.position(next_bb);
                 }
                 EhCatchKind::All | EhCatchKind::AllRef => {
                     Self::map(self.builder.build_unconditional_branch(land_bb))?;
+                    self.position(land_bb);
+                    self.eh_emit_landing(site, c, Some(exn))?;
+                    matched_always = true;
+                    break;
                 }
             }
-            self.position(land_bb);
-            // Pop this registration before branching out: throws
-            // in the target's continuation belong to outer handlers.
+        }
+        if !matched_always {
+            // No clause matched: pop, free, and longjmp outward
+            // (or trap when the handler stack empties — uncaught).
+            let nomatch_bb = nomatch_bb.expect("nomatch emitted when no catch_all");
+            self.position(nomatch_bb);
             let prevf = self.eh_node_field(site.node, 0)?;
             let prev = self.eh_load_ptr(prevf)?;
             self.eh_head_store(prev)?;
             let snap = self.eh_snap_load(site.node)?;
-            // Restore the snapshot prefix below the target frame;
-            // below-try values between target base and try base
-            // are discarded (oracle: catch delivers only the tag
-            // operands onto the target's base stack).
-            let target_base = self.frames[c.target].base_height;
-            let mut restored: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(target_base);
-            for (j, ty) in site.entry_tys.iter().enumerate().take(target_base) {
-                let slot = self.gep_i8(snap, (j as u64) * 16)?;
-                let v = Self::map(self.builder.build_load(*ty, slot, "eh.restore"))?;
-                restored.push(v);
-            }
-            self.stack = restored;
-            let wants_ref = matches!(c.kind, EhCatchKind::OneRef(_) | EhCatchKind::AllRef);
-            let tag = match c.kind {
-                EhCatchKind::One(t) | EhCatchKind::OneRef(t) => Some(t),
-                _ => None,
-            };
-            if let Some(tag) = tag {
-                let type_idx = *self
-                    .plan
-                    .tags
-                    .get(tag as usize)
-                    .ok_or_else(|| format!("catch tag {tag} out of range"))?;
-                let sig = self.plan.sig_of_type(type_idx).map_err(|e| e.to_string())?;
-                for (k, ty) in sig.params.iter().enumerate() {
-                    let slot = self.gep_i8(exn, 8 + (k as u64) * 16)?;
-                    let v = Self::map(self.builder.build_load(self.ty(ty), slot, "eh.payload"))?;
-                    self.push(v);
-                }
-            }
-            if wants_ref {
-                self.push(exn.as_basic_value_enum());
-            }
             self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
-            let target = self.record_branch(c.target)?;
-            Self::map(self.builder.build_unconditional_branch(target))?;
-            self.position(next_bb);
+            let head2 = self.eh_head_load()?;
+            let is_null = Self::map(self.builder.build_is_null(head2, ""))?;
+            let trap_bb = self.append_bb("eh.uncaught");
+            let lj_bb = self.append_bb("eh.rerun");
+            Self::map(
+                self.builder
+                    .build_conditional_branch(is_null, trap_bb, lj_bb),
+            )?;
+            self.position(trap_bb);
+            self.trap_now()?;
+            self.position(lj_bb);
+            // Field 1 is the jmp_buf array inline: its address is
+            // the longjmp target (no pointer load).
+            let jb = self.eh_node_field(head2, 1)?;
+            self.call_fn(
+                eh.longjmp,
+                &[
+                    jb.as_basic_value_enum(),
+                    self.ctx
+                        .i32_type()
+                        .const_int(1, false)
+                        .as_basic_value_enum(),
+                ],
+            )?;
+            Self::map(self.builder.build_unreachable())?;
         }
-        // No clause matched: pop, free, and longjmp outward (or
-        // trap when the handler stack empties — uncaught).
-        self.position(nomatch_bb);
-        let prevf = self.eh_node_field(site.node, 0)?;
-        let prev = self.eh_load_ptr(prevf)?;
-        self.eh_head_store(prev)?;
-        let snap = self.eh_snap_load(site.node)?;
-        self.call_fn(eh.free, &[snap.as_basic_value_enum()])?;
-        let head2 = self.eh_head_load()?;
-        let is_null = Self::map(self.builder.build_is_null(head2, ""))?;
-        let trap_bb = self.append_bb("eh.uncaught");
-        let lj_bb = self.append_bb("eh.rerun");
-        Self::map(
-            self.builder
-                .build_conditional_branch(is_null, trap_bb, lj_bb),
-        )?;
-        self.position(trap_bb);
-        self.trap_now()?;
-        self.position(lj_bb);
-        // Field 1 is the jmp_buf array inline: its address is
-        // the longjmp target (no pointer load).
-        let jb = self.eh_node_field(head2, 1)?;
-        self.call_fn(
-            eh.longjmp,
-            &[
-                jb.as_basic_value_enum(),
-                self.ctx
-                    .i32_type()
-                    .const_int(1, false)
-                    .as_basic_value_enum(),
-            ],
-        )?;
-        Self::map(self.builder.build_unreachable())?;
         // Restore translator state (dispatch blocks are already
         // terminated; the fall-through path continues untouched).
         self.stack = saved_stack;
