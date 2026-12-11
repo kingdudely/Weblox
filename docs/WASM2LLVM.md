@@ -657,6 +657,29 @@ milestone 9.
   (memory reservation, grow, atomic parking), and the
   turn-cost comparison vs wasm2c.
 
+## Milestone 10 status: turn harness gated on host integration (spike 2026-12-11)
+
+A faithful `engine_us_median` comparison needs the real
+host pump (`weblox_deferred_pump` calls
+`main_loop_iteration` per rAF turn in the wasm2c host).
+A minimal driver spike (stub host + 4 GiB reservation)
+measured: `weblox_init` completes in ~5 ms under stubs;
+wasm malloc/free pairs cost 0.073 µs; the first
+`main_loop_iteration` faults at `weblox_f152213+98`
+(intrusive-list walk over a zeroed, host-uninitialized
+struct; effective fault address base+0xFFFFFFF4, i.e.
+the elision guard working as designed). Two further
+findings: engine-exported `malloc`/`free` interpose
+libc process-wide when linked into an executable
+(segfault before `main` — host integration must solve
+symbol interposition), and only two imports are called
+before the wall (`weblox_mem_atomic_notify` at init,
+`clock_time_get` in the loop). Remaining for milestone
+10 proper: host integration (import implementations
+with real semantics, memory reservation/grow, atomic
+parking, interposition solution), then the harness
+comparison at O0 and O2.
+
 ## Work order
 
 Each step has a gate; none of them needs this 7.6 GiB laptop, because the

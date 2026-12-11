@@ -10,6 +10,50 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm milestone 10 spike: engine initializes under stub host; main_loop_iteration needs real import semantics (2026-12-11)
+
+Measured locally 2026-12-11 with a minimal C driver
+(4 GiB PROT_NONE reservation + 256 MiB RW, generated stub
+host for all 348 imports, engine object emitted locally
+in 151.6 s chunked O0):
+
+- `weblox_init` (start function) completes in ~4–6 ms
+  with zero-returning stubs; only ONE import is called
+  during init (`weblox_mem_atomic_notify`, harmless).
+- Wasm `malloc`/`free` pair: **0.073 µs** per pair
+  (100k iterations, hot-cache dlmalloc path — indicative
+  only, not a turn cost).
+- **Symbol interposition trap (measured):** the engine
+  object exports wasm `malloc`/`free`/`realloc`/
+  `memalign`; linked directly into an executable they
+  hijack libc's allocator process-wide and segfault
+  before `main` (wasm malloc derefs a null
+  `weblox_memory_base`). The experiment renamed those
+  exports in a copy (`objcopy --redefine-syms`). The real
+  host integration must solve this properly (the host
+  cannot coexist with a global `malloc` from the engine).
+- First `main_loop_iteration` calls exactly one import,
+  WASI `clock_time_get`; with a correct implementation
+  (real CLOCK_MONOTONIC written through the result
+  pointer) the next wall is deterministic: SIGSEGV in
+  `weblox_f152213+98` (`add (%rcx,%rdx,1)` with
+  rdx=0xFFFFFFF4) via f1428 <- f145855 <- f145854 <-
+  f144722 <- f153319 <- f1032 <- f146303 <- f553 <- f552.
+  Disassembly: intrusive-list surgery
+  (`mem[arg1] - 12` deref) on a zeroed struct — the
+  engine expects a host-initialized list that stub
+  imports never populate. Not obviously a translator
+  bug: the effective address computation is the
+  elided-guard access pattern working as designed.
+- Conclusion: a true `engine_us_median` comparison
+  (wasm2c: 70–72 µs) requires host integration —
+  implementing the import surface against real host
+  behavior (starting with whatever registers the list
+  that f152213 walks), not more stubs. The turn harness
+  proper is therefore gated on that integration
+  milestone; this spike de-risks it (init + allocator
+  paths already run).
+
 ### wasm2llvm milestone 7 tail calls + milestone 9 step 1 (O2 pipelines, six triples): O2 object 355.9 MB at 1249 s emit (2026-12-10)
 
 Measured in Weblox CI run `48632795138` (all jobs green;
