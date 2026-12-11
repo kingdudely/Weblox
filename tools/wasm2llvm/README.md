@@ -142,7 +142,10 @@ build). Reproduce with
     translated (+9,026), zero `translate-error`, emit
     668.00 s / object 326,795,296 B — see FINDINGS. 54
     fixture tests.
-7. Tail calls (still open; 0 sites in the pinned module).
+7. **Tail calls (done).** `return_call(_indirect)` +
+   `call_ref`/`return_call_ref` with EH pops sequenced
+   before the call (0 sites pinned; fixture-proven incl.
+   throwing-tail-callee escapes the departed frame).
 8. **EH (done).** `try_table`/`throw`/`throw_ref` via a libc
    setjmp/longjmp handler stack (no personality/C++ runtime);
    catch_all sites emit a single landing block. Pinned gate:
@@ -156,7 +159,15 @@ build). Reproduce with
    atomic bounds checks omitted under a 4 GiB reservation +
    guard-page host contract (SIMD/bulk/alignment checks
    stay) — emit 117.62 s, RSS 6.3 GiB, object 797.5 MB.
-9. Full module at full O3, six triples from Ubuntu, symbol manifests.
+9. **Optimization + triples (step 1 done).** Curated
+   per-chunk IR pipelines at `--opt-level 1|2` (level 3 =
+   `default<O3>` experiment): O2 pinned object 355.9 MB
+   (was 797.5 MB at O0) at 1,249 s emit in its own CI job;
+   instanalyse abort measured and excluded. Six-triple
+   emission green (ELF via `ld.lld -r`; Mach-O/COFF emit
+   chunk-object sets — no relocatable linker available).
+   Remaining: full-O3 cost/benefit via the turn harness,
+   LTO across chunks, host integration.
 10. Turn harness vs wasm2c's 70–72 µs; targeted wasm-opt pre-pass
     (measured −24% downstream Wasmer compile, run 48323527160)
     re-evaluated against this translator.
