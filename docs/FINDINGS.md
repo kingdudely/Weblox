@@ -10,6 +10,103 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm br_table dedupe bug: repeated depths landed on the wrong block (2026-12-11)
+
+Measured locally 2026-12-11 (branch `host-rs-experimental`,
+llvm19 fixtures + re-emitted pinned O0 object, 132.5 s emit /
+156,294 translated / 0 stubbed). Root-caused via gdb
+differential execution against the C host (`build/weblox`):
+
+- **Bug:** in `Operator::BrTable` lowering
+  (`tools/wasm2llvm/src/body.rs`), repeated target depths were
+  deduplicated by indexing the per-case `eff_bb` vector with a
+  distinct-list position (`seen.iter().position(...)`). After
+  any repeat intervened, indices drifted: a repeated depth
+  reused an earlier case's block instead of its own first
+  occurrence's block. First occurrence of each depth was
+  correct, which is why shallow/unique-depth fixtures passed.
+- **Effect on the pinned module (measured):** guest func
+  152017's `br_table` (34 targets, depths 16 and 6 repeated)
+  sent chars `f`/`e`/`g` (indices 13/14/15, depth 16) to depth
+  22's merge and `a` (index 17, depth 6) likewise. The guest
+  `%f` formatting path (musl/fmt string builder) then skipped
+  its digit-generation call, returned a garbage length
+  (`0xDF8B21`), and reserved ~14 MB strings repeatedly:
+  guest heap chased 256 MiB → 584 MiB during ctors alone, and
+  `initialize()` futex-waited on a garbage word in a static
+  table at 15955960 (`want=0xD81822CF`) instead of spawning
+  pthread #1. The same path garbled every `%.1f` guest log
+  line (`+000…%.1fms`). Ruled out en route (each measured):
+  `performance.now()` origin, GPU strings, WebGPU flag, embind
+  type-register stubs, embind double-registration, TLS
+  globals (identical in both hosts at first futex), and a
+  growing-logical-memory-size allocator chase (real but
+  secondary — see driver entry below).
+- **Fix:** track effective blocks in a list parallel to the
+  distinct-depth list (`distinct_bb`) and reuse from there.
+  Regression fixtures: `br_table_repeated_depths` (the exact
+  f152017 repeat pattern), `br_table_deep_nesting` (30 void
+  blocks), `br_table_deep_value_blocks` (30 result blocks).
+  All 65 llvm19 tests pass. After the fix the driver matches
+  the C host at the first futex exactly (addr 19754124,
+  want 0, ~999 ms), prints correct timings
+  (`initialize() entered: +158.6ms`), and `initialize()`
+  completes.
+
+### wasm2llvm driver: fibre/worker scheduler runs engine main and turns (2026-12-11)
+
+Measured locally 2026-12-11 (driver debug + release, fixed O0
+engine object). Supersedes the "fibre/worker wall" conclusion
+of the entry below it.
+
+- **Execution model:** corosensei roots for engine main and
+  every `main_loop_iteration` turn, guest JSPI fibres
+  (`create_suspended_fiber_js`/`fiber_transfer_js`/
+  `fiber_destroy_js`), JSPI futex park/resume, and pthread
+  workers as fibres on the one OS thread. A switch snapshots
+  all 15 guest globals (`weblox_g0..g14`), the EH head/current
+  pair, and the trap-containment depth; workers start from a
+  pristine-globals template captured before `weblox_init`,
+  then install their own stack window + TLS via the guest's
+  own thread/TLS init. Worker creation is synchronous to the
+  ready point (thread/TLS init, mailbox arm, embind init),
+  mirroring `src/thread.c`'s ready semaphore; start routines
+  then run when the scheduler pumps them (typically while the
+  creator is parked in a futex wait).
+- **Measured:** ctors complete in 128 ms (debug driver) /
+  123 ms (release) with 0 contained traps (C host dummy run
+  in the same conditions: `ctors_ms=418` — contexts differ,
+  no speedup claimed). Engine main dispatch returns at its
+  first park in ~90 ms; `initialize()` completes (guest log
+  `initialize() total: 2324.0ms` including its ~1 s futex
+  waits). Workers spawn with C-host-identical pointers
+  (thread #1 `ptr=29497280 start=153721`, pool
+  `start=531` ×8, HTTP `start=153932` whose start routine
+  returns immediately against fetch stubs). 600 sampled
+  turns: median **5 µs** debug / **2 µs** release, p95
+  14 µs / 2 µs, 0 contained traps. The C host in the same
+  dummy-cookie headless conditions measures pump-phase
+  median 32 µs / p95 603 µs over 20,753 turns in 18 s.
+  **Not comparable:** driver samples exclude drain/mailbox/
+  pump phases, and there is no join, network, or rendering
+  (fetch and GL/WebGPU imports are stubs/no-ops), so turns
+  are idle loading-state iterations (turn 1 alone took
+  66 ms of worker-spawn work). The previously recorded
+  wasm2c 70–72 µs is joined-game steady state. An O0-vs-O2
+  turn comparison still needs a discriminating workload.
+- **Driver fidelity fixes in the same change:** logical
+  guest memory is now the full 4 GiB from the start
+  (`initial=max=65536` pages, `memory.grow` always fails,
+  `resize_heap` grants ≤4 GiB — verbatim `src/main.c`/
+  `src/host_info.c`; a growing logical size made the guest
+  allocator chase `memory.size()` upward); WASI
+  `clock_time_get` ids 1..3 return epoch-ms (not epoch ns,
+  which made the guest log year-9999 dates); the explicit
+  post-ctors `_embind_initialize_bindings` call was removed
+  (C-host parity, 35 bindings — measured not to be the
+  initialize blocker, but it mutated a guest registry
+  region); `emscripten_get_now` remains epoch-ms.
+
 ### wasm2llvm driver: constructors now complete (0 traps); engine-main probe identifies the fibre/worker wall (2026-12-11)
 
 Measured locally 2026-12-11 (branch `host-rs-experimental`,

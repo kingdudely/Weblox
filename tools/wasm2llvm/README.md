@@ -177,6 +177,12 @@ build). Reproduce with
     assets); the engine-main probe blocks on the fibre/worker
     wall. Idle turns measure 5 µs and are not yet comparable.
     See [`driver/README.md`](driver/README.md) and FINDINGS.
+    **Update:** a br_table dedupe bug (repeated depths landing
+    on wrong merges) blocked guest `%f` formatting and hence
+    `initialize()`; fixed with regression fixtures. The driver
+    now runs engine main + JSPI fibres + worker fibres to
+    steady-state turns (600 sampled, median 2 µs release,
+    idle/no-network — not yet comparable; see FINDINGS).
 
 Iteration budget: edit → fixture verdict <10 s, edit → link-and-run
 <60 s, full module only in CI (`wasm2llvm-census.yml` pattern,

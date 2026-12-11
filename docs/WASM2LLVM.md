@@ -698,6 +698,30 @@ globals, so per-worker instances need a design decision —
 then O0/O2 turn comparison. Details in
 [`FINDINGS.md`](FINDINGS.md) 2026-12-11 driver entry.
 
+**Update 2026-12-11 (br_table fix + fibre/worker scheduler):**
+the initialize() wall above traced to a translator bug, not
+host semantics: `br_table` target dedupe indexed the per-case
+block list by distinct-list position, so repeated depths
+landed on wrong merges (guest func 152017's `%f` path skipped
+digit generation, reserved ~14 MB strings, and initialize()
+futex-waited on garbage; the same path garbled all `%.1f`
+guest logs). Fixed with a distinct-parallel block list plus
+three regression fixtures (repeated depths, 30-deep void and
+value blocks); all 65 llvm19 tests pass. The driver now runs
+engine main on a root fibre, JSPI guest fibres, futex
+park/resume, and pthread workers as cooperative fibres
+(per-fibre snapshot of all 15 guest globals + EH head +
+trap depth; workers from a pristine template plus their own
+stack/TLS via guest thread init). Measured: `initialize()`
+completes, workers spawn with C-identical pointers, 600
+turns at median 5 µs (debug) / 2 µs (release) with 0 traps —
+idle loading-state numbers, not comparable to the C host's
+32 µs dummy-condition pump median or the joined-game
+70–72 µs, because the driver has no join/network/render and
+samples exclude drain/pump phases. Remaining for milestone
+10 proper: a discriminating workload for O0-vs-O2 (heavy CI
+object), fetch/network host implementations, GL/WebGPU.
+
 ## Work order
 
 Each step has a gate; none of them needs this 7.6 GiB laptop, because the

@@ -5955,18 +5955,25 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                     // other targets edge straight from this block.
                     let orig_bb = self.cur_bb()?;
                     let mut seen: Vec<u32> = Vec::new();
+                    // Effective block per DISTINCT depth, parallel to
+                    // `seen`. (eff_bb below is per-CASE, duplicates
+                    // included, so indexing it by a seen-position
+                    // drifts after any repeat — measured on
+                    // f152017's br_table, where repeated depths 16/6
+                    // landed on depth 22's block.)
+                    let mut distinct_bb: Vec<BasicBlock<'ctx>> = Vec::new();
                     let mut eff_bb: Vec<BasicBlock<'ctx>> = Vec::with_capacity(depths.len());
                     for d in depths.iter() {
                         let idx = self.frame_index(*d)?;
-                        if seen.contains(d) {
-                            eff_bb.push(eff_bb[seen.iter().position(|x| x == d).unwrap()]);
+                        if let Some(pos) = seen.iter().position(|x| x == d) {
+                            eff_bb.push(distinct_bb[pos]);
                             continue;
                         }
                         seen.push(*d);
                         let exits = self.eh_exits(idx);
-                        if exits.is_empty() {
+                        let bb = if exits.is_empty() {
                             self.record_branch(idx)?;
-                            eff_bb.push(self.frames[idx].branch_bb);
+                            self.frames[idx].branch_bb
                         } else {
                             let tramp = self.append_bb("br_table.ehpop");
                             self.position(tramp);
@@ -5976,8 +5983,10 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
                             let target = self.record_branch(idx)?;
                             Self::map(self.builder.build_unconditional_branch(target))?;
                             self.position(orig_bb);
-                            eff_bb.push(tramp);
-                        }
+                            tramp
+                        };
+                        distinct_bb.push(bb);
+                        eff_bb.push(bb);
                     }
                     let default_bb = *eff_bb.last().expect("br_table default");
                     let cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = eff_bb[..eff_bb.len() - 1]
@@ -7143,6 +7152,107 @@ mod tests {
                 assert_eq!(f(-1), 99);
             },
         );
+    }
+
+    #[test]
+    fn br_table_deep_nesting() {
+        // 30 nested void blocks; br_table at the bottom targets
+        // every depth. After each block's end (inside its parent)
+        // a distinct constant is stored, so the result identifies
+        // exactly which depth the dispatch exited to.
+        let depth = 30i32;
+        let mut wat = String::from(
+            r#"(module (func (export "f") (param i32) (result i32) (local $r i32)
+                  (block $done (block $exit"#,
+        );
+        for i in 0..depth {
+            wat.push_str(&format!(" (block $b{i}"));
+        }
+        wat.push_str(" (br_table ");
+        for d in 0..depth {
+            wat.push_str(&format!("{d} "));
+        }
+        wat.push_str(&format!("{} (local.get 0))", depth));
+        for i in (0..depth).rev() {
+            wat.push_str(&format!(") (local.set $r (i32.const {})) (br $done)", 1000 + (29 - i) * 7));
+        }
+        wat.push_str(") (local.set $r (i32.const 9999))) (local.get $r)))");
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(&wat, "f", |f| unsafe {
+            for k in 0..depth {
+                assert_eq!(f(k), 1000 + k * 7, "br_table depth {k}");
+            }
+            assert_eq!(f(depth), 9999, "br_table default");
+            assert_eq!(f(-1), 9999, "br_table negative default");
+            assert_eq!(f(1000), 9999, "br_table large default");
+        });
+    }
+
+    #[test]
+    fn br_table_deep_value_blocks() {
+        let depth = 30i32;
+        let mut wat = String::from(
+            r#"(module (func (export "f") (param i32) (result i32) (local $r i32)
+                  (block $done (block $dflt (block $exit (result i32)"#,
+        );
+        for i in 0..depth {
+            wat.push_str(&format!(" (block $b{i} (result i32)"));
+        }
+        wat.push_str(" (i32.const 777) (br_table ");
+        for d in 0..=depth {
+            wat.push_str(&format!("{d} "));
+        }
+        wat.push_str(&format!("{} (local.get 0))", depth + 1));
+        for i in (0..depth).rev() {
+            wat.push_str(&format!(
+                ") (drop) (local.set $r (i32.const {})) (br $done) (i32.const 0)",
+                1000 + (29 - i) * 7
+            ));
+        }
+        wat.push_str(") (drop) (local.set $r (i32.const 8888)) (br $done)) (local.set $r (i32.const 9999))) (local.get $r)))");
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(&wat, "f", |f| unsafe {
+            for k in 0..depth {
+                assert_eq!(f(k), 1000 + k * 7, "value br_table depth {k}");
+            }
+            assert_eq!(f(depth), 8888, "value br_table exit depth");
+            assert_eq!(f(depth + 5), 9999, "value br_table default");
+            assert_eq!(f(-1), 9999, "value br_table negative default");
+        });
+    }
+
+    #[test]
+    fn br_table_repeated_depths() {
+        // Regression (pinned-module func 152017 pattern): repeated
+        // br_table depths after other depths intervened. The
+        // dedupe reused eff_bb[seen_position], but eff_bb is
+        // per-case (duplicates included), so indices drifted and
+        // repeated depths landed on the wrong block (depth 16
+        // went to depth 22's merge), corrupting guest snprintf
+        // float formatting and every downstream initialize() path
+        // that depended on it (measured 2026-12-11 via driver).
+        let depth = 30i32;
+        let pattern: [i32; 19] = [4, 22, 22, 16, 22, 9, 6, 16, 16, 16, 22, 6, 22, 2, 5, 3, 10, 1, 4];
+        let mut wat = String::from(
+            r#"(module (func (export "f") (param i32) (result i32) (local $r i32)
+                  (block $done (block $exit"#,
+        );
+        for i in 0..depth {
+            wat.push_str(&format!(" (block $b{i}"));
+        }
+        wat.push_str(" (br_table ");
+        for d in pattern {
+            wat.push_str(&format!("{d} "));
+        }
+        wat.push_str(&format!("{} (local.get 0))", depth));
+        for i in (0..depth).rev() {
+            wat.push_str(&format!(") (local.set $r (i32.const {})) (br $done)", 1000 + (29 - i) * 7));
+        }
+        wat.push_str(") (local.set $r (i32.const 9999))) (local.get $r)))");
+        with_jit::<unsafe extern "C" fn(i32) -> i32>(&wat, "f", |f| unsafe {
+            for (case, d) in pattern.iter().enumerate() {
+                assert_eq!(f(case as i32), 1000 + d * 7, "case {case} depth {d}");
+            }
+            assert_eq!(f(100), 9999, "default");
+        });
     }
 
     #[test]
