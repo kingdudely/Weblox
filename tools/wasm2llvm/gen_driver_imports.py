@@ -44,6 +44,14 @@ REAL = {
     "w2c_env_get_hardware_concurrency",
     "w2c_env_emscripten_num_logical_cores",
     "w2c_env_emscripten_get_heap_max",
+    # Fibre/worker model (driver/src/fibers.rs, adapted from
+    # rust/crates/weblox-engine/src/fibers.rs + src/thread.c).
+    "w2c_env___asyncjs__create_suspended_fiber_js",
+    "w2c_env___asyncjs__fiber_transfer_js",
+    "w2c_env_fiber_destroy_js",
+    "w2c_env_emscripten_unwind_to_js_event_loop",
+    "w2c_env_emscripten_exit_with_live_runtime",
+    "w2c_env___pthread_create_js",
 }
 
 RTYPE = {

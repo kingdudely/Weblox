@@ -278,13 +278,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_exit_pointerlock() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_exit_with_live_runtime() -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_exit_with_live_runtime"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_exit_with_live_runtime"); }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_is_mouse_sourced_event() -> i32 {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_is_mouse_sourced_event"); }
@@ -545,29 +538,6 @@ pub unsafe extern "C" fn w2c_env_js_external_content_sharing_deliver(_a0: i32, _
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_js_external_content_sharing_deliver"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_js_external_content_sharing_deliver"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__fiber_transfer_js(_a0: i32, _a1: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__fiber_transfer_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__fiber_transfer_js"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_fiber_destroy_js(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_fiber_destroy_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_fiber_destroy_js"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__create_suspended_fiber_js(_a0: i32, _a1: i32, _a2: i32, _a3: i32, _a4: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__create_suspended_fiber_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__create_suspended_fiber_js"); }
-    return 0;
 }
 
 #[unsafe(no_mangle)]
@@ -2338,21 +2308,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_check_blocking_allowed() -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_emscripten_check_blocking_allowed"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_check_blocking_allowed"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___pthread_create_js(_a0: i32, _a1: i32, _a2: i32, _a3: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___pthread_create_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___pthread_create_js"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_unwind_to_js_event_loop() -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_unwind_to_js_event_loop"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_unwind_to_js_event_loop"); }
 }
 
 #[unsafe(no_mangle)]

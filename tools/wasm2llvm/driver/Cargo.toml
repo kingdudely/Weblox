@@ -11,6 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+# Same pin as the Rust host workspace (rust/Cargo.toml): machine-stack
+# switching for fibres/roots/workers in src/fibers.rs.
+corosensei = { version = "0.3.4", default-features = false, features = ["default-stack"] }
 
 [profile.release]
 opt-level = 2

@@ -72,6 +72,35 @@ unsafe fn write_guest_u32(address: u32, value: u32) -> bool {
     guest_write(address, &value.to_le_bytes())
 }
 
+/// Crate-visible guest pointer (fibers.rs stack save/restore,
+/// worker init reads).
+pub(crate) unsafe fn guest_ptr_pub(addr: u32, len: usize) -> Option<*mut u8> {
+    unsafe { guest_ptr(addr, len) }
+}
+
+pub(crate) unsafe fn guest_write_pub(addr: u32, bytes: &[u8]) -> bool {
+    unsafe { guest_write(addr, bytes) }
+}
+
+/// Descriptor fn pointer for a table index (worker start
+/// routines run through the descriptor table, pure ABI:
+/// `fn(arg)`), or None for null/out-of-range slots.
+pub fn table_desc_fn(idx: u32) -> Option<*const c_void> {
+    if idx as usize >= TABLE_SIZE {
+        return None;
+    }
+    let desc = unsafe { weblox_table0[idx as usize] };
+    if desc.is_null() {
+        return None;
+    }
+    let f = unsafe { (*desc).fn_ptr };
+    if f.is_null() {
+        None
+    } else {
+        Some(f)
+    }
+}
+
 fn dlog(args: core::fmt::Arguments<'_>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DRIVER_LOG").is_some()) {
@@ -81,39 +110,31 @@ fn dlog(args: core::fmt::Arguments<'_>) {
 }
 
 // ---------------------------------------------------------------------------
-// Memory grow: the reservation already spans the whole memory32 space
-// (PROT_NONE); growing commits more of it RW.
+// Memory size/grow. The C host allocates the guest memory with
+// initial_pages == max_pages == 65536 (src/main.c allocate_memory):
+// the logical size is the full 4 GiB from the start, memory.grow
+// always fails, and the guest allocator (dlmalloc/mimalloc sbrk)
+// therefore never chases a growing memory.size(). Measured
+// 2026-12-11: with a growing logical size (256 MiB initial) the
+// guest allocator expanded the heap in ~14 MiB resize_heap steps
+// to 584 MiB during ctors alone, heap object addresses diverged
+// from the C host, and initialize() futex-waited on a garbage word
+// instead of spawning pthread #1. The driver now mirrors the C
+// host exactly: constant 4 GiB logical length (the whole
+// reservation is mprotect'd RW, faulted in on touch), grow fails.
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weblox_memory_grow(delta: i32) -> i32 {
-    let len = mem_len();
-    let prev_pages = (len / PAGE_SIZE) as i64;
-    if delta < 0 {
-        return -1;
+    dlog(format_args!("[grow] delta_pages={delta}\n"));
+    // memory.grow(0) reports the current size; any positive grow
+    // would exceed the 65536-page maximum and fails, exactly as
+    // wasm-rt reports for a memory allocated at its maximum.
+    if delta == 0 {
+        (mem_len() / PAGE_SIZE) as i32
+    } else {
+        -1
     }
-    let new_len = len + (delta as u64) * PAGE_SIZE;
-    if new_len > (1u64 << 32) {
-        return -1;
-    }
-    if new_len > len {
-        let base = mem_base();
-        if base.is_null() {
-            return -1;
-        }
-        let rc = unsafe {
-            libc::mprotect(
-                base.add(len as usize) as *mut c_void,
-                (new_len - len) as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        if rc != 0 {
-            return -1;
-        }
-        unsafe { weblox_memory_len = new_len };
-    }
-    prev_pages as i32
 }
 
 // ---------------------------------------------------------------------------
@@ -125,14 +146,27 @@ const WASI_EIO: u32 = 29;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wasi_snapshot_preview1_clock_time_get(
-    _clock_id: u32,
+    clock_id: u32,
     _precision: u64,
     out_ptr: u32,
 ) -> u32 {
-    let ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+    // Verbatim C-host semantics (src/imports.c): id 0 is wall-clock
+    // epoch ns; ids 1..3 are performance.now() epoch-ms converted
+    // back to ns (WebClient.js), NOT a monotonic-since-boot epoch.
+    // Returning epoch ns for ids 1..3 made the guest add its own
+    // timeOrigin again and log year-9999 dates (measured
+    // 2026-12-11). Other ids read as 0.
+    let ns = if clock_id == 0 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    } else if (1..=3).contains(&clock_id) {
+        let ms = w2c_env_emscripten_get_now();
+        if ms > 0.0 { (ms * 1_000_000.0) as u64 } else { 0 }
+    } else {
+        0
+    };
     if unsafe { guest_write(out_ptr, &ns.to_le_bytes()) } {
         WASI_ESUCCESS
     } else {
@@ -212,6 +246,21 @@ const MAILBOX_FN: u32 = 0xFFFF_FFFF;
 
 static QUEUE: Mutex<VecDeque<(u32, u32)>> = Mutex::new(VecDeque::new());
 static SCHEDULED: AtomicBool = AtomicBool::new(true);
+/// rAF turns may only start after prepare (weblox_prepare calls
+/// weblox_deferred_enable_turns first, src/prepare.c).
+static TURNS_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn scheduled() -> bool {
+    SCHEDULED.load(Ordering::Relaxed)
+}
+
+pub fn turns_ready() -> bool {
+    TURNS_READY.load(Ordering::Relaxed)
+}
+
+pub fn enable_turns() {
+    TURNS_READY.store(true, Ordering::Release);
+}
 static MAILBOX_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn queue_push(fn_index: u32, arg: u32) {
@@ -318,38 +367,23 @@ pub fn drain_queue() -> usize {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_emscripten_resize_heap(want: u32) -> u32 {
-    // Adapted from the Rust host (which checks against its
-    // max-reserved g_mem.size): our reservation spans the full
-    // address space PROT_NONE, so granting = committing RW
-    // pages up to `want` (page-rounded), exactly like
-    // weblox_memory_grow. Deny only beyond 4 GiB.
-    let want = want as u64;
-    let len = mem_len();
-    if want <= len {
-        return 1;
-    }
-    let rounded = (want + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE;
-    if rounded > (1u64 << 32) {
+    // Verbatim C-host semantics (src/host_info.c): the guest memory
+    // is reserved at its module maximum (4 GiB logical, this
+    // driver's weblox_memory_len) and never shrinks, so answering 1
+    // for any want inside the reservation is correct; dlmalloc
+    // calls this on (nearly) every sbrk. The whole reservation is
+    // already RW (faulted in on touch), so there is nothing to
+    // commit. The earlier driver version committed pages up to
+    // `want` AND raised the logical length, which changed
+    // memory.size() under the guest allocator (see the memory
+    // section above) and diverged heap layout from the C host.
+    dlog(format_args!("[resize_heap] want={want}\n"));
+    if (want as u64) <= mem_len() {
+        1
+    } else {
         eprintln!("[host] resize_heap({want}) denied");
-        return 0;
+        0
     }
-    let base = mem_base();
-    if base.is_null() {
-        return 0;
-    }
-    let rc = unsafe {
-        libc::mprotect(
-            base.add(len as usize) as *mut c_void,
-            (rounded - len) as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-        )
-    };
-    if rc != 0 {
-        eprintln!("[host] resize_heap({want}) mprotect failed");
-        return 0;
-    }
-    unsafe { weblox_memory_len = rounded };
-    1
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +506,150 @@ fn wake_matching(address: u32, count: u32) -> u32 {
     woken
 }
 
+// ---------------------------------------------------------------------------
+// Parked fibre waits (port of the js_waiter half of src/atomics.c):
+// a JSPI futex wait or an atomic wait reached ON a fibre parks
+// that fibre; the scheduler (host::pump_parked) resumes it on
+// notify, deadline, guest-word change, or the bounded synthetic
+// counter wake. Waits reached on the host stack keep the
+// blocking fallback above (the C host's host-stack branch).
+// ---------------------------------------------------------------------------
+
+struct ParkedWait {
+    // Fibre handle (thread-local by construction; only ever
+    // touched on the scheduler thread).
+    fiber: *mut c_void,
+    address: u32,
+    expected: u64,
+    width: u32,
+    deadline: Option<Instant>,
+    armed_at: Instant,
+    signaled: bool,
+    used: bool,
+}
+
+unsafe impl Send for ParkedWait {}
+
+static PARKED: Mutex<Vec<ParkedWait>> = Mutex::new(Vec::new());
+// Bounded fallback: a lost guest writer must not turn every boot
+// wait into an endless synthetic counter loop (src/atomics.c).
+static SYNTHETIC_WAKES: AtomicU32 = AtomicU32::new(0);
+const JS_SYNTHETIC_DELAY: Duration = Duration::from_millis(50);
+const JS_SYNTHETIC_MAX_WANT: u64 = 16;
+
+/// Park the calling fibre on a futex/atomic wait. Pre-checks
+/// mirror `weblox_atomic_wait_js`: not-equal returns 1 at once,
+/// a zero timeout returns 2. Caller must be on a fibre.
+unsafe fn park_wait(
+    address: u32,
+    expected: u64,
+    timeout: Option<Duration>,
+    width: u32,
+) -> u32 {
+    match unsafe { load_word(address, width) } {
+        Some(v) if v == expected => {}
+        _ => return WAIT_NOT_EQUAL,
+    }
+    if timeout == Some(Duration::ZERO) {
+        return WAIT_TIMED_OUT;
+    }
+    let handle = crate::fibers::current_handle();
+    {
+        let mut parked = PARKED.lock().unwrap();
+        parked.push(ParkedWait {
+            fiber: handle,
+            address,
+            expected,
+            width,
+            deadline: timeout.map(|d| Instant::now() + d),
+            armed_at: Instant::now(),
+            signaled: false,
+            used: true,
+        });
+    }
+    let code = crate::fibers::park();
+    {
+        let mut parked = PARKED.lock().unwrap();
+        parked.retain(|w| w.fiber != handle);
+    }
+    code
+}
+
+/// Scheduler pump: resume every parked waiter that is signalled,
+/// expired, whose guest word changed, or due a synthetic wake.
+/// Mirrors `weblox_atomic_pump` (src/atomics.c). Host stack only.
+pub fn pump_parked() -> usize {
+    if !crate::fibers::on_host_stack() {
+        return 0;
+    }
+    let mut ready: Vec<(*mut c_void, u32)> = Vec::new();
+    {
+        let mut parked = PARKED.lock().unwrap();
+        if parked.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        for w in parked.iter_mut() {
+            if !w.used {
+                continue;
+            }
+            let mut code: Option<u32> = None;
+            if w.signaled {
+                code = Some(0);
+            } else if let Some(d) = w.deadline {
+                if now >= d {
+                    code = Some(2);
+                }
+            }
+            if code.is_none() {
+                // The published engine has no-op wasm
+                // Atomics.notify stubs, so a guest word changed
+                // by a worker is the only wake signal for many
+                // waits (src/atomics.c weblox_atomic_pump).
+                if let Some(v) = unsafe { load_word(w.address, w.width) } {
+                    if v != w.expected {
+                        code = Some(0);
+                    }
+                }
+            }
+            if code.is_none()
+                && w.deadline.is_none()
+                && w.width == 4
+                && w.expected < JS_SYNTHETIC_MAX_WANT
+                && now.duration_since(w.armed_at) >= JS_SYNTHETIC_DELAY
+                && SYNTHETIC_WAKES.load(Ordering::Relaxed) < 8
+            {
+                // The guest wake shim raises this counter with
+                // i64.atomic.rmw.add(1<<32) before notifying;
+                // reproduce the write exactly (low-word +1).
+                unsafe {
+                    if let Some(p) = guest_ptr(w.address, 4) {
+                        let prev = (&*(p as *const AtomicU32)).fetch_add(1, Ordering::SeqCst);
+                        eprintln!(
+                            "[notify] synthetic addr={} want={} value={prev}->{}",
+                            w.address,
+                            w.expected,
+                            prev + 1
+                        );
+                    }
+                }
+                SYNTHETIC_WAKES.fetch_add(1, Ordering::Relaxed);
+                code = Some(0);
+            }
+            if let Some(c) = code {
+                w.used = false;
+                ready.push((w.fiber, c));
+            }
+        }
+        parked.retain(|w| w.used);
+    }
+    let n = ready.len();
+    for (handle, code) in ready {
+        unsafe { crate::fibers::resume_parked(handle, code) };
+    }
+    n
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weblox_mem_atomic_wait32(
     address: u64,
@@ -483,7 +661,11 @@ pub unsafe extern "C" fn weblox_mem_atomic_wait32(
     } else {
         Some(Duration::from_nanos(timeout_ns as u64))
     };
-    unsafe { wait_for_value(address as u32, expected as u64, timeout, 4) }
+    if crate::fibers::on_fibre() {
+        unsafe { park_wait(address as u32, expected as u64, timeout, 4) }
+    } else {
+        unsafe { wait_for_value(address as u32, expected as u64, timeout, 4) }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -497,25 +679,39 @@ pub unsafe extern "C" fn weblox_mem_atomic_wait64(
     } else {
         Some(Duration::from_nanos(timeout_ns as u64))
     };
-    unsafe { wait_for_value(address as u32, expected, timeout, 8) }
+    if crate::fibers::on_fibre() {
+        unsafe { park_wait(address as u32, expected, timeout, 8) }
+    } else {
+        unsafe { wait_for_value(address as u32, expected, timeout, 8) }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weblox_mem_atomic_notify(address: u64, count: u32) -> u32 {
-    wake_matching(address as u32, count)
+    let mut woken = wake_matching(address as u32, count);
+    if woken < count {
+        let mut parked = PARKED.lock().unwrap();
+        for w in parked.iter_mut() {
+            if woken >= count {
+                break;
+            }
+            if w.used && !w.signaled && w.address == address as u32 {
+                w.signaled = true;
+                woken += 1;
+            }
+        }
+    }
+    woken
 }
 
 /// JSPI `Atomics.waitAsync` bridge (port of src/futex.c's timeout
-/// conversion + the C host's blocking fallback in
-/// `weblox_atomic_wait_js`). In the full host a main-thread wait
-/// parks the calling fibre and the pump resumes it; the driver
-/// has no fibres, so it takes the branch the C host uses for a
-/// wait reached from a host-stack callback: block in
-/// wait_for_value, servicing the deferred queue (and through it
-/// the guest mailbox) every few milliseconds. Returning
-/// "timed out" (2) immediately for an infinite wait would make
-/// the engine retry in a tight loop (measured in the stub probe:
-/// ~24M calls in 30 s); blocking is the faithful fallback.
+/// conversion + `weblox_atomic_wait_js`). On a fibre the wait
+/// parks it (pump_parked resumes); on the host stack it blocks
+/// in wait_for_value servicing the deferred queue, exactly the
+/// C host's host-stack branch. Returning "timed out" (2)
+/// immediately for an infinite wait would make the engine retry
+/// in a tight loop (measured in the stub probe: ~24M calls in
+/// 30 s); parking/blocking is the faithful behaviour.
 /// Timeout conversion mirrors src/futex.c exactly: non-positive
 /// or NaN clamps to 0, huge/infinite stays -1 (forever), else
 /// ceil(ms * 1e6) nanoseconds. Returns 0 woken / 1 not-equal /
@@ -541,13 +737,64 @@ pub unsafe extern "C" fn w2c_env___asyncjs__rbxFutexWaitMainJspi(
         eprintln!(
             "[futex] first wait addr={address} want={value} timeout={timeout_ms}ms ns={timeout_ns}"
         );
+        // Diagnostic dump (first wait only): which guest object is
+        // being waited on, and is the thread/stack state sane?
+        unsafe {
+            extern "C" {
+                static mut weblox_g0: u32;
+                static mut weblox_g1: u32;
+                static mut weblox_g2: u32;
+                static mut weblox_g3: u32;
+                static mut weblox_g4: u32;
+                static mut weblox_g5: u32;
+                static mut weblox_g6: u32;
+                static mut weblox_g7: u32;
+                static mut weblox_eh_head: *mut c_void;
+                static mut weblox_eh_current: *mut c_void;
+                fn wasm_pthread_self() -> u32;
+            }
+            eprintln!(
+                "[futex] ctx pthread_self={} main={} g1={} g2={} g3={} g4={} g5={} sp(g0)={} end(g6)={} base(g7)={} eh_head={:p} eh_cur={:p}",
+                wasm_pthread_self(),
+                MAIN_PTR.load(Ordering::Relaxed),
+                weblox_g1, weblox_g2, weblox_g3, weblox_g4, weblox_g5,
+                weblox_g0, weblox_g6, weblox_g7,
+                weblox_eh_head, weblox_eh_current
+            );
+            let tcb = MAIN_PTR.load(Ordering::Relaxed);
+            if let Some(p) = guest_ptr(tcb + 100, 16) {
+                let mbp = core::ptr::read_unaligned(p.add(4) as *const u32);
+                eprintln!("[futex] tcb+104 mailbox_ptr={mbp}");
+                if let Some(mb) = guest_ptr(mbp, 64) {
+                    let mut line = String::from("[futex] mailbox:");
+                    for k in 0..16 {
+                        let w = core::ptr::read_unaligned(mb.add(k * 4) as *const u32);
+                        line.push_str(&format!(" {w}"));
+                    }
+                    eprintln!("{line}");
+                }
+            }
+            let lo = address.saturating_sub(64);
+            if let Some(p) = guest_ptr(lo, 256) {
+                let mut line = String::from("[futex] mem:");
+                for k in 0..64 {
+                    let w = core::ptr::read_unaligned(p.add(k * 4) as *const u32);
+                    line.push_str(&format!("{}{w:#x}", if k == 16 { "*" } else { " " }));
+                }
+                eprintln!("{line}");
+            }
+        }
     }
     let timeout = if timeout_ns < 0 {
         None
     } else {
         Some(Duration::from_nanos(timeout_ns as u64))
     };
-    unsafe { wait_for_value(address, value as u64, timeout, 4) }
+    if crate::fibers::on_fibre() {
+        unsafe { park_wait(address, value as u64, timeout, 4) }
+    } else {
+        unsafe { wait_for_value(address, value as u64, timeout, 4) }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +851,17 @@ fn cleanup_box(id: u32) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env__emscripten_thread_mailbox_await(id: u32) {
+    eprintln!("[mailbox] await id={id} main={}", id == MAIN_PTR.load(Ordering::Relaxed));
     if ensure(id, true).is_none() {
+        return;
+    }
+    if id != MAIN_PTR.load(Ordering::Relaxed) && id != 0 {
+        // Worker path (src/mailbox.c): arm only, never block and
+        // never drain the main queue from a worker's stack.
+        let mut boxes = REGISTRY.lock().unwrap();
+        if let Some(mailbox) = boxes.iter_mut().find(|b| b.used && b.id == id) {
+            mailbox.armed = true;
+        }
         return;
     }
     // Main-thread path (Rust host): arm, run a loop turn, return.
@@ -615,17 +872,25 @@ pub unsafe extern "C" fn w2c_env__emscripten_thread_mailbox_await(id: u32) {
     }
 }
 
+/// Arm a worker's mailbox without draining (worker init path in
+/// fibers.rs; same semantics as the worker branch above).
+pub fn worker_mailbox_arm(id: u32) {
+    unsafe { w2c_env__emscripten_thread_mailbox_await(id) }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env__emscripten_notify_mailbox_postmessage(
     target: u32,
     self_id: u32,
 ) {
     if target == 0 || target == MAIN_ID.load(Ordering::Relaxed) || target == self_id {
-        // Single-threaded driver: every post is a local turn.
+        // Main/self posts are local turns on this cooperative
+        // scheduler (the guest ring is serviced by drain_queue).
         mailbox_pending();
         return;
     }
     signal(target);
+    crate::fibers::signal_worker(target);
 }
 
 #[unsafe(no_mangle)]
@@ -816,7 +1081,11 @@ fn info_string(key: &str) -> String {
         "cpuLogicalCount" => cpu_count().to_string(),
         "architecture" => "x86_64".to_string(),
         "language" => "en-us".to_string(),
-        // gpuVendor/gpuRenderer: no GL in the driver (see above).
+        // gpuVendor/gpuRenderer: no GL in the driver (see above);
+        // env overrides exist for controlled A/B probes against the
+        // C host (which reads them from its GL context).
+        "gpuVendor" => std::env::var("WC_GPU_VENDOR").unwrap_or_default(),
+        "gpuRenderer" => std::env::var("WC_GPU_RENDERER").unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -945,6 +1214,14 @@ static CLOCK_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn now_ms() -> f64 {
     CLOCK_START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+/// Anchor `performance.now()` at process start, as the C host's
+/// `g_start_ns` is set during asm_const init (before prepare):
+/// lazy anchoring on first call made the guest see ~0 ms at
+/// `initialize()` where the C host sees hundreds of ms.
+pub fn init_clock() {
+    let _ = CLOCK_START.get_or_init(Instant::now);
 }
 
 fn random_u32() -> u32 {
@@ -1679,6 +1956,9 @@ fn prep_call(name: &str, args: &[EmbArg<'_>]) -> bool {
 /// (documented above): HTTP join injection and the
 /// authenticated-user / browser-tracker bindings (no network).
 pub fn prepare_min_config() -> usize {
+    // weblox_prepare enables rAF turns before configuring
+    // (src/prepare.c); the scheduler gates turn launches on it.
+    enable_turns();
     let mut failures = 0usize;
     let no_bind = std::env::var_os("WC_NOBIND").is_some_and(|v| !v.is_empty());
     let settings = add_application_base_url(&settings_json());
