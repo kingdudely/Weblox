@@ -183,6 +183,14 @@ build). Reproduce with
     now runs engine main + JSPI fibres + worker fibres to
     steady-state turns (600 sampled, median 2 µs release,
     idle/no-network — not yet comparable; see FINDINGS).
+    **Update:** real fetch (libcurl, disk-mirror cache), OPFS,
+    and time/canvas misc imports; a host-snapshot poison bug
+    (nested dispatch overwriting the host snapshot with a
+    creator fibre's globals, so turns ran on worker #1's
+    TCB/TLS and panicked `4472ae0-Event,10`) is fixed — the
+    engine now reaches `launchUGCGame` → join attempt →
+    `joinGameFailed state=12`, the C host's dummy-cookie
+    endpoint. GL/WebGPU remains the next wall.
 
 Iteration budget: edit → fixture verdict <10 s, edit → link-and-run
 <60 s, full module only in CI (`wasm2llvm-census.yml` pattern,

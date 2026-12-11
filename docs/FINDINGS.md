@@ -10,6 +10,79 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm driver: real fetch/OPFS/misc imports; turn roots inherit worker globals (host-snapshot poison) fixed (2026-12-11)
+
+Measured locally 2026-12-11 (branch `host-rs-experimental`,
+driver release, fixed O0 engine object
+`/tmp/opencode/m10/pinned-o0-fixed.o`). Supersedes the
+"fetch stubs" caveat in the driver-scheduler entry below.
+
+- **Fetch is real** (`driver/src/fetch.rs`, port of
+  `src/http.c` + `src/fetch.c`): libcurl easy performs on an
+  8-thread IO pool (no cross-request connection reuse — the C
+  host's shared `CURLM*` pool is the deviation), owner-keyed
+  completion queues (guest `pthread_self` captured at
+  `start_fetch`; the C host's thread-local state cannot map to
+  fibres on one OS thread). Main-owned jobs finish on the
+  scheduler host stack; worker-owned jobs inside the worker
+  mailbox service, mirroring `weblox_worker_service` order.
+  Measured: the worker's telemetry POST
+  (`apis.roblox.com/experience-signals-ingest`) completes 200
+  in ~425–476 ms and its callback is delivered on the worker;
+  `js_fetch_file` serves the local mirror and downloads misses
+  (InExperience model 15,714,082 B, fonts, shader pack),
+  caching CDN bodies + `.hdr` sidecars under `data/content`
+  exactly as `src/fetch.c` does. Join-reply gameFqdn patching
+  is not ported.
+- **OPFS is real** (`driver/src/opfs.rs`, port of
+  `src/opfs.c`, `data/opfs` root), as is the misc batch in
+  `host.rs` (time `_gmtime/_localtime/_mktime/_tzset_js`,
+  `outn`/`errn`, keepalive push, page-visible, keyboard-layout,
+  DPR 1.0, 1280×720 canvas getters/setter, capability getters,
+  crash-attribute/report-crash to `weblox-crash.log` without
+  the native backtrace). Guest log dates and canvas line now
+  read `2026-12-11T…` / `Canvas: 1280x720 CSS (effective
+  dpr=1.00)` instead of 1900/0.00. Remaining fired stubs:
+  embind `register_*` type recorders (the C host only records
+  names there too), input-callback registrations (no event
+  source in the driver; never fired, matching a headless idle
+  window), and `emscripten_webgl_create_context` (GL/WebGPU is
+  the next wall; the guest falls back and keeps loading).
+- **Host-snapshot poison (the Event,10 panic):** a nested
+  `host_dispatch` (worker creation from inside a fibre)
+  captured the CREATOR fibre's globals into the host snapshot
+  (`capture_into(host)` at the dispatch loop top), permanently
+  replacing the host-stack (main) state. Every later turn root
+  was snapshotted from the poisoned host stack and ran with
+  worker #1's TCB/TLS/stack (measured: turn-entry
+  `g3=29497280`, guest logs `launchUGCGame` on thread
+  `1c217c0` vs the C host's main `f362c0`). The turn then
+  panicked deterministically after the InExperience model
+  load: `RSL - panic: 4472ae0-Event,10` (guest elapsed ~5.8 s,
+  in `main_loop_iteration`, 1 contained trap from the abort
+  path). Ruled out en route (each measured): drain-on-host-stack
+  re-entry (`DRIVER_DRAIN=0` still panicked), OPFS stubs (real
+  OPFS still panicked), synchronous `js_fetch_file` blocking
+  (panic persisted on local hits). Fix: capture into the host
+  snapshot only when the current fibre is the host fibre; the
+  outermost dispatch already saved the true host state.
+- **After the fix:** turns run on main globals
+  (`g3=15950528`, initial stack/TLS), 0 contained traps over
+  200,010 turns (median 3 µs, p95 67 µs in the 200k-turn run;
+  median 2 µs / p95 13 µs over 60k sampled in the misc-batch
+  run — idle post-join-failure turns, still not comparable to
+  joined-game numbers). The engine reaches the same endpoint
+  as the C host in identical dummy-cookie conditions
+  (`joinGameFailed state=12` after its own gamejoin attempt;
+  C host dummy run: `turns=29917`, same state=12): `initialize`
+  → `launchUGCGame` → `join: initialized dm` → scripts loaded
+  → font/shader/texture `js_fetch_file` burst → join failure.
+  One exit-time abort (`trap with no guarded frame`) was
+  observed once after the stats print in a 2,000-turn
+  diagnostic build and not reproduced in three clean runs;
+  the fetch IO pool now joins its threads at shutdown
+  regardless, so exit handlers cannot race libcurl.
+
 ### wasm2llvm br_table dedupe bug: repeated depths landed on the wrong block (2026-12-11)
 
 Measured locally 2026-12-11 (branch `host-rs-experimental`,

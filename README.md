@@ -239,7 +239,11 @@ here if it needs to be visible from the README).
   turns (600 sampled, median 2 µs release in idle
   no-network state — not comparable to wasm2c's 70–72 µs
   joined-game turns or the C host's 32 µs dummy-condition
-  pump median).
+  pump median). Real fetch/OPFS/time/canvas imports followed,
+  plus a host-snapshot fix (nested dispatch poisoned turn
+  roots with worker globals → `4472ae0-Event,10` panic): the
+  engine now reaches the C host's dummy-cookie endpoint
+  (`joinGameFailed state=12`) through `launchUGCGame`.
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

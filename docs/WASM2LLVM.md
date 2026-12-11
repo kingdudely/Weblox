@@ -722,6 +722,32 @@ samples exclude drain/pump phases. Remaining for milestone
 10 proper: a discriminating workload for O0-vs-O2 (heavy CI
 object), fetch/network host implementations, GL/WebGPU.
 
+**Update 2026-12-11 (fetch/OPFS/misc + host-snapshot fix):**
+fetch (`emscripten_start_fetch` family + `js_fetch_file` with
+the `src/fetch.c` disk mirror), OPFS, and the time/canvas/
+capability misc imports are now real (libcurl FFI on an IO
+pool; owner-keyed completions delivered on the scheduler for
+main and in worker mailbox service for workers, mirroring the
+C host's pump placement). A driver bug then surfaced: nested
+`host_dispatch` overwrote the host snapshot with the creator
+fibre's globals during worker creation, so every turn root
+ran with worker #1's TCB/TLS/stack and panicked
+`4472ae0-Event,10` after the InExperience load. Fixed by
+capturing the host snapshot only on the host stack. The
+engine now reaches the C host's dummy-condition endpoint
+(`joinGameFailed state=12`, no cookie): initialize →
+launchUGCGame → join init → scripts/fonts/shaders load →
+join failure, 0 contained traps over 200k turns. Idle
+post-failure turns (median 2–4 µs) still do not discriminate
+opt levels; the discriminating workload is startup-to-join-
+failure wall time (15 MB model parse + asset burst), to be
+measured against the heavy-workflow O2 object (manual runs
+now upload it as an artifact). Remaining: GL/WebGPU context
+imports (guest falls back today), input event sources,
+join-reply patching + authenticated-user prepare steps for a
+real-cookie run. Details in `FINDINGS.md` 2026-12-11
+fetch/host-snapshot entry.
+
 ## Work order
 
 Each step has a gate; none of them needs this 7.6 GiB laptop, because the
