@@ -53,6 +53,27 @@ in 151.6 s chunked O0):
   proper is therefore gated on that integration
   milestone; this spike de-risks it (init + allocator
   paths already run).
+- **Driver follow-up (same day):** `tools/wasm2llvm/driver`
+  now links the engine with copy-adapted real Rust-host
+  impls (WASI ×6, atomics, deferred queue + descriptor
+  drain, mailbox, resize_heap/grow via mprotect, thread
+  TCB flag, full asm_const dispatch port of
+  `src/asm_const.c`). Measured: init ~5 ms; constructors
+  still trap once (contained via signal handler +
+  guest-stack reset, mirroring `guarded_call` coarsely)
+  inside guest futex/once-init (f1033 alignment guard on
+  a word computed from partially-initialized guest
+  state; last imports before the trap are embind
+  registrations + asm_const key 9186665→0, faithful to
+  the C table); `main_loop_iteration` then turns at
+  median 5–7 µs idle (600 iters) — not comparable to the
+  host's 70–72 µs because guest init is incomplete.
+  Remaining: faithful fibers/deferred init completion
+  (thread/tls init exports, funcref filling), then the
+  real comparison. A hex-literal bug (`0x1_0000_000` =
+  256 MiB, not 4 GiB) in the driver's first reservation
+  code was caught by diagnostic printing and fixed to
+  `(1<<32)` forms.
 
 ### wasm2llvm milestone 7 tail calls + milestone 9 step 1 (O2 pipelines, six triples): O2 object 355.9 MB at 1249 s emit (2026-12-10)
 

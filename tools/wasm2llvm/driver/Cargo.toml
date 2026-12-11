@@ -1,0 +1,16 @@
+[package]
+name = "weblox-driver"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal turn driver for the wasm2llvm engine (host-integration spike)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "weblox-driver"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
