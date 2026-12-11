@@ -337,7 +337,9 @@ pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_category_list(
         total: 0,
         count: 0,
     };
-    list_dir(&mut builder, &dir, &name, true);
+    // C category_list enumerates with sized=0: the listing lines
+    // are unsized; only the totalp/countp out-params carry sizes.
+    list_dir(&mut builder, &dir, &name, false);
     put_u64(totalp, builder.total);
     put_u32(countp, builder.count);
     let mut ptr = 0;

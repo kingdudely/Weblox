@@ -84,9 +84,12 @@
 //! is not catchable).
 //!
 //! Known semantic gaps (documented, gated): trapping float->int
-//! conversions and integer div/rem by zero still lower to the
-//! LLVM instructions whose overflow/zero behaviour is poison, not
-//! a trap (explicit checks are future work).
+//! conversions still lower to the LLVM instructions whose
+//! overflow behaviour is poison, not a trap (explicit checks
+//! are future work). Integer div/rem by zero and signed
+//! INT_MIN / -1 overflow are checked (trap branch) since
+//! 2026-12-11 — measured SIGFPE at O2 in the pinned module
+//! (f14852) with bare div/rem.
 
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
@@ -2383,9 +2386,54 @@ impl<'ctx, 'a> FuncTx<'ctx, 'a> {
     }
 
     fn push_int_binop(&mut self, op: IntBin) -> TxResult<()> {
-        let rhs = self.pop_int()?;
+        let mut rhs = self.pop_int()?;
         let lhs = self.pop_int()?;
         let bits = lhs.get_type().get_bit_width();
+        // Wasm traps on division/remainder by zero (and on
+        // signed-division overflow INT_MIN / -1); bare LLVM
+        // div/rem lower those cases to poison, which the x86
+        // backend materialises as a hardware #DE (SIGFPE —
+        // measured 2026-12-11 in the pinned module at O2:
+        // f14852 rem_u by a zero field on the GL-failure path;
+        // the O0 build took a different interleaving and
+        // survived). Guard explicitly with a trap branch.
+        // RemS of INT_MIN by -1 is 0 in wasm (no trap) but
+        // poison in LLVM: substitute rhs := 1 in that case so
+        // the result is the wasm-correct 0.
+        if matches!(op, IntBin::DivS | IntBin::DivU | IntBin::RemS | IntBin::RemU) {
+            let ty = lhs.get_type();
+            let nonzero = Self::map(self.builder.build_int_compare(
+                IntPredicate::NE,
+                rhs,
+                ty.const_zero(),
+                "",
+            ))?;
+            let mut ok = nonzero;
+            if matches!(op, IntBin::DivS | IntBin::RemS) {
+                let int_min = ty.const_int(1u64 << (bits - 1), false);
+                let neg_one = ty.const_all_ones();
+                let is_min = Self::map(
+                    self.builder
+                        .build_int_compare(IntPredicate::EQ, lhs, int_min, ""),
+                )?;
+                let is_neg1 = Self::map(
+                    self.builder
+                        .build_int_compare(IntPredicate::EQ, rhs, neg_one, ""),
+                )?;
+                let bad = Self::map(self.builder.build_and(is_min, is_neg1, ""))?;
+                if matches!(op, IntBin::DivS) {
+                    let not_bad = Self::map(self.builder.build_not(bad, ""))?;
+                    ok = Self::map(self.builder.build_and(nonzero, not_bad, ""))?;
+                } else {
+                    let substituted = Self::map(
+                        self.builder
+                            .build_select(bad, ty.const_int(1, false), rhs, ""),
+                    )?;
+                    rhs = Self::expect_int(substituted)?;
+                }
+            }
+            self.branch_unless(ok, "div.ok", "div.trap")?;
+        }
         let out = match op {
             IntBin::Add => Self::map(self.builder.build_int_add(lhs, rhs, ""))?,
             IntBin::Sub => Self::map(self.builder.build_int_sub(lhs, rhs, ""))?,
@@ -7152,6 +7200,124 @@ mod tests {
                 assert_eq!(f(-1), 99);
             },
         );
+    }
+
+    #[test]
+    fn div_rem_values() {
+        // Normal-path results, incl. the two poison corners:
+        // rem_s INT_MIN % -1 == 0 (wasm) and div by -1.
+        with_jit::<unsafe extern "C" fn(i32, i32) -> i32>(
+            r#"(module (func (export "dv") (param i32 i32) (result i32) (i32.div_s (local.get 0) (local.get 1)))
+                      (func (export "rm") (param i32 i32) (result i32) (i32.rem_s (local.get 0) (local.get 1)))
+                      (func (export "du") (param i32 i32) (result i32) (i32.div_u (local.get 0) (local.get 1)))
+                      (func (export "ru") (param i32 i32) (result i32) (i32.rem_u (local.get 0) (local.get 1))))"#,
+            "dv",
+            |dv| unsafe {
+                assert_eq!(dv(7, 2), 3);
+                assert_eq!(dv(-7, 2), -3);
+                assert_eq!(dv(i32::MIN, 1), i32::MIN);
+                assert_eq!(dv(i32::MIN, i32::MIN), 1);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i32, i32) -> i32>(
+            r#"(module (func (export "rm") (param i32 i32) (result i32) (i32.rem_s (local.get 0) (local.get 1))))"#,
+            "rm",
+            |rm| unsafe {
+                assert_eq!(rm(-7, 2), -1);
+                assert_eq!(rm(i32::MIN, -1), 0);
+                assert_eq!(rm(5, -1), 0);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(u32, u32) -> u32>(
+            r#"(module (func (export "du") (param i32 i32) (result i32) (i32.div_u (local.get 0) (local.get 1)))
+                      (func (export "ru") (param i32 i32) (result i32) (i32.rem_u (local.get 0) (local.get 1))))"#,
+            "du",
+            |du| unsafe {
+                assert_eq!(du(7, 2), 3);
+                assert_eq!(du(u32::MAX, 16), u32::MAX / 16);
+            },
+        );
+        with_jit::<unsafe extern "C" fn(i64, i64) -> i64>(
+            r#"(module (func (export "dv") (param i64 i64) (result i64) (i64.div_s (local.get 0) (local.get 1)))
+                      (func (export "rm") (param i64 i64) (result i64) (i64.rem_s (local.get 0) (local.get 1))))"#,
+            "rm",
+            |rm| unsafe {
+                assert_eq!(rm(i64::MIN, -1), 0);
+                assert_eq!(rm(-9, 2), -1);
+            },
+        );
+    }
+
+    #[test]
+    fn div_rem_traps() {
+        // By-zero (all four ops) and signed overflow must die by
+        // llvm.trap (signal), at O0 and at O2 (the pinned-module
+        // SIGFPE at O2 came from the unguarded lowering).
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "(i32.div_u (local.get 0) (local.get 1))",
+                "int32_t f(int32_t, int32_t);",
+                "printf(\"%d\\n\", f(7, 0));",
+            ),
+            (
+                "(i32.div_s (local.get 0) (local.get 1))",
+                "int32_t f(int32_t, int32_t);",
+                "printf(\"%d\\n\", f(-2147483647 - 1, -1));",
+            ),
+            (
+                "(i32.rem_u (local.get 0) (local.get 1))",
+                "int32_t f(int32_t, int32_t);",
+                "printf(\"%d\\n\", f(7, 0));",
+            ),
+            (
+                "(i64.div_s (local.get 0) (local.get 1))",
+                "int64_t f(int64_t, int64_t);",
+                "printf(\"%lld\\n\", (long long)f(7, 0));",
+            ),
+            (
+                "(i64.rem_s (local.get 0) (local.get 1))",
+                "int64_t f(int64_t, int64_t);",
+                "printf(\"%lld\\n\", (long long)f(7, 0));",
+            ),
+        ];
+        for (expr, decls, body) in cases {
+            let wat = format!(
+                "(module (memory 1) (func (export \"f\") (param i32 i32) (result i32) {}))",
+                // i64 cases adapt the signature below instead.
+                expr
+            );
+            let (wat, decls, body) = if expr.contains("i64") {
+                (
+                    format!(
+                        "(module (memory 1) (func (export \"f\") (param i64 i64) (result i64) {}))",
+                        expr
+                    ),
+                    *decls,
+                    *body,
+                )
+            } else {
+                (wat, *decls, *body)
+            };
+            for opt in [0u32, 2u32] {
+                let (_out, status) = run_linked_inner_opt(&wat, false, decls, body, opt);
+                assert!(
+                    !status.success(),
+                    "div/rem trap case {expr} at opt {opt} must die by signal"
+                );
+            }
+        }
+        // rem_s INT_MIN % -1 is 0, not a trap (opt 2 included).
+        let (out, status) = run_linked_inner_opt(
+            r#"(module (memory 1)
+                  (func (export "f") (param i32 i32) (result i32)
+                    (i32.rem_s (local.get 0) (local.get 1))))"#,
+            false,
+            "int32_t f(int32_t, int32_t);",
+            "printf(\"%d\\n\", f(-2147483647 - 1, -1));",
+            2,
+        );
+        assert!(status.success(), "rem_s INT_MIN % -1 must not trap");
+        assert_eq!(out, "0\n");
     }
 
     #[test]

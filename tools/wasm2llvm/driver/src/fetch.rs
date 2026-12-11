@@ -29,6 +29,8 @@
 //! - `js_fetch_file`'s remote path performs synchronously on
 //!   the caller (the C host parks the calling fibre instead);
 //!   local-mirror hits — the common path — wait on nothing.
+//! - A body over the 256 MiB cap finishes with empty data
+//!   (the C host delivers the partial buffer libcurl kept).
 //!
 //! Linux-only for now (links libcurl, like the C host).
 
