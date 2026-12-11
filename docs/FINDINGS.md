@@ -10,6 +10,75 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### wasm2llvm driver: constructors now complete (0 traps); engine-main probe identifies the fibre/worker wall (2026-12-11)
+
+Measured locally 2026-12-11 (branch `host-rs-experimental`,
+driver debug build, O0 engine object, pinned
+`version-aef21dbbee1e453e`). Supersedes the "driver follow-up"
+bullet in the spike entry below, which is corrected there.
+
+- **Constructors complete with zero contained traps**
+  (~1.4 s). The fix is the C host's inline path in
+  `w2c_env__emscripten_init_main_thread_js` (`src/thread.c`):
+  that import is the first import constructors fire, and the
+  driver now fills funcref holes and runs the guest
+  `_emscripten_thread_init(ptr,1,1,1,262144,0)` +
+  `_emscripten_tls_init()` exports under nested guards there,
+  instead of only setting the TCB started flag. TLS-backed
+  globals were invalid until then; without it ctors spun
+  ~1.4 s and trapped in guest futex/once-init (f1033).
+  Measured funcref holes: **0** (the skeleton table covers
+  indices 1..162734; index 0 stays null) — thread/TLS init,
+  not filling, was the load-bearing half. Host→guest reentry
+  needed a nesting stack of jmp buffers (64 deep) in the
+  driver's trap containment; a single buffer was overwritten
+  by the inner setjmp.
+- **Prepare (config portion) succeeds end-to-end:**
+  `_embind_register_function` is now captured for real, and
+  the `set_*` configuration calls from `src/prepare.c` run
+  through descriptor invokers with **0 failures** (70
+  bindings = 35 names registered twice, once by ctors and
+  once by the post-ctors `_embind_initialize_bindings`).
+  The VFS bootstrap (`src/vfs.c`) then registers **2,913**
+  asset paths from `data/meta.json`, sets the asset base URL
+  and adds the four appStorage files (all rc 0); prepare
+  takes ~21 ms in the debug driver, almost all of it the
+  2,913 guest registration calls. The InExperience preload
+  pair is absent locally (`data/content` is a gitignored
+  mirror) and is skipped all-or-nothing, as in the C host.
+- **Fidelity bug fixed en route:** the driver's
+  `emscripten_get_now` returned elapsed *seconds*; the C host
+  and WebClient.js define it as epoch *milliseconds*
+  (`timeOrigin + performance.now()`, `src/imports.c`).
+  `read_host_info_*`, hardware-concurrency and console
+  imports are now real too (GPU vendor/renderer strings are
+  "" — no GL context in the driver).
+- **Engine-main probe (`DRIVER_MAIN_ARGV=1`, opt-in):**
+  `__main_argc_argv(0,0)` enters `initialize()` and reaches
+  an infinite futex wait. With the import as a zero stub it
+  busy-spun (~24M calls in 30 s, 1.1 GB of trace); with the
+  C host's blocking fallback ported (timeout conversion
+  verbatim from `src/futex.c`, deferred queue + guest
+  mailbox serviced every 4 ms) it blocks indefinitely:
+  `addr=15955960 want=0xD821207F timeout=inf` (the want
+  value changes with driver state; the C host's comparable
+  wait is the mailbox word `want=0x8000000a` at a nearby
+  address, and its `initialize()` completes in 1,447 ms
+  because worker roots signal it — `build/weblox` run
+  2026-12-11, dummy cookie, `WEBLOX_RUN_MS=18000`).
+  Remaining wall: the fibre/worker execution model
+  (JSPI park/resume + pthread realms). Workers are separate
+  instances in the wasm2c host; the wasm2llvm object has a
+  single set of static globals, so the worker model for
+  this ABI is an open design question, not just missing
+  code.
+- **Turns still do not measure steady state:** default mode
+  (main never entered) turns at median **5 µs** idle with 0
+  contained traps over 600 turns — **not comparable** to the
+  wasm2c host's 70–72 µs. A faithful O0-vs-O2 comparison
+  still needs engine-main running (fibre/worker wall above)
+  and the O2 object from the heavy CI job.
+
 ### wasm2llvm milestone 10 spike: engine initializes under stub host; main_loop_iteration needs real import semantics (2026-12-11)
 
 Measured locally 2026-12-11 with a minimal C driver
@@ -74,6 +143,12 @@ in 151.6 s chunked O0):
   256 MiB, not 4 GiB) in the driver's first reservation
   code was caught by diagnostic printing and fixed to
   `(1<<32)` forms.
+  *Correction (same day): the entry above the spike entry
+  ("driver: constructors now complete") supersedes the
+  trap/remaining-work sentences in this bullet — ctors
+  complete with 0 contained traps after inline thread/TLS
+  init, and prepare+VFS succeed; the remaining wall is the
+  fibre/worker model at engine-main.*
 
 ### wasm2llvm milestone 7 tail calls + milestone 9 step 1 (O2 pipelines, six triples): O2 object 355.9 MB at 1249 s emit (2026-12-10)
 

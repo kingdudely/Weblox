@@ -40,14 +40,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_outn(_a0: i32, _a1: i32) -> () {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbxFutexWaitMainJspi(_a0: i32, _a1: i32, _a2: f64) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbxFutexWaitMainJspi"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbxFutexWaitMainJspi"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_preallocate_emscripten_key_event_buffer(_a0: i32) -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_preallocate_emscripten_key_event_buffer"); }
@@ -301,13 +293,6 @@ pub unsafe extern "C" fn w2c_env_is_mouse_sourced_event() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env__embind_register_function(_a0: i32, _a1: i32, _a2: i32, _a3: i32, _a4: i32, _a5: i32, _a6: i32, _a7: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env__embind_register_function"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__embind_register_function"); }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env___assert_fail(_a0: i32, _a1: i32, _a2: i32, _a3: i32) -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env___assert_fail"); }
@@ -375,13 +360,6 @@ pub unsafe extern "C" fn w2c_env__embind_register_memory_view(_a0: i32, _a1: i32
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env__embind_register_memory_view"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__embind_register_memory_view"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_console_error(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_console_error"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_console_error"); }
 }
 
 #[unsafe(no_mangle)]
@@ -2234,29 +2212,6 @@ pub unsafe extern "C" fn w2c_env_RBX_restoreWasmStackTraceLimit(_a0: f64) -> () 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_read_host_info_int(_a0: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_read_host_info_int"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_read_host_info_int"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_read_host_info_string(_a0: i32, _a1: i32, _a2: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_read_host_info_string"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_read_host_info_string"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_get_hardware_concurrency() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_get_hardware_concurrency"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_get_hardware_concurrency"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_emscripten_start_fetch(_a0: i32) -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_emscripten_start_fetch"); }
@@ -2298,20 +2253,6 @@ pub unsafe extern "C" fn w2c_env__abort_js() -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env__abort_js"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__abort_js"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_console_log(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_console_log"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_console_log"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_console_warn(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_console_warn"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_console_warn"); }
 }
 
 #[unsafe(no_mangle)]
@@ -2426,20 +2367,4 @@ pub unsafe extern "C" fn w2c_env___call_sighandler(_a0: i32, _a1: i32) -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env___call_sighandler"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___call_sighandler"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_num_logical_cores() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_num_logical_cores"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_num_logical_cores"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_get_heap_max() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_get_heap_max"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_get_heap_max"); }
-    return 0;
 }

@@ -22,9 +22,12 @@ use std::time::Instant;
 extern "C" {
     fn weblox_init();
     fn __wasm_call_ctors();
+    fn _embind_initialize_bindings();
+    fn __main_argc_argv(argc: u32, argv: u32) -> i32;
     fn main_loop_iteration();
-    fn wasm_malloc(size: usize) -> *mut core::ffi::c_void;
-    fn wasm_free(ptr: *mut core::ffi::c_void);
+    // Pure wasm signatures: guest offsets, not host pointers.
+    fn wasm_malloc(size: u32) -> u32;
+    fn wasm_free(ptr: u32);
     fn get_stack_ptr() -> u32;
     fn set_stack_ptr(v: u32);
 }
@@ -40,13 +43,25 @@ extern "C" {
     fn sigsetjmp(env: *mut u8, savesigs: i32) -> i32;
     fn siglongjmp(env: *mut u8, val: i32) -> !;
 }
-static mut JMP: [u8; 512] = [0; 512];
+/// Nesting stack of jmp buffers: host imports (e.g. thread init)
+/// call back into guest code under their own guard while an outer
+/// guarded call (ctors/turn) is still on the stack, so a single
+/// buffer would be overwritten by the inner setjmp. Each guarded
+/// frame keeps its buffer in its own stack frame, which outlives
+/// the call it guards; the stack holds pointers to those frames.
+static mut JMP_STACK: [*mut u8; 64] = [core::ptr::null_mut(); 64];
+static mut JMP_DEPTH: usize = 0;
 static mut TRAPS: u64 = 0;
 
 extern "C" fn on_trap(_sig: i32) {
     unsafe {
         TRAPS += 1;
-        siglongjmp(JMP.as_mut_ptr(), 1);
+        if JMP_DEPTH == 0 {
+            eprintln!("[driver] trap with no guarded frame; aborting");
+            std::process::abort();
+        }
+        let buf = JMP_STACK[JMP_DEPTH - 1];
+        siglongjmp(buf, 1);
     }
 }
 
@@ -63,17 +78,29 @@ fn install_trap_handler() {
 }
 
 /// Run `f` (guest code) with trap containment; returns false if
-/// the guest trapped (and the stack pointer was reset).
-fn guarded<F: FnOnce()>(stage: &str, f: F) -> bool {
+/// the guest trapped (and the stack pointer was reset). Nestable:
+/// host imports call this to re-enter guest code (thread/TLS
+/// init, mailbox check, embind init) while an outer guarded call
+/// is active, mirroring the C host's `guarded_call` capture/restore.
+pub fn guarded<F: FnOnce()>(stage: &str, f: F) -> bool {
+    let mut jmp = [0u8; 512];
     let saved_stack = unsafe { get_stack_ptr() };
-    let prev_traps = unsafe { TRAPS };
-    if unsafe { sigsetjmp(JMP.as_mut_ptr(), 1) } != 0 {
-        unsafe { set_stack_ptr(saved_stack) };
+    let depth = unsafe { JMP_DEPTH };
+    assert!(depth < 64, "guarded nesting overflow");
+    unsafe {
+        JMP_STACK[depth] = jmp.as_mut_ptr();
+        JMP_DEPTH = depth + 1;
+    }
+    if unsafe { sigsetjmp(jmp.as_mut_ptr(), 1) } != 0 {
+        unsafe {
+            JMP_DEPTH = depth;
+            set_stack_ptr(saved_stack);
+        }
         eprintln!("[driver] guest trap contained in {stage} (total {})", unsafe { TRAPS });
         return false;
     }
     f();
-    let _ = prev_traps;
+    unsafe { JMP_DEPTH = depth };
     true
 }
 
@@ -120,8 +147,64 @@ fn main() {
     guarded("weblox_init", || unsafe { weblox_init() });
     eprintln!("stage: weblox_init done in {:.1} us", t0.elapsed().as_secs_f64() * 1e6);
     let t0 = Instant::now();
-    guarded("ctors", || unsafe { __wasm_call_ctors() });
+    let ctors_ok = guarded("ctors", || unsafe { __wasm_call_ctors() });
     eprintln!("stage: ctors done in {:.1} us", t0.elapsed().as_secs_f64() * 1e6);
+    // src/main.c order after ctors: fill funcref holes, then the
+    // deferred main-thread init fallback. Both are no-ops when
+    // the init_main_thread_js import already inlined them during
+    // ctors (the driver's normal path). Ctor trapping means guest
+    // state is not trustworthy, so the embind bindings call (the
+    // Rust host's post-ctors step) is skipped in that case.
+    host::fill_funcrefs();
+    host::maybe_init_main();
+    if ctors_ok {
+        let t0 = Instant::now();
+        guarded("embind_initialize_bindings", || unsafe {
+            _embind_initialize_bindings()
+        });
+        eprintln!(
+            "stage: embind_initialize_bindings done in {:.1} us",
+            t0.elapsed().as_secs_f64() * 1e6
+        );
+        // prepare.c's config portion (embind set_* calls by name):
+        // without it main_loop_iteration runs an unconfigured
+        // client, and its turn cost measures nothing. The C host
+        // refuses to run on prepare failure; the driver logs the
+        // failure count and still turns, so the harness stays
+        // usable as a diagnostic.
+        let t0 = Instant::now();
+        let failures = host::prepare_min_config();
+        eprintln!(
+            "stage: prepare done in {:.1} us (failures={failures})",
+            t0.elapsed().as_secs_f64() * 1e6
+        );
+    }
+
+    // Engine main entry (the C host runs __main_argc_argv(0, 0)
+    // on a root fibre before pumping turns; see src/main.c
+    // main_turn). The driver has no fibres, so this is opt-in
+    // (DRIVER_MAIN_ARGV=1). Measured 2026-12-11: with the futex
+    // import implemented as the C host's blocking fallback,
+    // __main_argc_argv enters initialize() and blocks forever on
+    // an infinite futex wait while the wait loop services the
+    // deferred queue and the guest mailbox — in the C host that
+    // wait is signalled by worker roots this single-instance
+    // driver does not have (compare _pthread_create_js below).
+    // Keep it opt-in and probe it only under an external timeout
+    // until the fibre/worker model lands. The exit/unwind
+    // imports are likewise still generated stubs that return,
+    // which the engine does not expect.
+    if std::env::var_os("DRIVER_MAIN_ARGV").is_some_and(|v| v != "0") {
+        let t0 = Instant::now();
+        let mut rc = 0i32;
+        guarded("main_argc_argv", || unsafe {
+            rc = __main_argc_argv(0, 0);
+        });
+        eprintln!(
+            "stage: __main_argc_argv(0,0) rc={rc} done in {:.1} us",
+            t0.elapsed().as_secs_f64() * 1e6
+        );
+    }
 
     // Allocator sanity/timing (renamed exports: the engine's
     // malloc/free would interpose libc process-wide).

@@ -34,6 +34,16 @@ REAL = {
     "w2c_env_emscripten_asm_const_int_sync_on_main_thread",
     "w2c_env_emscripten_asm_const_async_on_main_thread",
     "w2c_env__emscripten_receive_on_main_thread_js",
+    "w2c_env__embind_register_function",
+    "w2c_env___asyncjs__rbxFutexWaitMainJspi",
+    "w2c_env_emscripten_console_log",
+    "w2c_env_emscripten_console_warn",
+    "w2c_env_emscripten_console_error",
+    "w2c_env_read_host_info_int",
+    "w2c_env_read_host_info_string",
+    "w2c_env_get_hardware_concurrency",
+    "w2c_env_emscripten_num_logical_cores",
+    "w2c_env_emscripten_get_heap_max",
 }
 
 RTYPE = {

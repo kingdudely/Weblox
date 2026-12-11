@@ -680,6 +680,24 @@ with real semantics, memory reservation/grow, atomic
 parking, interposition solution), then the harness
 comparison at O0 and O2.
 
+**Update 2026-12-11 (driver, measured locally):**
+constructors now complete with zero contained traps
+(~1.4 s) after the C host's inline thread/TLS init in
+`_emscripten_init_main_thread_js` (measured funcref holes:
+0 — TLS init was the load-bearing half); the prepare
+config calls and VFS bootstrap succeed (70 bindings, 0
+failures; 2,913 assets registered from `data/meta.json`).
+Turns in default mode remain idle (median 5 µs, main never
+entered — not comparable to wasm2c's 70–72 µs). The opt-in
+engine-main probe (`DRIVER_MAIN_ARGV=1`) enters
+`initialize()` and blocks on an infinite futex wait that
+only worker roots signal in the C host. Remaining for
+milestone 10 proper: the fibre/worker execution model —
+noting the wasm2llvm object has a single set of static
+globals, so per-worker instances need a design decision —
+then O0/O2 turn comparison. Details in
+[`FINDINGS.md`](FINDINGS.md) 2026-12-11 driver entry.
+
 ## Work order
 
 Each step has a gate; none of them needs this 7.6 GiB laptop, because the

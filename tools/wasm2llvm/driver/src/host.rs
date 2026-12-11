@@ -23,6 +23,12 @@ extern "C" {
     pub static mut weblox_memory_len: u64;
     // Defined by the engine object (export alias of weblox_table0).
     static mut weblox_table0: [*mut Desc; TABLE_SIZE];
+    // Guest exports the host calls back into (the wasm2c host's
+    // `w2c_WebClient_*` calls, pure-signature here).
+    fn _emscripten_thread_init(main_ptr: u32, a: u32, b: u32, c: u32, stack_size: u32, d: u32);
+    fn _emscripten_tls_init() -> i32;
+    fn _emscripten_check_mailbox();
+    fn _embind_initialize_bindings();
 }
 
 pub const TABLE_SIZE: usize = 162735;
@@ -240,11 +246,38 @@ pub fn mailbox_pending() {
     queue_push(MAILBOX_FN, 0);
 }
 
+static IN_CHECK_MAILBOX: AtomicBool = AtomicBool::new(false);
+
+/// Run the guest's mailbox check under its own guard, mirroring
+/// the C host's deferred_service sentinel branch and pump
+/// (src/deferred.c): the Emscripten message ring lives in guest
+/// memory and may be appended without a fresh post, so draining
+/// must call `_emscripten_check_mailbox`, not just clear the
+/// sentinel. Reentrancy-guarded: check_mailbox may reach the
+/// mailbox_await import, which drains again. A nested call is a
+/// no-op because the outer check is already servicing the ring.
+/// Returns false only when the guest call trapped (contained).
+fn service_check_mailbox() -> bool {
+    if IN_CHECK_MAILBOX.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    dlog(format_args!("[def] check_mailbox\n"));
+    let ok = crate::guarded("check_mailbox", || unsafe {
+        _emscripten_check_mailbox();
+    });
+    IN_CHECK_MAILBOX.store(false, Ordering::Release);
+    ok
+}
+
 /// Run up to PUMP_LIMIT queued callbacks on this stack; returns
 /// how many guest callbacks ran. Null descriptor slots are
 /// skipped (logged), mirroring the Rust host's hole handling
-/// intent without its instance-based fill step.
+/// intent without its instance-based fill step. The mailbox is
+/// checked first (the C pump does this on every turn, since the
+/// ring may be appended without a post), and again for each
+/// MAILBOX_FN sentinel the queue carries.
 pub fn drain_queue() -> usize {
+    let _ = service_check_mailbox();
     let mut ran = 0usize;
     for _ in 0..PUMP_LIMIT {
         let Some((fn_index, arg)) = queue_pop() else {
@@ -252,7 +285,9 @@ pub fn drain_queue() -> usize {
         };
         if fn_index == MAILBOX_FN {
             MAILBOX_PENDING.store(false, Ordering::Relaxed);
-            dlog(format_args!("[def] mailbox sentinel drained\n"));
+            if !service_check_mailbox() {
+                break;
+            }
             continue;
         }
         if fn_index as usize >= TABLE_SIZE {
@@ -470,6 +505,51 @@ pub unsafe extern "C" fn weblox_mem_atomic_notify(address: u64, count: u32) -> u
     wake_matching(address as u32, count)
 }
 
+/// JSPI `Atomics.waitAsync` bridge (port of src/futex.c's timeout
+/// conversion + the C host's blocking fallback in
+/// `weblox_atomic_wait_js`). In the full host a main-thread wait
+/// parks the calling fibre and the pump resumes it; the driver
+/// has no fibres, so it takes the branch the C host uses for a
+/// wait reached from a host-stack callback: block in
+/// wait_for_value, servicing the deferred queue (and through it
+/// the guest mailbox) every few milliseconds. Returning
+/// "timed out" (2) immediately for an infinite wait would make
+/// the engine retry in a tight loop (measured in the stub probe:
+/// ~24M calls in 30 s); blocking is the faithful fallback.
+/// Timeout conversion mirrors src/futex.c exactly: non-positive
+/// or NaN clamps to 0, huge/infinite stays -1 (forever), else
+/// ceil(ms * 1e6) nanoseconds. Returns 0 woken / 1 not-equal /
+/// 2 timed out, matching the JS glue (`na.sig="iiid"`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env___asyncjs__rbxFutexWaitMainJspi(
+    address: u32,
+    value: u32,
+    timeout_ms: f64,
+) -> u32 {
+    let timeout_ns: i64 = if !(timeout_ms > 0.0) {
+        0
+    } else if timeout_ms < (i64::MAX / 1_000_000) as f64 {
+        (timeout_ms * 1_000_000.0).ceil() as i64
+    } else {
+        -1
+    };
+    dlog(format_args!(
+        "[futex] wait addr={address} want={value} timeout={timeout_ms}ms ns={timeout_ns}\n"
+    ));
+    static FUTEX_WARNED: AtomicBool = AtomicBool::new(false);
+    if !FUTEX_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[futex] first wait addr={address} want={value} timeout={timeout_ms}ms ns={timeout_ns}"
+        );
+    }
+    let timeout = if timeout_ns < 0 {
+        None
+    } else {
+        Some(Duration::from_nanos(timeout_ns as u64))
+    };
+    unsafe { wait_for_value(address, value as u64, timeout, 4) }
+}
+
 // ---------------------------------------------------------------------------
 // Mailboxes (adapted from weblox-engine/src/mailbox.rs, main-thread
 // driver: on_main_thread() is always true here).
@@ -556,21 +636,88 @@ pub unsafe extern "C" fn w2c_env__emscripten_thread_cleanup(id: u32) {
 
 // ---------------------------------------------------------------------------
 // Thread init (adapted from weblox-engine/src/thread.rs +
-// deferred::fill_funcrefs intent): observable guest-visible
-// effect is the TCB started flag; the guarded thread/tls init
-// calls need a guest-call path and are deferred (logged).
+// deferred::fill_funcrefs, and the C host src/thread.c):
+// the browser installs the main thread before the static
+// constructors run. The driver has no instantiate phase with an
+// unpublished instance (its "instance" is the linked object, live
+// from process start), so the import always takes the C host's
+// inline path: fill funcref holes, then guarded thread_init +
+// tls_init. TLS-backed globals are invalid until then; without
+// it the engine aborts inside constructors (measured: the
+// driver's ctors spin ~1.4 s then trap in guest futex/once-init).
+// The deferred path (pending flag + maybe_init_main from the
+// pump) is kept for structural parity with the C/Rust hosts.
 // ---------------------------------------------------------------------------
 
 const TCB_STARTED: u32 = 112;
+/// `sn(ptr, ..., stack_size, ...)` in WebClient.js's `cmd:2`.
+const MAIN_STACK_SIZE: u32 = 262_144;
 static MAIN_PTR: AtomicU32 = AtomicU32::new(0);
+static PENDING_MAIN_PTR: AtomicU32 = AtomicU32::new(0);
+static PENDING_MAIN_INIT: AtomicBool = AtomicBool::new(false);
+
+/// Emscripten leaves holes in the indirect function table for
+/// lazily initialised functions. Fill them (from index 1) with
+/// the first populated descriptor before constructors rely on
+/// call_indirect, or an early indirect call through a hole traps.
+/// Index 0 stays null: it is the wasm null funcref, and filling
+/// it would turn a genuine null call into a wrong-signature call.
+pub fn fill_funcrefs() {
+    if TABLE_SIZE <= 1 {
+        return;
+    }
+    let first = unsafe { weblox_table0[1] };
+    if first.is_null() {
+        return;
+    }
+    let mut holes = 0u64;
+    for index in 1..TABLE_SIZE {
+        if unsafe { weblox_table0[index] }.is_null() {
+            unsafe { weblox_table0[index] = first };
+            holes += 1;
+        }
+    }
+    if holes != 0 {
+        dlog(format_args!(
+            "[def] funcref holes={holes} size={TABLE_SIZE}\n"
+        ));
+    }
+}
+
+fn run_thread_inits(pending_ptr: u32) {
+    crate::guarded("thread_init", || unsafe {
+        _emscripten_thread_init(pending_ptr, 1, 1, 1, MAIN_STACK_SIZE, 0);
+    });
+    crate::guarded("tls_init", || unsafe {
+        let _ = _emscripten_tls_init();
+    });
+}
+
+/// Deferred main-thread init, as in the C host: runs the guarded
+/// thread/TLS init when the import fired before an instance was
+/// published. In the driver the import always inlines, so this
+/// is normally a no-op; main calls it after ctors like src/main.c.
+pub fn maybe_init_main() {
+    if !PENDING_MAIN_INIT.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let ptr = PENDING_MAIN_PTR.load(Ordering::Acquire);
+    run_thread_inits(ptr);
+    dlog(format_args!("[thread] main init deferred ptr={ptr}\n"));
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env__emscripten_init_main_thread_js(ptr: u32) {
     MAIN_PTR.store(ptr, Ordering::Release);
+    // The Rust oracle sets the pthread "ready" flag so the guest's
+    // mailbox poll loop can start draining posted messages.
     unsafe { write_guest_u32(ptr.wrapping_add(TCB_STARTED), 1) };
-    dlog(format_args!(
-        "[thread] main-thread-js initialized ptr={ptr} (guarded inits deferred)\n"
-    ));
+    // Inline path (see section comment): this import fires during
+    // __wasm_call_ctors, before TLS-backed globals are touched.
+    fill_funcrefs();
+    PENDING_MAIN_PTR.store(ptr, Ordering::Release);
+    run_thread_inits(ptr);
+    dlog(format_args!("[thread] main init inline ptr={ptr}\n"));
 }
 
 pub fn main_ptr() -> u32 {
@@ -578,14 +725,28 @@ pub fn main_ptr() -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Clocks (emscripten_get_now = monotonic seconds as f64;
-// emscripten_date_now = Date.now() milliseconds as f64).
+// Clocks. WebClient.js defines emscripten_get_now as
+// `performance.timeOrigin + performance.now()` — an absolute
+// epoch timestamp in milliseconds (src/imports.c) — NOT elapsed
+// seconds. Consumers compare it against Date.now(); returning
+// elapsed time made them see values ~1.7e12 ms too small
+// (measured in the C host). emscripten_date_now is Date.now()
+// in milliseconds. (The earlier driver code returned elapsed
+// seconds here; that was a fidelity bug vs the C host.)
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_emscripten_get_now() -> f64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+    static ORIGIN_MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    let origin = *ORIGIN_MS.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    });
+    origin + start.elapsed().as_secs_f64() * 1000.0
 }
 
 #[unsafe(no_mangle)]
@@ -594,6 +755,139 @@ pub unsafe extern "C" fn w2c_env_emscripten_date_now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)
         .unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Console (src/imports.c): guest strings to stderr with [log]/
+// [warn]/[err] tags. Without these the guest's own diagnostic
+// lines are invisible in driver traces.
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_console_log(ptr: u32) {
+    eprintln!("[log ] {}", guest_str(ptr));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_console_warn(ptr: u32) {
+    eprintln!("[warn] {}", guest_str(ptr));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_console_error(ptr: u32) {
+    eprintln!("[err ] {}", guest_str(ptr));
+}
+
+// ---------------------------------------------------------------------------
+// Host info (port of the identity/capability parts of
+// src/host_info.c). Values mirror what WasmPlayer.js reports for
+// a Linux desktop Chrome: 1280x720 canvas, dpr 1.0 (96 dpi), no
+// touch. GPU vendor/renderer strings come from the live GL
+// driver in the C host; the driver has no GL context and
+// returns "" (documented deviation — the guest falls back to
+// its software path, as with a missing WEBGL_debug_renderer_info).
+// ---------------------------------------------------------------------------
+
+fn cpu_count() -> u32 {
+    if let Some(v) = std::env::var("WEBLOX_CPU_COUNT")
+        .ok()
+        .and_then(|e| e.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        return v;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn info_string(key: &str) -> String {
+    match key {
+        "hostOS" | "osName" | "platform" => "Linux".to_string(),
+        "deviceType" => "desktop".to_string(),
+        "browserName" => "Chrome".to_string(),
+        "browserVersion" => "140.0.0.0".to_string(),
+        "screenWidthDip" | "screenWidthPx" => "1280".to_string(),
+        "screenHeightDip" | "screenHeightPx" => "720".to_string(),
+        "dpi" => "96".to_string(),
+        "mobile" | "isMobile" => "0".to_string(),
+        "memoryMB" => "2048".to_string(),
+        "cpuLogicalCount" => cpu_count().to_string(),
+        "architecture" => "x86_64".to_string(),
+        "language" => "en-us".to_string(),
+        // gpuVendor/gpuRenderer: no GL in the driver (see above).
+        _ => String::new(),
+    }
+}
+
+fn info_int(key: &str) -> i32 {
+    match key {
+        "hostOS" | "platform" => 5, // Linux, per src/host_info.c
+        "mobile" | "isMobile" => 0,
+        "screenWidthDip" | "screenWidthPx" => 1280,
+        "screenHeightDip" | "screenHeightPx" => 720,
+        "dpi" => 96,
+        "memoryMB" => 2048,
+        "cpuLogicalCount" => cpu_count() as i32,
+        _ => {
+            // atoi() of the string form, as in the C host.
+            let s = info_string(key);
+            let digits: String = s
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            digits.parse::<i32>().unwrap_or(0)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_read_host_info_int(key_ptr: u32) -> u32 {
+    let key = guest_str(key_ptr);
+    let value = info_int(&key);
+    dlog(format_args!("[host] read_host_info_int({key}) = {value}\n"));
+    value as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_read_host_info_string(
+    key_ptr: u32,
+    out_ptr: u32,
+    capacity: u32,
+) {
+    let key = guest_str(key_ptr);
+    let value = info_string(&key);
+    dlog(format_args!(
+        "[host] read_host_info_string({key}) = \"{value}\"\n"
+    ));
+    if capacity == 0 {
+        return;
+    }
+    let bytes = value.as_bytes();
+    let n = bytes.len().min(capacity as usize - 1);
+    if let Some(out) = unsafe { guest_ptr(out_ptr, n + 1) } {
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+            core::ptr::write(out.add(n), 0);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_get_hardware_concurrency() -> u32 {
+    cpu_count()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_num_logical_cores() -> u32 {
+    cpu_count()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_get_heap_max() -> u32 {
+    // 4 GiB does not fit in u32; callers use it as a bound.
+    0xFFFF_FFFF
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,4 +1301,793 @@ pub unsafe extern "C" fn w2c_env__emscripten_receive_on_main_thread_js(
         unsafe { _emscripten_run_js_on_main_thread_done(cb_fn, cb_arg, result) };
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// Embind registry + invoker + minimal prepare (ports of
+// src/embind.c and the config portion of src/prepare.c).
+//
+// The engine registers its host-facing API during ctors via
+// `_embind_register_function` (captured here for real, replacing
+// the generated stub): (name, argc incl. the 'this' slot,
+// signature string, invoker table index, method id). prepare
+// then calls the `set_*` configuration bindings by name through
+// the invoker, whose first argument is the method id followed by
+// one wasm value per argument (the wasm2c host passes its module
+// instance first; the pure-signature ABI has no instance, so the
+// id is first). Signature byte k+2 types argument k: 'p'/'s'
+// string pointer, 'i'/'c'/'b'/'h'/'t' i32, 'j'/'l'/'x' i64,
+// 'f' f32, 'd' f64. Strings travel as embind's std::string wire
+// struct ([u32 len][bytes][NUL]) in guest malloc memory, freed
+// after the call, exactly as the C host does.
+//
+// Deviations from src/embind.c, all scoped to the driver:
+// - the typed invoker switch covers argc 0..=2 (every prepare
+//   binding); argc 3..=5 fall back to integer registers only
+//   (the C host types argc 3 and special-cases the RNA bindings,
+//   which need workers the driver does not have).
+// - the register_* type imports (void/bool/integer/...) stay
+//   generated stubs: the C host only records type names there,
+//   which nothing in prepare reads.
+// - prepare skips the HTTP join injection, the authenticated
+//   user id and the browser tracker cookie (no network stack),
+//   and the VFS bootstrap (rbx_fs_* asset metadata): those need
+//   the full host. The config calls and their order mirror
+//   src/prepare.c, including WC_NOBIND/WC_SETTINGS/WC_PLACE/
+//   WC_RAKNET handling. The default settings blob carries
+//   FFlagWasmPreferWebGPU=False (no Dawn in the driver).
+// ---------------------------------------------------------------------------
+
+const EMBIND_MAX: usize = 512;
+const EMBIND_ARGS_MAX: usize = 20;
+
+struct Binding {
+    name: String,
+    sig: String,
+    argc: u32, // after the receiver placeholder
+    invoker: u32,
+    id: u32,
+}
+
+static BINDINGS: Mutex<Vec<Binding>> = Mutex::new(Vec::new());
+
+fn add_binding(name: String, sig: String, argc_incl_this: u32, invoker: u32, id: u32) {
+    if name.is_empty() || invoker == 0 {
+        return;
+    }
+    let argc = argc_incl_this.saturating_sub(1);
+    let mut bindings = BINDINGS.lock().unwrap();
+    if bindings.len() >= EMBIND_MAX {
+        return;
+    }
+    dlog(format_args!(
+        "[embind] register {name} argc={argc} inv={invoker} id={id} sig={sig}\n"
+    ));
+    bindings.push(Binding {
+        name,
+        sig,
+        argc,
+        invoker,
+        id,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env__embind_register_function(
+    name_ptr: u32,
+    argc: u32,
+    _types_ptr: u32,
+    sig_ptr: u32,
+    invoker: u32,
+    id: u32,
+    _a: u32,
+    _b: u32,
+) {
+    add_binding(
+        guest_str(name_ptr),
+        guest_str(sig_ptr),
+        argc,
+        invoker,
+        id,
+    );
+}
+
+#[derive(Clone, Copy)]
+pub enum EmbArg<'a> {
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    Str(&'a str),
+}
+
+extern "C" {
+    fn wasm_malloc(size: u32) -> u32;
+    fn wasm_free(ptr: u32);
+}
+
+fn sig_code(c: u8) -> u32 {
+    match c {
+        b'j' | b'l' | b'x' => 1,
+        b'f' => 2,
+        b'd' => 3,
+        _ => 0, // p, s, i, c, b, h, t
+    }
+}
+
+fn as_0(v: u64) -> u32 {
+    v as u32
+}
+fn as_1(v: u64) -> i64 {
+    v as i64
+}
+fn as_2(v: u64) -> f32 {
+    f32::from_bits(v as u32)
+}
+fn as_3(v: u64) -> f64 {
+    f64::from_bits(v)
+}
+
+/// Copy a string into guest memory as embind's std::string wire
+/// struct ([u32 len][bytes][NUL]); 0 on allocation failure.
+fn put_string(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    if bytes.len() > u32::MAX as usize - 8 {
+        return 0;
+    }
+    let p = unsafe { wasm_malloc((bytes.len() + 8) as u32) };
+    if p == 0 {
+        return 0;
+    }
+    let Some(dst) = (unsafe { guest_ptr(p, bytes.len() + 8) }) else {
+        unsafe { wasm_free(p) };
+        return 0;
+    };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (bytes.len() as u32).to_le_bytes().as_ptr(),
+            dst,
+            4,
+        );
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(4), bytes.len());
+        core::ptr::write(dst.add(4 + bytes.len()), 0);
+    }
+    p
+}
+
+fn find_binding(name: &str) -> Option<(u32, u32, Vec<u8>, u32)> {
+    let bindings = BINDINGS.lock().unwrap();
+    bindings
+        .iter()
+        .find(|b| b.name == name)
+        .map(|b| (b.invoker, b.id, b.sig.bytes().collect(), b.argc))
+}
+
+/// Call a registered binding by name. Returns false when the
+/// binding is missing, the argument count mismatches, or the
+/// signature is unsupported (logged like the C host's [embind]).
+pub fn embind_call(name: &str, args: &[EmbArg<'_>]) -> bool {
+    let Some((invoker, id, sig, expected)) = find_binding(name) else {
+        eprintln!("[embind] no binding for {name}");
+        return false;
+    };
+    let argc = args.len();
+    let expected = expected as usize;
+    if argc != expected {
+        eprintln!("[embind] {name} wants {expected} args, got {argc}");
+        return false;
+    }
+    if argc > EMBIND_ARGS_MAX {
+        eprintln!("[embind] {name}: too many arguments");
+        return false;
+    }
+    if invoker as usize >= TABLE_SIZE {
+        eprintln!("[embind] {name}: invoker {invoker} out of range");
+        return false;
+    }
+    let desc = unsafe { weblox_table0[invoker as usize] };
+    if desc.is_null() || unsafe { (*desc).fn_ptr }.is_null() {
+        eprintln!("[embind] {name}: invoker {invoker} null");
+        return false;
+    }
+    let fn_ptr = unsafe { (*desc).fn_ptr };
+
+    let mut raw = [0u64; EMBIND_ARGS_MAX];
+    let mut allocated: Vec<u32> = Vec::new();
+    let code_at = |k: usize| sig_code(sig.get(k + 2).copied().unwrap_or(0));
+    for (k, arg) in args.iter().enumerate() {
+        raw[k] = match arg {
+            EmbArg::Str(s) => {
+                let p = put_string(s);
+                if p == 0 {
+                    for a in allocated.drain(..) {
+                        unsafe { wasm_free(a) };
+                    }
+                    eprintln!("[embind] {name}: guest string allocation failed");
+                    return false;
+                }
+                allocated.push(p);
+                p as u64
+            }
+            EmbArg::I64(v) => *v as u64,
+            EmbArg::F64(v) => v.to_bits(),
+            EmbArg::I32(v) => *v as u32 as u64,
+        };
+    }
+
+    let r = raw;
+    let ok = unsafe {
+        match argc {
+            0 => {
+                let f: unsafe extern "C" fn(u32) = core::mem::transmute(fn_ptr);
+                f(id);
+                true
+            }
+            1 => match code_at(0) {
+                0 => {
+                    let f: unsafe extern "C" fn(u32, u32) = core::mem::transmute(fn_ptr);
+                    f(id, as_0(r[0]));
+                    true
+                }
+                1 => {
+                    let f: unsafe extern "C" fn(u32, i64) = core::mem::transmute(fn_ptr);
+                    f(id, as_1(r[0]));
+                    true
+                }
+                2 => {
+                    let f: unsafe extern "C" fn(u32, f32) = core::mem::transmute(fn_ptr);
+                    f(id, as_2(r[0]));
+                    true
+                }
+                _ => {
+                    let f: unsafe extern "C" fn(u32, f64) = core::mem::transmute(fn_ptr);
+                    f(id, as_3(r[0]));
+                    true
+                }
+            },
+            2 => match (code_at(0), code_at(1)) {
+                (0, 0) => { let f: unsafe extern "C" fn(u32, u32, u32) = core::mem::transmute(fn_ptr); f(id, as_0(r[0]), as_0(r[1])); true }
+                (0, 1) => { let f: unsafe extern "C" fn(u32, u32, i64) = core::mem::transmute(fn_ptr); f(id, as_0(r[0]), as_1(r[1])); true }
+                (0, 2) => { let f: unsafe extern "C" fn(u32, u32, f32) = core::mem::transmute(fn_ptr); f(id, as_0(r[0]), as_2(r[1])); true }
+                (0, _) => { let f: unsafe extern "C" fn(u32, u32, f64) = core::mem::transmute(fn_ptr); f(id, as_0(r[0]), as_3(r[1])); true }
+                (1, 0) => { let f: unsafe extern "C" fn(u32, i64, u32) = core::mem::transmute(fn_ptr); f(id, as_1(r[0]), as_0(r[1])); true }
+                (1, 1) => { let f: unsafe extern "C" fn(u32, i64, i64) = core::mem::transmute(fn_ptr); f(id, as_1(r[0]), as_1(r[1])); true }
+                (1, 2) => { let f: unsafe extern "C" fn(u32, i64, f32) = core::mem::transmute(fn_ptr); f(id, as_1(r[0]), as_2(r[1])); true }
+                (1, _) => { let f: unsafe extern "C" fn(u32, i64, f64) = core::mem::transmute(fn_ptr); f(id, as_1(r[0]), as_3(r[1])); true }
+                (2, 0) => { let f: unsafe extern "C" fn(u32, f32, u32) = core::mem::transmute(fn_ptr); f(id, as_2(r[0]), as_0(r[1])); true }
+                (2, 1) => { let f: unsafe extern "C" fn(u32, f32, i64) = core::mem::transmute(fn_ptr); f(id, as_2(r[0]), as_1(r[1])); true }
+                (2, 2) => { let f: unsafe extern "C" fn(u32, f32, f32) = core::mem::transmute(fn_ptr); f(id, as_2(r[0]), as_2(r[1])); true }
+                (2, _) => { let f: unsafe extern "C" fn(u32, f32, f64) = core::mem::transmute(fn_ptr); f(id, as_2(r[0]), as_3(r[1])); true }
+                (_, 0) => { let f: unsafe extern "C" fn(u32, f64, u32) = core::mem::transmute(fn_ptr); f(id, as_3(r[0]), as_0(r[1])); true }
+                (_, 1) => { let f: unsafe extern "C" fn(u32, f64, i64) = core::mem::transmute(fn_ptr); f(id, as_3(r[0]), as_1(r[1])); true }
+                (_, 2) => { let f: unsafe extern "C" fn(u32, f64, f32) = core::mem::transmute(fn_ptr); f(id, as_3(r[0]), as_2(r[1])); true }
+                _ => { let f: unsafe extern "C" fn(u32, f64, f64) = core::mem::transmute(fn_ptr); f(id, as_3(r[0]), as_3(r[1])); true }
+            },
+            // Documented driver deviation (see section comment):
+            // integer registers only beyond two arguments.
+            3 => { let f: unsafe extern "C" fn(u32, u32, u32, u32) = core::mem::transmute(fn_ptr); f(id, as_0(r[0]), as_0(r[1]), as_0(r[2])); true }
+            4 => { let f: unsafe extern "C" fn(u32, u32, u32, u32, u32) = core::mem::transmute(fn_ptr); f(id, as_0(r[0]), as_0(r[1]), as_0(r[2]), as_0(r[3])); true }
+            5 => { let f: unsafe extern "C" fn(u32, u32, u32, u32, u32, u32) = core::mem::transmute(fn_ptr); f(id, as_0(r[0]), as_0(r[1]), as_0(r[2]), as_0(r[3]), as_0(r[4])); true }
+            _ => false,
+        }
+    };
+    for a in allocated {
+        unsafe { wasm_free(a) };
+    }
+    dlog(format_args!(
+        "[embind] call {name}({argc}) -> {}\n",
+        if ok { "ok" } else { "unsupported signature" }
+    ));
+    ok
+}
+
+pub fn embind_count() -> usize {
+    BINDINGS.lock().unwrap().len()
+}
+
+// --- prepare: the config portion of src/prepare.c -------------------
+
+const SETTINGS_MIN: &str = "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\",\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\"},\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}";
+const SETTINGS_MIN_RAK: &str = "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\",\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\",\"FFlagUseRbxTransportClient3\":\"False\",\"FFlagUseRbxTransportServer\":\"False\"},\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}";
+
+fn default_settings() -> &'static str {
+    match std::env::var_os("WC_RAKNET") {
+        Some(v) if !v.is_empty() => SETTINGS_MIN_RAK,
+        _ => SETTINGS_MIN,
+    }
+}
+
+/// WC_SETTINGS: inline JSON when it starts with '{' (after
+/// whitespace), else a file path (4 MiB cap like the C host),
+/// else the minimal default blob.
+fn settings_json() -> String {
+    let Some(value) = std::env::var("WC_SETTINGS").ok().filter(|v| !v.is_empty()) else {
+        return default_settings().to_string();
+    };
+    if value.trim_start().starts_with('{') {
+        return value;
+    }
+    match std::fs::read(&value) {
+        Ok(bytes) if !bytes.is_empty() => {
+            String::from_utf8_lossy(&bytes[..bytes.len().min(4 * 1024 * 1024)]).into_owned()
+        }
+        _ => {
+            eprintln!("[prep] cannot read WC_SETTINGS file {value}");
+            default_settings().to_string()
+        }
+    }
+}
+
+/// WasmPlayer.js sets applicationSettings.BaseUrl before
+/// set_preloaded_flags; insert it verbatim like the C host.
+fn add_application_base_url(settings: &str) -> String {
+    let Some(app) = settings.find("\"applicationSettings\"") else {
+        return settings.to_string();
+    };
+    let Some(brace_rel) = settings[app..].find('{') else {
+        return settings.to_string();
+    };
+    let at = app + brace_rel + 1;
+    let mut out = String::with_capacity(settings.len() + 40);
+    out.push_str(&settings[..at]);
+    out.push_str("\"BaseUrl\":\"https://www.roblox.com\",");
+    out.push_str(&settings[at..]);
+    out
+}
+
+fn place_id() -> i64 {
+    match std::env::var("WC_PLACE").ok().and_then(|e| e.parse::<i64>().ok()) {
+        Some(v) if v > 0 => v,
+        _ => 189707,
+    }
+}
+
+/// UUID v4 shape, as the page's crypto.randomUUID() produces.
+fn make_uuid() -> String {
+    let mut b = [0u8; 16];
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+fn prep_call(name: &str, args: &[EmbArg<'_>]) -> bool {
+    // Each binding runs under its own guard (a trapping binding
+    // must not kill the driver); the call's own result rides out
+    // in a Cell, since guarded() only reports trap-vs-return.
+    let result = core::cell::Cell::new(false);
+    let untrapped = crate::guarded(&format!("embind:{name}"), || {
+        result.set(embind_call(name, args));
+    });
+    if !untrapped {
+        eprintln!("[prep] embind call {name} trapped");
+        return false;
+    }
+    result.get()
+}
+
+/// The config portion of weblox_prepare (src/prepare.c), in the
+/// same order and with the same values: embind set_* calls first
+/// (skipped under WC_NOBIND), then the VFS bootstrap, exactly as
+/// the C host orders them. Returns the failure count. Skips
+/// (documented above): HTTP join injection and the
+/// authenticated-user / browser-tracker bindings (no network).
+pub fn prepare_min_config() -> usize {
+    let mut failures = 0usize;
+    let no_bind = std::env::var_os("WC_NOBIND").is_some_and(|v| !v.is_empty());
+    let settings = add_application_base_url(&settings_json());
+    let place = place_id();
+
+    if !no_bind {
+        let call1 = |name: &str, arg: EmbArg<'_>| -> bool { prep_call(name, &[arg]) };
+        if !call1("set_pretend_platform", EmbArg::Str("desktop")) {
+            eprintln!("[prep] embind call set_pretend_platform failed");
+            failures += 1;
+        }
+        if !call1("set_roblox_base_url", EmbArg::Str("https://www.roblox.com/")) {
+            eprintln!("[prep] embind call set_roblox_base_url failed");
+            failures += 1;
+        }
+        if !call1("set_channel", EmbArg::Str("")) {
+            eprintln!("[prep] embind call set_channel failed");
+            failures += 1;
+        }
+        if !call1("set_preloaded_flags", EmbArg::Str(&settings)) {
+            eprintln!("[prep] embind call set_preloaded_flags failed");
+            failures += 1;
+        }
+        if !prep_call(
+            "set_account_locales",
+            &[EmbArg::Str("en-us"), EmbArg::Str("en-us")],
+        ) {
+            eprintln!("[prep] embind call set_account_locales failed");
+            failures += 1;
+        }
+        if !call1("set_place_id", EmbArg::I64(place)) {
+            eprintln!("[prep] embind call set_place_id failed");
+            failures += 1;
+        }
+        if !call1("set_browser_tracker_id", EmbArg::Str("")) {
+            eprintln!("[prep] embind call set_browser_tracker_id failed");
+            failures += 1;
+        }
+        // Conditional in the page (and the C host): a missing
+        // set_can_store_telemetry must not fail the prepare.
+        if find_binding("set_can_store_telemetry").is_some()
+            && prep_call("set_can_store_telemetry", &[EmbArg::I32(1)])
+        {
+            let session = make_uuid();
+            let _ = prep_call(
+                "set_session_tracking",
+                &[EmbArg::Str(&session), EmbArg::Str("[]")],
+            );
+        }
+    } else {
+        eprintln!("[prep] WC_NOBIND: skipping embind configuration");
+    }
+
+    failures += vfs_bootstrap();
+
+    eprintln!(
+        "[prep] place={place} settings_bytes={} bindings={} failures={failures}",
+        settings.len(),
+        embind_count()
+    );
+    failures
+}
+
+// ---------------------------------------------------------------------------
+// VFS bootstrap (port of src/vfs.c): hand the engine its asset
+// manifest (data/meta.json, 2,913 entries on the pinned build),
+// the asset base URL, the InExperience patch pair when present
+// locally, and the appStorage files. Without the manifest the
+// engine throws inside initialize() (src/vfs.c comment) — the
+// four-entry embedded fallback exists only so the directories
+// still exist. Deviations from the C host: the yyjson parse is
+// a small scanner over the generated manifest format (quoted
+// "path" then "size" per entry; the committed file has no
+// escapes), and the SDL directory walk in find_content_file is
+// replaced by the two candidate roots the C code checks first.
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    fn rbx_fs_register_asset(path_ptr: u32, size: u32) -> u32;
+    fn rbx_fs_preload_asset(path_ptr: u32, data_ptr: u32, size: u32) -> u32;
+    fn rbx_fs_add_file(path_ptr: u32, data_ptr: u32, size: u32) -> u32;
+    fn rbx_fs_set_base_url(url_ptr: u32);
+}
+
+/// Pinned-version asset base (WEBLOX_ASSET_VERSION in the C
+/// build, from deps/pins.env WASM_VERSION; regen on pin change).
+const ASSET_BASE: &str =
+    "https://setup.rbxcdn.com/webclient/version-aef21dbbee1e453e-RobloxWebClient/";
+const EMBEDDED_META: &str = "[{\"path\":\"/content/.keep\",\"size\":1},{\"path\":\"/ExtraContent/.keep\",\"size\":1},{\"path\":\"/ExtraContent/models/InExperience/InExperience.rbxm\",\"size\":1},{\"path\":\"/ExtraContent/models/InExperience/InExperience_checksum\",\"size\":1}]";
+const APP_STORAGE: &str =
+    "{\"WebLogin\":\"2\",\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}";
+const MAX_ASSET: usize = 256 << 20;
+
+/// Copy bytes into guest malloc memory with a NUL terminator
+/// (vfs.c's guest_bytes). Returns the guest offset, 0 on failure.
+fn guest_bytes(src: &[u8]) -> u32 {
+    if src.len() > u32::MAX as usize - 1 {
+        return 0;
+    }
+    let p = unsafe { wasm_malloc((src.len() + 1) as u32) };
+    if p == 0 {
+        return 0;
+    }
+    let Some(dst) = (unsafe { guest_ptr(p, src.len() + 1) }) else {
+        unsafe { wasm_free(p) };
+        return 0;
+    };
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        core::ptr::write(dst.add(src.len()), 0);
+    }
+    p
+}
+
+fn register_asset(path: &str, size: u64) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let p = guest_bytes(path.as_bytes());
+    if p == 0 {
+        eprintln!("[vfs] cannot allocate path {path}");
+        return false;
+    }
+    let rc = unsafe { rbx_fs_register_asset(p, size as u32) };
+    unsafe { wasm_free(p) };
+    dlog(format_args!("[vfs] register {path} size={size} -> {rc}\n"));
+    rc == 0
+}
+
+/// Scan one generated manifest object at a time: a quoted "path"
+/// string followed (before the next entry) by a quoted "size"
+/// number. Handles the top-level array and an "assets"/"files"
+/// wrapper identically, since entries are found by key scan.
+fn parse_manifest(json: &str, count: &mut usize) {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i + 6 <= bytes.len() {
+        if &bytes[i..i + 6] != b"\"path\"" {
+            i += 1;
+            continue;
+        }
+        // Parse: "path" ws* ':' ws* "..."
+        let mut j = i + 6;
+        let skip_ws = |mut j: usize| {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            j
+        };
+        j = skip_ws(j);
+        if j >= bytes.len() || bytes[j] != b':' {
+            i += 1;
+            continue;
+        }
+        j = skip_ws(j + 1);
+        if j >= bytes.len() || bytes[j] != b'"' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        let mut path = String::new();
+        let mut closed = false;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'"' => {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                b'\\' if j + 1 < bytes.len() => {
+                    // The generated manifest has no escapes; keep
+                    // \" and \\ literal-correct and pass others through.
+                    match bytes[j + 1] {
+                        b'n' => path.push('\n'),
+                        b't' => path.push('\t'),
+                        b'r' => path.push('\r'),
+                        c => path.push(c as char),
+                    }
+                    j += 2;
+                }
+                c => {
+                    path.push(c as char);
+                    j += 1;
+                }
+            }
+        }
+        if !closed {
+            break;
+        }
+        // Size for this entry: next "size" before the next "path".
+        let rest = &json[j..];
+        let end = rest.find("\"path\"").unwrap_or(rest.len());
+        let mut size: u64 = 0;
+        if let Some(srel) = rest[..end].find("\"size\"") {
+            let after = &rest[srel + 6..end];
+            if let Some(colon) = after.find(':') {
+                let num: String = after[colon + 1..]
+                    .chars()
+                    .skip_while(|c| c.is_ascii_whitespace())
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                size = num.parse::<u64>().unwrap_or(0);
+            }
+        }
+        if register_asset(&path, size) {
+            *count += 1;
+        }
+        i = j;
+    }
+}
+
+fn try_manifest(path: &str, count: &mut usize) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    parse_manifest(&text, count);
+    eprintln!("[vfs] meta={path}");
+    true
+}
+
+fn executable_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+}
+
+fn register_metadata() -> bool {
+    let mut count = 0usize;
+    let no_reg = std::env::var_os("WC_NOREG").is_some_and(|v| !v.is_empty());
+    if !no_reg {
+        let mut found = false;
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(custom) = std::env::var_os("WC_META").filter(|v| !v.is_empty()) {
+            candidates.push(std::path::PathBuf::from(custom));
+        }
+        if let Some(dir) = executable_dir() {
+            candidates.push(dir.join("data/meta.json"));
+            candidates.push(dir.join("../share/weblox/data/meta.json"));
+        }
+        candidates.push(std::path::PathBuf::from("data/meta.json"));
+        candidates.push(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../data/meta.json"
+        )));
+        for cand in &candidates {
+            if try_manifest(&cand.to_string_lossy(), &mut count) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            eprintln!("[vfs] no asset metadata found; using manifest");
+        }
+    }
+    if count == 0 {
+        parse_manifest(EMBEDDED_META, &mut count);
+    }
+    eprintln!("[vfs] registered {count} asset paths");
+    count > 0
+}
+
+fn vfs_set_base_url(url: &str) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    let p = guest_bytes(url.as_bytes());
+    if p == 0 {
+        return false;
+    }
+    unsafe { rbx_fs_set_base_url(p) };
+    unsafe { wasm_free(p) };
+    eprintln!("[vfs] base url {url}");
+    true
+}
+
+fn content_root() -> String {
+    match std::env::var("WC_CONTENT") {
+        Ok(v) if !v.is_empty() => v,
+        _ => "data/content".to_string(),
+    }
+}
+
+fn find_content_file(rel: &str, out: &mut std::path::PathBuf) -> bool {
+    let tail = rel.trim_start_matches(['/', '\\']);
+    for base in [content_root(), "data/content".to_string()] {
+        let cand = std::path::Path::new(&base).join(tail);
+        if cand.is_file() {
+            *out = cand;
+            return true;
+        }
+    }
+    false
+}
+
+fn preload_asset(rel: &str) -> bool {
+    let mut disk = std::path::PathBuf::new();
+    if !find_content_file(rel, &mut disk) {
+        eprintln!("[vfs] {rel} not found under {}", content_root());
+        return false;
+    }
+    let Ok(body) = std::fs::read(&disk) else {
+        return false;
+    };
+    let size = body.len();
+    if size == 0 || size > MAX_ASSET {
+        return false;
+    }
+    let path = guest_bytes(rel.as_bytes());
+    let data = unsafe { wasm_malloc(size as u32) };
+    let dst = if data != 0 {
+        unsafe { guest_ptr(data, size) }
+    } else {
+        None
+    };
+    let mut ok = false;
+    if path != 0 {
+        if let Some(dst) = dst {
+            unsafe { core::ptr::copy_nonoverlapping(body.as_ptr(), dst, size) };
+            let _ = unsafe { rbx_fs_register_asset(path, size as u32) };
+            let rc = unsafe { rbx_fs_preload_asset(path, data, size as u32) };
+            eprintln!("[vfs] preload {rel} ({size} bytes) -> {rc}");
+            ok = rc == 0;
+        } else {
+            eprintln!("[vfs] cannot stage {rel} in guest memory");
+        }
+    }
+    if data != 0 {
+        unsafe { wasm_free(data) };
+    }
+    if path != 0 {
+        unsafe { wasm_free(path) };
+    }
+    ok
+}
+
+fn preload_models() {
+    // All-or-nothing pair, as in src/vfs.c: the patch loader
+    // verifies the model against its sibling checksum.
+    const MODEL: &str = "/ExtraContent/models/InExperience/InExperience.rbxm";
+    const CHECKSUM: &str = "/ExtraContent/models/InExperience/InExperience_checksum";
+    let mut found = std::path::PathBuf::new();
+    if !find_content_file(MODEL, &mut found) || !find_content_file(CHECKSUM, &mut found) {
+        eprintln!("[vfs] InExperience patch pair incomplete; not preloading");
+        return;
+    }
+    let _ = preload_asset(MODEL);
+    let _ = preload_asset(CHECKSUM);
+}
+
+fn add_file(path: &str, data: &str) -> bool {
+    let p = guest_bytes(path.as_bytes());
+    let d = guest_bytes(data.as_bytes());
+    let mut ok = false;
+    if p != 0 && d != 0 {
+        let rc = unsafe { rbx_fs_add_file(p, d, data.len() as u32) };
+        eprintln!("[vfs] add_file {path} -> {rc}");
+        ok = rc == 0;
+    }
+    if d != 0 {
+        unsafe { wasm_free(d) };
+    }
+    if p != 0 {
+        unsafe { wasm_free(p) };
+    }
+    ok
+}
+
+fn add_app_storage() -> bool {
+    const PATHS: [&str; 4] = [
+        "/appData/LocalStorage/appStorage.json",
+        "/appData/LocalStorage/sitetest1.robloxlabs.com_appStorage.json",
+        "/appData/LocalStorage/sitetest2.robloxlabs.com_appStorage.json",
+        "/appData/LocalStorage/sitetest3.robloxlabs.com_appStorage.json",
+    ];
+    let mut ok = true;
+    for path in PATHS {
+        if !add_file(path, APP_STORAGE) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// weblox_vfs_bootstrap (src/vfs.c): base URL, asset manifest,
+/// optional InExperience preload, appStorage files. Returns the
+/// failure count (the C host adds it into prepare's failures).
+fn vfs_bootstrap() -> usize {
+    let mut failures = 0usize;
+    let base = match std::env::var("WC_ASSET_BASE") {
+        Ok(v) if !v.is_empty() => v,
+        _ => ASSET_BASE.to_string(),
+    };
+    if !vfs_set_base_url(&base) {
+        failures += 1;
+    }
+    if !register_metadata() {
+        failures += 1;
+    }
+    preload_models();
+    if !add_app_storage() {
+        failures += 1;
+    }
+    eprintln!(
+        "[vfs] bootstrap {}",
+        if failures != 0 { "with errors" } else { "ok" }
+    );
+    failures
 }

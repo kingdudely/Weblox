@@ -231,6 +231,11 @@ here if it needs to be visible from the README).
   milestone 9 step 1 followed: curated O2 pipelines
   (object 355.9 MB at 1,249 s emit, own CI job) and
   six-triple emission all green (run `48632795138`).
+  Milestone 10 driver update (2026-12-11): constructors now
+  complete with zero contained traps via inline thread/TLS
+  init, prepare+VFS succeed (2,913 assets); engine-main
+  probe blocks on the fibre/worker wall, so the 5 µs idle
+  turns are still not comparable to wasm2c's 70–72 µs.
 - **The direct-call engine is a patch, not a rewrite — and it may not be worth
   it.** The Wasmer import boundary is one function,
   `imported_func()` in `lib/compiler-llvm/src/translator/intrinsics.rs`, which

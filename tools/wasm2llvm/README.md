@@ -170,7 +170,13 @@ build). Reproduce with
    LTO across chunks, host integration.
 10. Turn harness vs wasm2c's 70–72 µs; targeted wasm-opt pre-pass
     (measured −24% downstream Wasmer compile, run 48323527160)
-    re-evaluated against this translator.
+    re-evaluated against this translator. **Driver scaffold
+    (in progress, 2026-12-11):** `driver/` links the engine
+    object with faithful host imports — constructors complete
+    with 0 contained traps and prepare+VFS succeed (2,913
+    assets); the engine-main probe blocks on the fibre/worker
+    wall. Idle turns measure 5 µs and are not yet comparable.
+    See [`driver/README.md`](driver/README.md) and FINDINGS.
 
 Iteration budget: edit → fixture verdict <10 s, edit → link-and-run
 <60 s, full module only in CI (`wasm2llvm-census.yml` pattern,
