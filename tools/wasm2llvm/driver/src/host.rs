@@ -101,7 +101,7 @@ pub fn table_desc_fn(idx: u32) -> Option<*const c_void> {
     }
 }
 
-fn dlog(args: core::fmt::Arguments<'_>) {
+pub(crate) fn dlog(args: core::fmt::Arguments<'_>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DRIVER_LOG").is_some()) {
         use std::io::Write;
@@ -1234,7 +1234,7 @@ fn random_u32() -> u32 {
 }
 
 /// guest.h guest_str: NUL-terminated view, "" if invalid/unterminated.
-fn guest_str(address: u32) -> String {
+pub(crate) fn guest_str(address: u32) -> String {
     let Some(start) = (unsafe { guest_ptr_sized(address, 1) }) else {
         return String::new();
     };
@@ -2238,7 +2238,7 @@ fn vfs_set_base_url(url: &str) -> bool {
     true
 }
 
-fn content_root() -> String {
+pub(crate) fn content_root() -> String {
     match std::env::var("WC_CONTENT") {
         Ok(v) if !v.is_empty() => v,
         _ => "data/content".to_string(),
@@ -2370,4 +2370,333 @@ fn vfs_bootstrap() -> usize {
         if failures != 0 { "with errors" } else { "ok" }
     );
     failures
+}
+
+// ---------------------------------------------------------------------------
+// Misc imports: time (src/time_js.c), stdio outn/errn + keepalive
+// (src/misc_imports.c), page-visible / keyboard-layout / crash
+// reporting (src/host_info.c), and device-capability getters
+// (src/window_sdl.c's no-window values: DPR 1.0, initial canvas
+// 1280x720). Deviation: report_crash omits the C host's native
+// backtrace (the driver's symbol space is the linked engine
+// object; the crash strings and attributes still land in the
+// same crash log).
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    fn wasm_pthread_self() -> u32;
+    fn tzset();
+}
+
+unsafe fn get_i32(addr: u32) -> i32 {
+    match unsafe { guest_ptr(addr, 4) } {
+        Some(p) => unsafe { core::ptr::read_unaligned(p as *const i32) },
+        None => 0,
+    }
+}
+
+fn put_i32(addr: u32, value: i32) {
+    let _ = unsafe { guest_write(addr, &value.to_le_bytes()) };
+}
+
+unsafe fn write_tm8(addr: u32, tm: &libc::tm) {
+    put_i32(addr, tm.tm_sec);
+    put_i32(addr + 4, tm.tm_min);
+    put_i32(addr + 8, tm.tm_hour);
+    put_i32(addr + 12, tm.tm_mday);
+    put_i32(addr + 16, tm.tm_mon);
+    put_i32(addr + 20, tm.tm_year);
+    put_i32(addr + 24, tm.tm_wday);
+    put_i32(addr + 28, tm.tm_yday);
+}
+
+unsafe fn write_tm9(addr: u32, tm: &libc::tm) {
+    unsafe { write_tm8(addr, tm) };
+    put_i32(addr + 32, tm.tm_isdst);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env__gmtime_js(time_s: i64, tm_ptr: u32) -> i32 {
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+    let t = time_s as libc::time_t;
+    if unsafe { libc::gmtime_r(&t, &mut tm) }.is_null() {
+        return 1;
+    }
+    unsafe { write_tm8(tm_ptr, &tm) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env__localtime_js(time_s: i64, tm_ptr: u32) -> i32 {
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+    let t = time_s as libc::time_t;
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return 1;
+    }
+    unsafe { write_tm9(tm_ptr, &tm) };
+    put_i32(tm_ptr + 36, tm.tm_gmtoff as i32);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env__mktime_js(tm_ptr: u32) -> i64 {
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+    tm.tm_sec = unsafe { get_i32(tm_ptr) };
+    tm.tm_min = unsafe { get_i32(tm_ptr + 4) };
+    tm.tm_hour = unsafe { get_i32(tm_ptr + 8) };
+    tm.tm_mday = unsafe { get_i32(tm_ptr + 12) };
+    tm.tm_mon = unsafe { get_i32(tm_ptr + 16) };
+    tm.tm_year = unsafe { get_i32(tm_ptr + 20) };
+    tm.tm_wday = unsafe { get_i32(tm_ptr + 24) };
+    tm.tm_yday = unsafe { get_i32(tm_ptr + 28) };
+    tm.tm_isdst = unsafe { get_i32(tm_ptr + 32) };
+    let t = unsafe { libc::mktime(&mut tm) };
+    if t == -1 {
+        return -1;
+    }
+    unsafe { write_tm9(tm_ptr, &tm) };
+    t as i64
+}
+
+fn offset_minutes(t: libc::time_t) -> i64 {
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return 0;
+    }
+    -tm.tm_gmtoff / 60
+}
+
+fn format_utc_name(minutes_west: i64) -> String {
+    let a = minutes_west.abs();
+    let sign = if minutes_west > 0 { '-' } else { '+' };
+    format!("UTC{sign}{:02}{:02}", a / 60, a % 60)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env__tzset_js(
+    timezone_ptr: u32,
+    daylight_ptr: u32,
+    tzname_ptr: u32,
+    tzname_buf: u32,
+) {
+    unsafe { tzset() };
+    let now = unsafe { libc::time(core::ptr::null_mut()) };
+    let mut lt: libc::tm = unsafe { core::mem::zeroed() };
+    let mut year = 1970i32;
+    if !unsafe { libc::localtime_r(&now, &mut lt) }.is_null() {
+        year = lt.tm_year + 1900;
+    }
+    let mut jan: libc::tm = unsafe { core::mem::zeroed() };
+    jan.tm_year = year - 1900;
+    jan.tm_mday = 1;
+    jan.tm_isdst = -1;
+    let mut jul = jan;
+    jul.tm_mon = 6;
+    let winter = offset_minutes(unsafe { libc::mktime(&mut jan) });
+    let summer = offset_minutes(unsafe { libc::mktime(&mut jul) });
+    put_i32(timezone_ptr, (winter * 60) as i32);
+    put_i32(daylight_ptr, if summer != winter { 1 } else { 0 });
+    if tzname_ptr == 0 || tzname_buf == 0 {
+        return;
+    }
+    let winter_name = format_utc_name(winter);
+    let summer_name = format_utc_name(summer);
+    let (first, second) = if summer < winter {
+        (&winter_name, &summer_name)
+    } else {
+        (&summer_name, &winter_name)
+    };
+    let total = first.len() + 1 + second.len() + 1;
+    if let Some(buf) = unsafe { guest_ptr(tzname_buf, total) } {
+        unsafe {
+            core::ptr::copy_nonoverlapping(first.as_ptr(), buf, first.len() + 1);
+            core::ptr::copy_nonoverlapping(second.as_ptr(), buf.add(17), second.len() + 1);
+        }
+        write_guest_u32(tzname_ptr, tzname_buf);
+        write_guest_u32(tzname_ptr + 4, tzname_buf + 17);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_outn(ptr: u32, len: u32) {
+    use std::io::Write;
+    if let Some(src) = unsafe { guest_ptr(ptr, len as usize) } {
+        let bytes = unsafe { core::slice::from_raw_parts(src, len as usize) };
+        let _ = std::io::stdout().write_all(bytes);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_errn(ptr: u32, len: u32) {
+    use std::io::Write;
+    if let Some(src) = unsafe { guest_ptr(ptr, len as usize) } {
+        let bytes = unsafe { core::slice::from_raw_parts(src, len as usize) };
+        let _ = std::io::stderr().write_all(bytes);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_runtime_keepalive_push() {
+    // A joined client's HTTP worker calls this once, immediately
+    // before its emscripten_start_fetch burst (src/misc_imports.c).
+    let main = unsafe { wasm_pthread_self() } == MAIN_PTR.load(Ordering::Relaxed);
+    eprintln!("[keep] keepalive_push main={}", main as i32);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_js_web_client_page_visible() -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_js_keyboard_layout_status() -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_get_device_pixel_ratio() -> f64 {
+    1.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_get_effective_device_pixel_ratio() -> f64 {
+    1.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_has_keyboard() -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_has_mouse() -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_is_mobile_browser() -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_is_touch_mobile() -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_is_touch_screen_device() -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_get_num_gamepads() -> i32 {
+    0
+}
+
+// Canvas size state (src/window_sdl.c initials 1280x720; the
+// setter records the guest's size, there is no window to resize).
+static CANVAS_W: AtomicU32 = AtomicU32::new(1280);
+static CANVAS_H: AtomicU32 = AtomicU32::new(720);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_set_canvas_element_size(
+    _target: u32,
+    width: u32,
+    height: u32,
+) -> i32 {
+    if width > 1 && height > 1 {
+        CANVAS_W.store(width, Ordering::Relaxed);
+        CANVAS_H.store(height, Ordering::Relaxed);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_get_element_css_size(
+    _target: u32,
+    width_ptr: u32,
+    height_ptr: u32,
+) -> i32 {
+    let w = CANVAS_W.load(Ordering::Relaxed) as f64;
+    let h = CANVAS_H.load(Ordering::Relaxed) as f64;
+    let _ = unsafe { guest_write(width_ptr, &w.to_le_bytes()) };
+    let _ = unsafe { guest_write(height_ptr, &h.to_le_bytes()) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_emscripten_get_canvas_element_size(
+    _target: u32,
+    width_ptr: u32,
+    height_ptr: u32,
+) -> i32 {
+    write_guest_u32(width_ptr, CANVAS_W.load(Ordering::Relaxed));
+    write_guest_u32(height_ptr, CANVAS_H.load(Ordering::Relaxed));
+    0
+}
+
+// Crash reporting (src/host_info.c; backtrace omitted, see the
+// section comment).
+static CRASH_ATTRS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn crash_log_line(msg: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(msg.as_bytes());
+    let path = match std::env::var("WC_CRASH_LOG") {
+        Ok(v) if !v.is_empty() => v,
+        _ => "weblox-crash.log".to_string(),
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let now = unsafe { libc::time(core::ptr::null_mut()) };
+        let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+            let _ = write!(
+                file,
+                "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] ",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            );
+        }
+        let _ = file.write_all(msg.as_bytes());
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_set_crash_attribute(key_ptr: u32, value_ptr: u32) {
+    let key = guest_str(key_ptr);
+    if key.is_empty() {
+        return;
+    }
+    let value = guest_str(value_ptr);
+    crash_log_line(&format!("[host] crash attribute {key}={value}\n"));
+    let mut attrs = CRASH_ATTRS.lock().unwrap();
+    let key = truncate_chars(&key, 47);
+    let value = truncate_chars(&value, 159);
+    if let Some(slot) = attrs.iter_mut().find(|(k, _)| *k == key) {
+        slot.1 = value;
+    } else if attrs.len() < 8 {
+        attrs.push((key, value));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_env_report_crash(a: u32, b: u32, _c: u32, d: u32, _e: u32) {
+    crash_log_line(&format!(
+        "[host] crash: {} / {} / {}\n",
+        guest_str(a),
+        guest_str(b),
+        guest_str(d)
+    ));
+    let attrs = CRASH_ATTRS.lock().unwrap().clone();
+    for (key, value) in attrs.iter() {
+        crash_log_line(&format!("[host] crash attribute {key}={value}\n"));
+    }
 }

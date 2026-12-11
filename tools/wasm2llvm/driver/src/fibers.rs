@@ -506,7 +506,19 @@ unsafe fn host_dispatch(first: *mut Fiber) {
     let mut next = first;
     while !next.is_null() && next != host_fiber() {
         let fiber = next;
-        capture_into(host_fiber());
+        // The host snapshot must only ever hold the HOST stack's
+        // globals (the main-thread context roots are captured
+        // from). A nested dispatch (worker creation from inside
+        // a fibre, pthread_create_js) reaches this loop with the
+        // CREATOR fibre's globals installed; capturing those into
+        // host.snap permanently poisons every later turn root
+        // (measured 2026-12-11: turns ran with worker #1's
+        // g3/TLS/stack and panicked 4472ae0-Event,10 in
+        // launchUGCGame). The outermost dispatch already saved
+        // the true host state; leave it alone when nested.
+        if current() == host_fiber() {
+            capture_into(host_fiber());
+        }
         install_fiber(fiber);
         let Some(co) = (*fiber).co.as_mut() else {
             fiblog!("[fib] host dispatch reached a fibre without a coroutine\n");
@@ -1015,6 +1027,14 @@ pub fn pump_worker_mailboxes() -> usize {
             let ok = crate::guarded("worker_check_mailbox", || unsafe {
                 _emscripten_check_mailbox();
             });
+            // Worker's own fetch completions run here, against the
+            // worker snapshot (src/deferred.c weblox_worker_service:
+            // check_mailbox, then weblox_http_pump). Outcomes fold
+            // into the save-back below: the pump captures/restores
+            // around its own guarded callbacks, and `after` still
+            // reads the installed worker globals.
+            let worker_ptr = (*cand).worker.as_ref().expect("worker").pthread_ptr;
+            let _ = crate::fetch::pump_fetch_for(worker_ptr);
             let after = Snapshot::capture();
             host_snap.restore();
             // Save back worker globals except the stack pointer,

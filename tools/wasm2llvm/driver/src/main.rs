@@ -14,9 +14,11 @@
 
 #![allow(non_snake_case)]
 
+mod fetch;
 mod fibers;
 mod host;
 mod imports_gen;
+mod opfs;
 
 use std::time::Instant;
 
@@ -54,11 +56,12 @@ static mut JMP_STACK: [*mut u8; 64] = [core::ptr::null_mut(); 64];
 static mut JMP_DEPTH: usize = 0;
 static mut TRAPS: u64 = 0;
 
-extern "C" fn on_trap(_sig: i32) {
+extern "C" fn on_trap(sig: i32) {
     unsafe {
         TRAPS += 1;
         if JMP_DEPTH == 0 {
-            eprintln!("[driver] trap with no guarded frame; aborting");
+            let tid = libc::syscall(libc::SYS_gettid);
+            eprintln!("[driver] trap sig={sig} tid={tid} with no guarded frame; aborting");
             std::process::abort();
         }
         let buf = JMP_STACK[JMP_DEPTH - 1];
@@ -233,6 +236,7 @@ fn main() {
     let use_main = std::env::var_os("DRIVER_MAIN_ARGV").map(|v| v != "0").unwrap_or(true);
     if use_main {
         run_scheduler(warmup, total, drain);
+        fetch::shutdown();
         return;
     }
 
@@ -252,6 +256,7 @@ fn main() {
         }
     }
     print_turn_stats(&times, drain);
+    fetch::shutdown();
 }
 
 /// Cooperative scheduler after engine main starts (port of the
@@ -301,6 +306,11 @@ fn run_scheduler(warmup: usize, total: usize, drain: bool) {
             if ran > 0 {
                 progress = true;
             }
+        }
+        // Main-thread fetch completions (src/main.c pumps
+        // weblox_http_pump after the deferred pump each iteration).
+        if fetch::pump_fetch_main() > 0 {
+            progress = true;
         }
         if fibers::pump_worker_starts() > 0 {
             progress = true;

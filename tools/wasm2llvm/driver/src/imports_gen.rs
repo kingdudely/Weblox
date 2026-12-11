@@ -18,72 +18,10 @@ fn driver_log() -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_js_fetch_file(_a0: i32, _a1: i32, _a2: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_js_fetch_file"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_js_fetch_file"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_errn(_a0: i32, _a1: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_errn"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_errn"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_outn(_a0: i32, _a1: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_outn"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_outn"); }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_preallocate_emscripten_key_event_buffer(_a0: i32) -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_preallocate_emscripten_key_event_buffer"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_preallocate_emscripten_key_event_buffer"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_get_element_css_size(_a0: i32, _a1: i32, _a2: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_get_element_css_size"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_get_element_css_size"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_get_effective_device_pixel_ratio() -> f64 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_get_effective_device_pixel_ratio"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_get_effective_device_pixel_ratio"); }
-    return 0.0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_set_canvas_element_size(_a0: i32, _a1: i32, _a2: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_set_canvas_element_size"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_set_canvas_element_size"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_get_device_pixel_ratio() -> f64 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_get_device_pixel_ratio"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_get_device_pixel_ratio"); }
-    return 0.0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_is_mobile_browser() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_is_mobile_browser"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_is_mobile_browser"); }
-    return 0;
 }
 
 #[unsafe(no_mangle)]
@@ -230,38 +168,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_set_visibilitychange_callback_on_thr
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_is_touch_mobile() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_is_touch_mobile"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_is_touch_mobile"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_is_touch_screen_device() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_is_touch_screen_device"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_is_touch_screen_device"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_has_keyboard() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_has_keyboard"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_has_keyboard"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_has_mouse() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_has_mouse"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_has_mouse"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_emscripten_request_pointerlock(_a0: i32, _a1: i32) -> i32 {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_emscripten_request_pointerlock"); }
@@ -375,14 +281,6 @@ pub unsafe extern "C" fn w2c_env_js_web_client_take_webtransport_probe_result(_a
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_js_web_client_take_webtransport_probe_result"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_js_web_client_take_webtransport_probe_result"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_js_web_client_page_visible() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_js_web_client_page_visible"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_js_web_client_page_visible"); }
     return 0;
 }
 
@@ -526,14 +424,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_set_gamepaddisconnected_callback_on_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_get_num_gamepads() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_get_num_gamepads"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_get_num_gamepads"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_js_external_content_sharing_deliver(_a0: i32, _a1: i32) -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_js_external_content_sharing_deliver"); }
@@ -541,180 +431,10 @@ pub unsafe extern "C" fn w2c_env_js_external_content_sharing_deliver(_a0: i32, _
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_set_crash_attribute(_a0: i32, _a1: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_set_crash_attribute"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_set_crash_attribute"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_report_crash(_a0: i32, _a1: i32, _a2: i32, _a3: i32, _a4: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_report_crash"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_report_crash"); }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_clear_crash_attribute(_a0: i32) -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_clear_crash_attribute"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_clear_crash_attribute"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_rbx_opfs_install_helpers(_a0: i32, _a1: i32, _a2: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_rbx_opfs_install_helpers"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_rbx_opfs_install_helpers"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_rbx_opfs_close(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_rbx_opfs_close"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_rbx_opfs_close"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_category_list(_a0: i32, _a1: i32, _a2: i32, _a3: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_category_list"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_category_list"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_rbx_opfs_free(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_rbx_opfs_free"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_rbx_opfs_free"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_file_size(_a0: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_file_size"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_file_size"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_get(_a0: i32, _a1: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_get"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_get"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_rbx_opfs_read_sync_if_cached(_a0: i32, _a1: i32, _a2: i32, _a3: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_rbx_opfs_read_sync_if_cached"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_rbx_opfs_read_sync_if_cached"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_get_buffer_offset(_a0: i32, _a1: i32, _a2: i32, _a3: i32, _a4: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_get_buffer_offset"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_get_buffer_offset"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_delete_old_cache() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_delete_old_cache"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_delete_old_cache"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_list_sized(_a0: i32, _a1: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_list_sized"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_list_sized"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_remove_batch(_a0: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_remove_batch"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_remove_batch"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_clear() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_clear"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_clear"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_remove(_a0: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_remove"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_remove"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_get_buffer(_a0: i32, _a1: i32, _a2: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_get_buffer"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_get_buffer"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_open(_a0: i32, _a1: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_open"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_open"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_list(_a0: i32, _a1: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_list"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_list"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_set(_a0: i32, _a1: i32, _a2: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_set"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_set"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_contains(_a0: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_contains"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_contains"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env___asyncjs__rbx_opfs_get_offset(_a0: i32, _a1: i32, _a2: i32, _a3: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env___asyncjs__rbx_opfs_get_offset"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___asyncjs__rbx_opfs_get_offset"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_js_keyboard_layout_status() -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_js_keyboard_layout_status"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_js_keyboard_layout_status"); }
-    return 0;
 }
 
 #[unsafe(no_mangle)]
@@ -1596,14 +1316,6 @@ pub unsafe extern "C" fn w2c_env_emscripten_webgl_get_context_attributes(_a0: i3
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_get_canvas_element_size(_a0: i32, _a1: i32, _a2: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_get_canvas_element_size"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_get_canvas_element_size"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_wgpuBufferGetSize(_a0: i32) -> i64 {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_wgpuBufferGetSize"); }
@@ -2056,13 +1768,6 @@ pub unsafe extern "C" fn w2c_env_emwgpuShaderModuleGetCompilationInfo(_a0: i32, 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_runtime_keepalive_push() -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_runtime_keepalive_push"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_runtime_keepalive_push"); }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env_emscripten_websocket_close(_a0: i32, _a1: i32, _a2: i32) -> i32 {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env_emscripten_websocket_close"); }
@@ -2182,43 +1887,6 @@ pub unsafe extern "C" fn w2c_env_RBX_restoreWasmStackTraceLimit(_a0: f64) -> () 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_start_fetch(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_start_fetch"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_start_fetch"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env_emscripten_fetch_free(_a0: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env_emscripten_fetch_free"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env_emscripten_fetch_free"); }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env__emscripten_fetch_get_response_headers_length(_a0: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env__emscripten_fetch_get_response_headers_length"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__emscripten_fetch_get_response_headers_length"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env__emscripten_fetch_get_response_headers(_a0: i32, _a1: i32, _a2: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env__emscripten_fetch_get_response_headers"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__emscripten_fetch_get_response_headers"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env__tzset_js(_a0: i32, _a1: i32, _a2: i32, _a3: i32) -> () {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env__tzset_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__tzset_js"); }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_env__abort_js() -> () {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env__abort_js"); }
@@ -2268,30 +1936,6 @@ pub unsafe extern "C" fn w2c_env___syscall_getuid32() -> i32 {
     static FIRED: AtomicBool = AtomicBool::new(false);
     if driver_log() { eprintln!("[imp] w2c_env___syscall_getuid32"); }
     if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env___syscall_getuid32"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env__mktime_js(_a0: i32) -> i64 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env__mktime_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__mktime_js"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env__localtime_js(_a0: i64, _a1: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env__localtime_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__localtime_js"); }
-    return 0;
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_env__gmtime_js(_a0: i64, _a1: i32) -> i32 {
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    if driver_log() { eprintln!("[imp] w2c_env__gmtime_js"); }
-    if !FIRED.swap(true, Ordering::Relaxed) { eprintln!("[stub] w2c_env__gmtime_js"); }
     return 0;
 }
 

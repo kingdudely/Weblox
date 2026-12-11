@@ -87,6 +87,18 @@ jobs:
           ./link-gate-o2
           echo "O2 link gate: executable built and ran (exit 0)"
 
+      # Manual runs keep the ~356 MB O2 object for the driver
+      # O0-vs-O2 turn-cost comparison (milestone 10); the weekly
+      # schedule does not upload it.
+      - name: Upload O2 object (manual runs only)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: skeleton-o2
+          path: skeleton-o2.o
+          retention-days: 7
+          if-no-files-found: error
+
   llvm19-six-triples:
     name: six-triple emission
     runs-on: ubuntu-24.04
